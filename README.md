@@ -470,4 +470,4 @@ This project is licensed under the **MIT License** — see the [LICENSE](LICENSE
 ### Academic Context
 **Built as a Sem-IV Project at DAIICT** | *Multi-Agent Recruitment Intelligence Platform*
 
-Engineered for optimal performance, zero-downtime operation, and seamless enterprise integration.
+Engineered for optimal performance, efficiency, zero-downtime operation, and seamless enterprise integration.
