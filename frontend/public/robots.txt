@@ -1,4 +1,8 @@
 User-agent: *
 Allow: /
+Allow: /assets/
+Disallow: /_spa.html
+Disallow: /flux_hero.html
+Disallow: /stillwater_hero.html
 
 Sitemap: https://between.indevs.in/sitemap.xml

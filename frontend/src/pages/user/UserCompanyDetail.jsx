@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { Header, Footer } from "../../components/user/site-chrome";
 import { CompanyLogo } from "../../components/user/company-logo";
 import { publicAPI, seekerAPI } from "../../lib/api";
+import useDocumentTitle from "../../hooks/useDocumentTitle";
 import LoadingSkeleton from "../../components/LoadingSkeleton";
 import VerifiedBadge from "../../components/VerifiedBadge";
 import { ArrowLeft, MapPin, Users, Users2, Calendar, Star, Globe, Bell, UserCheck, Pen, Trash2, MessageSquareQuote } from "lucide-react";
@@ -21,14 +22,43 @@ export default function UserCompanyDetail() {
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [editingReview, setEditingReview] = useState(null);
 
-  const hasSeekerToken = !!localStorage.getItem("vish_seeker_token");
+  const hasSeekerToken = typeof window !== "undefined" && !!localStorage.getItem("vish_seeker_token");
+  const isCompanyNotFound = !loading && !company;
+
+  useDocumentTitle(
+    company
+      ? `${company.name} — Careers & Company Profile | Between`
+      : isCompanyNotFound
+        ? "Company Not Found | Between"
+        : "Company Profile & Open Roles | Between",
+    company?.about
+      ? String(company.about).replace(/\s+/g, " ").trim().slice(0, 155)
+      : "Explore verified engineering employers, company profiles, and active openings on Between.",
+    {
+      rawTitle: true,
+      canonicalUrl: isCompanyNotFound ? null : `https://between.indevs.in/jobs/companies/${companyId}`,
+      robots: isCompanyNotFound ? "noindex, nofollow" : "index, follow",
+      jsonLd: company
+        ? {
+            "@context": "https://schema.org",
+            "@type": "Organization",
+            name: company.name,
+            description: company.about,
+            url: `https://between.indevs.in/jobs/companies/${company.id}`,
+          }
+        : undefined,
+    }
+  );
+
   const seekerData = (() => {
+    if (typeof window === "undefined") return null;
     try { return JSON.parse(localStorage.getItem('vish_seeker_data') || 'null'); } catch { return null; }
   })();
   const isVerified = !!(seekerData?.email_verified && seekerData?.phone_verified);
 
   // Check if current user is company owner (recruiter)
   const recruiterCompany = (() => {
+    if (typeof window === "undefined") return null;
     try { return JSON.parse(localStorage.getItem('vish_company') || 'null'); } catch { return null; }
   })();
   const isCompanyOwner = !!(recruiterCompany && String(recruiterCompany.id) === String(companyId));

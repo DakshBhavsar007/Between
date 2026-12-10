@@ -2,8 +2,9 @@ import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Copy, Check, Menu, X, Search, FileText, Brain, Cpu, Zap, Lock, MoreHorizontal, Home, LayoutDashboard, Bot, HelpCircle, Star, MessageSquareQuote } from "lucide-react";
-import SyntaxHighlighter from "react-syntax-highlighter";
+import RawSyntaxHighlighter from "react-syntax-highlighter";
 import { vs2015 } from "react-syntax-highlighter/dist/esm/styles/hljs";
+const SyntaxHighlighter = RawSyntaxHighlighter?.default || RawSyntaxHighlighter;
 import { portalBilling, portalAuth, portalReviews } from "../../lib/portalApi";
 import { publicAPI, API_HOST } from "../../lib/api";
 import VerifiedBadge from "../../components/VerifiedBadge";
@@ -21,8 +22,13 @@ import Testimonials from "../../components/Testimonials";
 
 export default function DeveloperLandingPage() {
   useDocumentTitle(
-    "Developer Hub",
-    "Integrate ATS scoring, resume parser, and candidate matching APIs into your own sourcing tools."
+    "Resume Parsing & ATS Scoring API for Developers | Between API",
+    "Integrate Between's Resume Parsing API, Candidate Evaluation Engine, and Embeddable Drop-In UI Widget into your ATS or recruiting workflow in minutes.",
+    {
+      rawTitle: true,
+      canonicalPath: "/developer",
+      robots: "index, follow",
+    }
   );
   const socialLinks = [
     { href: "#", ariaLabel: "LinkedIn", tooltip: "LinkedIn", color: "#0A66C2" },

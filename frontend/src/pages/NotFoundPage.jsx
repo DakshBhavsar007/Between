@@ -1,8 +1,18 @@
 import React from "react";
 import { Link } from "react-router-dom";
 import { Home, ArrowLeft, AlertCircle } from "lucide-react";
+import useDocumentTitle from "../hooks/useDocumentTitle";
 
 export default function NotFoundPage() {
+  useDocumentTitle(
+    "Page Not Found (404) | Between",
+    "The requested page could not be found on Between.",
+    {
+      rawTitle: true,
+      canonicalUrl: null,
+      robots: "noindex, nofollow",
+    }
+  );
   return (
     <div className="min-h-screen bg-[#09090b] text-white flex flex-col items-center justify-center p-6 relative overflow-hidden">
       {/* Decorative ambient backgrounds */}

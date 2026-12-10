@@ -106,7 +106,7 @@ const bentoCapabilities = [
     tag: "PRO BUILDER",
     color: "#f59e0b",
     icon: <FileCheck2 className="h-6 w-6" />,
-    link: "/jobs/resume-builder",
+    link: "/resume-builder",
     content: (
       <div className="space-y-3">
         <h4 className="font-bold text-sm text-charcoal dark:text-white">ATS-Optimized Resumes</h4>
@@ -198,8 +198,13 @@ const slideInRightVariants = {
 
 function Home() {
   useDocumentTitle(
-    "Job Seeker Portal",
-    "Discover matching jobs, track your applications in real-time, and get AI resume feedback instantly."
+    "AI Career Portal, Resume Tools & Tech Jobs | Between Jobs",
+    "Explore curated engineering, product, and data jobs matched to your resume on Between. Discover hiring teams, track salary trends, and build ATS-friendly applications.",
+    {
+      rawTitle: true,
+      canonicalPath: "/jobs",
+      robots: "index, follow",
+    }
   );
 
   const navigate = useNavigate();

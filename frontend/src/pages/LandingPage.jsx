@@ -17,8 +17,13 @@ import SolarSystem from '../components/SolarSystem';
 
 export default function LandingPage() {
   useDocumentTitle(
-    "AI Resume Parsing & Intelligent Recruiter Screening",
-    "Between is a next-generation resume intelligence platform that automates candidate matching, ATS scoring, and background verification."
+    "Between — AI Resume Analyzer, Screening & ATS Recruiter Platform",
+    "Between is an AI resume analyzer and multi-agent recruiting platform. Screen resumes, evaluate ATS compatibility, optimize resumes, and shortlist top talent fast.",
+    {
+      rawTitle: true,
+      canonicalPath: "/",
+      robots: "index, follow",
+    }
   );
 
   const navigate = useNavigate();
