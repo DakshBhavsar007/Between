@@ -23,7 +23,11 @@ import useDocumentTitle from "../../hooks/useDocumentTitle";
 export default function UserFollowedCompanies() {
   useDocumentTitle(
     "Following Companies",
-    "Manage the companies you follow and get notified of their new job openings."
+    "Manage the companies you follow and get notified of their new job openings.",
+    {
+      robots: "noindex, nofollow",
+      canonicalUrl: null,
+    }
   );
 
   const [companies, setCompanies] = useState([]);

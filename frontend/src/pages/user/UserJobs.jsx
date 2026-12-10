@@ -256,8 +256,13 @@ function getWorkplaceType(job) {
 
 export default function UserJobs() {
   useDocumentTitle(
-    "Explore Jobs",
-    "Search and apply to thousands of active job opportunities matched to your skill profile."
+    "Search Open Tech & Product Jobs | Between Jobs",
+    "Search open software engineering, frontend, backend, AI, and product jobs by location, workplace type, and required skills on Between.",
+    {
+      rawTitle: true,
+      canonicalPath: "/jobs/search",
+      robots: "index, follow",
+    }
   );
 
   const [searchParams, setSearchParams] = useSearchParams();

@@ -62,7 +62,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg1}
-                      alt="Illustration 1"
+                      alt="Software engineer reviewing AI resume match feedback"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -76,7 +76,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg2}
-                      alt="Illustration 2"
+                      alt="Product designer optimizing an ATS-friendly portfolio"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -90,7 +90,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg3}
-                      alt="Illustration 3"
+                      alt="Data analyst exploring career skills growth on Between"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -104,7 +104,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg4}
-                      alt="Illustration 4"
+                      alt="Hiring lead evaluating matched job applicants"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -118,7 +118,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg5}
-                      alt="Illustration 5"
+                      alt="Job seeker preparing with mock interviews and feedback"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -132,7 +132,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg1}
-                      alt="Illustration 6"
+                      alt="Candidate comparing role requirements across engineering jobs"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -146,7 +146,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg2}
-                      alt="Illustration 7"
+                      alt="Creative specialist exporting a structured resume PDF"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -160,7 +160,7 @@ export function ScrollingAnimation() {
                   >
                     <img
                       src={scrollImg3}
-                      alt="Illustration 8"
+                      alt="Career applicant discovering verified hiring teams"
                       className="w-full h-full object-cover"
                     />
                   </div>
@@ -170,8 +170,8 @@ export function ScrollingAnimation() {
                       scrollY > 250 ? "opacity-100" : "opacity-0"
                     }`}
                   >
-                    <h1 className="text-4xl font-bold text-foreground text-center mb-2">Empowering</h1>
-                    <h1 className="text-4xl font-bold text-foreground text-center mb-4">Every User</h1>
+                    <h2 className="text-4xl font-bold text-foreground text-center mb-2">Empowering</h2>
+                    <p className="text-4xl font-bold text-foreground text-center mb-4">Every User</p>
 
                     <p className="text-muted-foreground text-center max-w-xs">
                       From entrepreneurs to educators, Gen AI provides tools to simplify work.

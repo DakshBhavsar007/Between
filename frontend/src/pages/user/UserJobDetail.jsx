@@ -2,7 +2,8 @@ import { useState, useEffect } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Header, Footer } from "../../components/user/site-chrome";
 import { CompanyLogo } from "../../components/user/company-logo";
-import { seekerAPI } from "../../lib/api";
+import { publicAPI, seekerAPI } from "../../lib/api";
+import useDocumentTitle from "../../hooks/useDocumentTitle";
 import LoadingSkeleton from "../../components/LoadingSkeleton";
 import VerifiedBadge from "../../components/VerifiedBadge";
 import { ArrowLeft, Bookmark, Share2, MapPin, Clock, Briefcase, DollarSign, CheckCircle2, Star, BookOpen, TrendingUp, Award } from "lucide-react";
@@ -16,10 +17,48 @@ export default function UserJobDetail() {
   const [saving, setSaving] = useState(false);
   const [related, setRelated] = useState([]);
 
+  const hasSeekerToken = typeof window !== "undefined" && !!localStorage.getItem("vish_seeker_token");
+  const isJobNotFound = !loading && !job;
+  const plainJobDesc = job?.description
+    ? String(job.description).replace(/\s+/g, " ").trim().slice(0, 155)
+    : "Inspect role requirements, skills, and hiring team details to apply on Between.";
+
+  useDocumentTitle(
+    job
+      ? `${job.title} at ${job.company} | Between Jobs`
+      : isJobNotFound
+        ? "Job Not Found | Between Jobs"
+        : "Job Opening Details | Between Jobs",
+    plainJobDesc,
+    {
+      rawTitle: true,
+      canonicalUrl: isJobNotFound ? null : `https://between.indevs.in/jobs/${jobId}`,
+      robots: isJobNotFound ? "noindex, nofollow" : "index, follow",
+      jsonLd: job
+        ? {
+            "@context": "https://schema.org",
+            "@type": "JobPosting",
+            title: job.title,
+            description: job.description || plainJobDesc,
+            employmentType: job.type || "FULL_TIME",
+            hiringOrganization: {
+              "@type": "Organization",
+              name: job.company || "Between Partner",
+            },
+            jobLocationType:
+              String(job.location || "").toLowerCase().includes("remote")
+                ? "TELECOMMUTE"
+                : undefined,
+          }
+        : undefined,
+    }
+  );
+
   useEffect(() => {
     if (!jobId) return;
     setLoading(true);
-    seekerAPI.getJob(jobId)
+    const apiCall = hasSeekerToken ? seekerAPI.getJob(jobId) : publicAPI.getJob(jobId);
+    apiCall
       .then((data) => {
         let reqs = [];
         if (data.skill_alignment?.missing) {

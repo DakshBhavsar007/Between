@@ -87,7 +87,7 @@ const Footer = () => {
         </motion.div>
 
         {[
-          { title: "Job Seekers", links: ["Find Jobs", "Explore Companies", "AI Resume Builder", "Hiring Safety", "Market Trends", "AI Mock Interview", "Premium Plans"] },
+          { title: "Job Seekers", links: ["Find Jobs", "Explore Companies", "AI Resume Builder", "Market Trends", "AI Mock Interview", "Premium Plans"] },
           { title: "Developers & API", links: ["Developer Portal", "API Documentation", "API Keys", "Webhooks", "Usage & Billing"] },
           { title: "Portals & Login", links: ["Job Seeker Portal", "Recruiter Workspace", "Developer Portal", "Admin Login"] },
           { title: "Company & Legal", links: ["About Us", "Contact Support", "Support & Appeals", "Terms of Service", "Privacy Policy", "Refund Policy"] }

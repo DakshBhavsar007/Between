@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Link, useNavigate, Navigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { Header, Footer } from "../../components/user/site-chrome";
 import { seekerAPI } from "../../lib/api";
 import { 
@@ -40,22 +40,27 @@ import useDocumentTitle from "../../hooks/useDocumentTitle";
 
 export default function ResumeBuilderLanding() {
   useDocumentTitle(
-    "AI Resume Builder & ATS Optimizer",
-    "Build a professional resume optimized for applicant tracking systems using our premium templates."
+    "AI Resume Builder & Free ATS Resume Checker | Between",
+    "Create an ATS friendly resume with Between's AI Resume Builder and ATS Resume Checker. Choose from 7 structured templates, scan keyword gaps, and export clean PDFs.",
+    {
+      canonicalPath: "/resume-builder",
+      robots: "index, follow",
+      rawTitle: true,
+    }
   );
 
   const navigate = useNavigate();
-  const token = localStorage.getItem("vish_seeker_token");
+  const token = typeof window !== "undefined" ? localStorage.getItem("vish_seeker_token") : null;
 
-  // Redirect if not logged in
-  if (!token) {
-    return <Navigate to="/jobs/login?redirect=/resume-builder" replace />;
-  }
+  const requireSeekerLogin = () => {
+    toast("Sign in to your free seeker account to save drafts and run ATS scans.");
+    navigate("/jobs/login?redirect=/resume-builder");
+  };
 
   const [drafts, setDrafts] = useState([]);
   const [recommendations, setRecommendations] = useState([]);
   const [seeker, setSeeker] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(token));
   const [btnLoading, setBtnLoading] = useState(false);
   
   // ATS Scan on existing profile resume state
@@ -64,6 +69,10 @@ export default function ResumeBuilderLanding() {
   const [atsError, setAtsError] = useState(null);
 
   const fetchLandingData = async () => {
+    if (!token) {
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
       const [draftsData, recsData, profileData] = await Promise.all([
@@ -83,10 +92,18 @@ export default function ResumeBuilderLanding() {
   };
 
   useEffect(() => {
-    fetchLandingData();
-  }, []);
+    if (token) {
+      fetchLandingData();
+    } else {
+      setLoading(false);
+    }
+  }, [token]);
 
   const handleCreateDraft = async (templateId) => {
+    if (!token) {
+      requireSeekerLogin();
+      return;
+    }
     const isPremiumTemplate = ['executive', 'creative', 'compact'].includes(templateId);
     if (isPremiumTemplate && seeker?.tier !== 'premium') {
       toast((t) => (
@@ -124,6 +141,10 @@ export default function ResumeBuilderLanding() {
   };
 
   const handleImportResume = async () => {
+    if (!token) {
+      requireSeekerLogin();
+      return;
+    }
     setBtnLoading(true);
     try {
       const draft = await seekerAPI.createDraft({ 
@@ -141,6 +162,10 @@ export default function ResumeBuilderLanding() {
   };
 
   const handleUploadResume = async (e) => {
+    if (!token) {
+      requireSeekerLogin();
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -193,6 +218,10 @@ export default function ResumeBuilderLanding() {
   };
 
   const handleScanCurrentResume = async () => {
+    if (!token) {
+      requireSeekerLogin();
+      return;
+    }
     if (seeker?.tier !== 'premium') {
       setAtsError("ATS Compatibility Scanner is a Premium feature. Please upgrade to Premium to unlock ATS compatibility checks.");
       return;
@@ -227,10 +256,10 @@ export default function ResumeBuilderLanding() {
               Powered by ATS Compatibility Agent
             </div>
             <h1 className="font-display text-4xl font-semibold tracking-tight sm:text-5xl">
-              Create a resume that <span className="google-gradient-text">beats the bots</span>.
+              Build an ATS-friendly resume that <span className="google-gradient-text">beats the bots</span>.
             </h1>
             <p className="mt-3 text-muted-foreground text-lg">
-              Pick an ATS-optimized template, customize your layout, and get real-time recommendations to improve formatting, structure, and keyword compatibility.
+              Use our AI Resume Builder and ATS Resume Checker to pick a clean resume template, analyze keyword gaps, and improve structure before you apply.
             </p>
             <div className="mt-6 flex flex-wrap justify-center md:justify-start gap-3">
               <button
@@ -249,7 +278,15 @@ export default function ResumeBuilderLanding() {
                 <Plus className="h-4 w-4" />
                 Build from scratch
               </button>
-              <label className={`pill border border-border bg-background px-6 py-3 text-sm font-medium hover:bg-muted transition-all flex items-center gap-2 cursor-pointer ${btnLoading ? "opacity-50 pointer-events-none" : ""}`}>
+              <label
+                onClick={(e) => {
+                  if (!token) {
+                    e.preventDefault();
+                    requireSeekerLogin();
+                  }
+                }}
+                className={`pill border border-border bg-background px-6 py-3 text-sm font-medium hover:bg-muted transition-all flex items-center gap-2 cursor-pointer ${btnLoading ? "opacity-50 pointer-events-none" : ""}`}
+              >
                 <FileText className="h-4 w-4 text-primary" />
                 <span>Upload & parse file</span>
                 <input

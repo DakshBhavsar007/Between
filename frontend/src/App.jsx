@@ -8,11 +8,23 @@ import { usePortalAuthStore } from './stores/portalAuthStore';
 import { useAdminAuthStore } from './stores/adminAuthStore';
 
 import LandingPage from './pages/LandingPage';
+import AboutPage from './pages/public/AboutPage';
+import TermsPage from './pages/public/TermsPage';
+import RefundPolicyPage from './pages/public/RefundPolicyPage';
+import SupportPortalPage from './pages/SupportPortalPage';
+import UserHome from './pages/user/UserHome';
+import UserJobs from './pages/user/UserJobs';
+import JobsTrendsPage from './pages/JobsTrendsPage';
+import ResumeBuilderLanding from './pages/user/ResumeBuilderLanding';
+import DeveloperLandingPage from './pages/developer/DeveloperLandingPage';
+import UserCompanies from './pages/user/UserCompanies';
 import ProtectedRoute from './components/ProtectedRoute';
+import SeekerProtectedRoute from './components/SeekerProtectedRoute';
+import RouteSEO from './components/RouteSEO';
 import ErrorBoundary from './components/ErrorBoundary';
 
 
-// Lazy load pages for performance optimization
+// Lazy load authenticated, workspace, and secondary routes
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const RegisterPage = lazy(() => import('./pages/RegisterPage'));
 const AuthVerifyPage = lazy(() => import('./pages/AuthVerifyPage'));
@@ -26,20 +38,10 @@ const SmartAnalyzerPage = lazy(() => import('./pages/SmartAnalyzerPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const AiRecruiterPage = lazy(() => import('./pages/AiRecruiterPage'));
 const GoogleCallbackPage = lazy(() => import('./pages/GoogleCallbackPage'));
-
-// Public pages
-const AboutPage = lazy(() => import('./pages/public/AboutPage'));
 const ContactPage = lazy(() => import('./pages/public/ContactPage'));
-const TermsPage = lazy(() => import('./pages/public/TermsPage'));
-const RefundPolicyPage = lazy(() => import('./pages/public/RefundPolicyPage'));
-const SupportPortalPage = lazy(() => import('./pages/SupportPortalPage'));
 
-// Seeker Pages
-const UserHome = lazy(() => import('./pages/user/UserHome'));
-const UserJobs = lazy(() => import('./pages/user/UserJobs'));
+// Dynamic Seeker & Profile Pages
 const UserJobDetail = lazy(() => import('./pages/user/UserJobDetail'));
-const JobsTrendsPage = lazy(() => import('./pages/JobsTrendsPage'));
-const ResumeBuilderLanding = lazy(() => import('./pages/user/ResumeBuilderLanding'));
 const ResumeEditor = lazy(() => import('./pages/user/ResumeEditor'));
 const MockInterviewPage = lazy(() => import('./pages/user/MockInterviewPage'));
 const SeekerPublicProfile = lazy(() => import('./pages/user/SeekerPublicProfile'));
@@ -47,7 +49,6 @@ const DeveloperPublicProfile = lazy(() => import('./pages/developer/DeveloperPub
 
 
 // Developer Portal imports
-const DeveloperLandingPage = lazy(() => import('./pages/developer/DeveloperLandingPage'));
 const DeveloperLoginPage = lazy(() => import('./pages/developer/DeveloperLoginPage'));
 const DeveloperRegisterPage = lazy(() => import('./pages/developer/DeveloperRegisterPage'));
 const DeveloperPortalLayout = lazy(() => import('./pages/developer/DeveloperPortalLayout'));
@@ -68,7 +69,6 @@ const MyResumePage = lazy(() => import('./pages/seeker/MyResumePage'));
 const MyApplicationsPage = lazy(() => import('./pages/seeker/MyApplicationsPage'));
 const NotificationsPage = lazy(() => import('./pages/seeker/NotificationsPage'));
 const SeekerBillingPage = lazy(() => import('./pages/seeker/SeekerBillingPage'));
-const UserCompanies = lazy(() => import('./pages/user/UserCompanies'));
 const UserCompanyDetail = lazy(() => import('./pages/user/UserCompanyDetail'));
 const UserFollowedCompanies = lazy(() => import('./pages/user/UserFollowedCompanies'));
 const UserProfile = lazy(() => import('./pages/user/UserProfile'));
@@ -128,7 +128,9 @@ function ScrollToTop() {
   return null;
 }
 
-export default function App() {
+export function AppShell(props = {}) {
+  const { routerComponent = Router, routerProps = {} } = props;
+  const RouterOutlet = routerComponent;
   const [queryClient] = useState(() => new QueryClient({
     defaultOptions: {
       queries: {
@@ -171,7 +173,7 @@ export default function App() {
           window.location.href = '/developer/login';
         } else if (path.startsWith('/jobs/applications') || path.startsWith('/jobs/resume') || path.startsWith('/jobs/notifications') || path.startsWith('/jobs')) {
           // If they are on a seeker page, go back to jobs login
-          if (path !== '/jobs' && path !== '/jobs/search' && path !== '/jobs/trends') {
+          if (path !== '/jobs' && path !== '/jobs/search' && path !== '/jobs/trends' && path !== '/jobs/companies') {
             window.location.href = '/jobs/login';
           }
         } else if (path.startsWith('/dashboard')) {
@@ -209,8 +211,9 @@ export default function App() {
           }
         }}
       />
-      <Router>
+      <RouterOutlet {...routerProps}>
         <ScrollToTop />
+        <RouteSEO />
         <Suspense fallback={
           <div className="flex items-center justify-center min-h-screen bg-[#09090b]">
             <div className="flex flex-col items-center gap-4">
@@ -231,8 +234,8 @@ export default function App() {
           <Route path="/about" element={<AboutPage />} />
           <Route path="/contact" element={<SupportPortalPage />} />
           <Route path="/support" element={<SupportPortalPage />} />
-          <Route path="/terms" element={<TermsPage />} />
-          <Route path="/privacy" element={<TermsPage />} />
+          <Route path="/terms" element={<TermsPage key="terms" defaultTab="terms" />} />
+          <Route path="/privacy" element={<TermsPage key="privacy" defaultTab="privacy" />} />
           <Route path="/refund-policy" element={<RefundPolicyPage />} />
           <Route path="/forgot-password" element={<ResetPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
@@ -244,21 +247,21 @@ export default function App() {
           <Route path="/jobs/trends" element={<JobsTrendsPage />} />
           <Route path="/jobs/companies" element={<UserCompanies />} />
           <Route path="/jobs/companies/:companyId" element={<UserCompanyDetail />} />
-          <Route path="/jobs/following" element={<UserFollowedCompanies />} />
-          <Route path="/jobs/profile" element={<UserProfile />} />
+          <Route path="/jobs/following" element={<SeekerProtectedRoute><UserFollowedCompanies /></SeekerProtectedRoute>} />
+          <Route path="/jobs/profile" element={<SeekerProtectedRoute><UserProfile /></SeekerProtectedRoute>} />
           <Route path="/jobs/profile/:seekerId" element={<SeekerPublicProfile />} />
           <Route path="/developer/profile/:devId" element={<DeveloperPublicProfile />} />
-          <Route path="/jobs/dashboard" element={<UserDashboard />} />
-          <Route path="/jobs/upload-resume" element={<UserUploadResume />} />
-          <Route path="/jobs/apply/:jobId" element={<UserApply />} />
-          <Route path="/jobs/applications" element={<UserApplications />} />
-          <Route path="/jobs/resume" element={<MyResumePage />} />
-          <Route path="/jobs/notifications" element={<NotificationsPage />} />
-          <Route path="/jobs/billing" element={<SeekerBillingPage />} />
-          <Route path="/jobs/mock-interview" element={<MockInterviewPage />} />
+          <Route path="/jobs/dashboard" element={<SeekerProtectedRoute><UserDashboard /></SeekerProtectedRoute>} />
+          <Route path="/jobs/upload-resume" element={<SeekerProtectedRoute><UserUploadResume /></SeekerProtectedRoute>} />
+          <Route path="/jobs/apply/:jobId" element={<SeekerProtectedRoute><UserApply /></SeekerProtectedRoute>} />
+          <Route path="/jobs/applications" element={<SeekerProtectedRoute><UserApplications /></SeekerProtectedRoute>} />
+          <Route path="/jobs/resume" element={<SeekerProtectedRoute><MyResumePage /></SeekerProtectedRoute>} />
+          <Route path="/jobs/notifications" element={<SeekerProtectedRoute><NotificationsPage /></SeekerProtectedRoute>} />
+          <Route path="/jobs/billing" element={<SeekerProtectedRoute><SeekerBillingPage /></SeekerProtectedRoute>} />
+          <Route path="/jobs/mock-interview" element={<SeekerProtectedRoute><MockInterviewPage /></SeekerProtectedRoute>} />
           <Route path="/jobs/:jobId" element={<UserJobDetail />} />
           <Route path="/resume-builder" element={<ResumeBuilderLanding />} />
-          <Route path="/resume-builder/edit/:resumeId" element={<ResumeEditor />} />
+          <Route path="/resume-builder/edit/:resumeId" element={<SeekerProtectedRoute><ResumeEditor /></SeekerProtectedRoute>} />
 
           {/* Job Seeker Portal — Auth */}
           <Route path="/jobs/login"    element={<LoginPage />} />
@@ -319,8 +322,12 @@ export default function App() {
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
         </Suspense>
-      </Router>
+      </RouterOutlet>
     </QueryClientProvider>
     </ErrorBoundary>
   );
+}
+
+export default function App() {
+  return <AppShell />;
 }

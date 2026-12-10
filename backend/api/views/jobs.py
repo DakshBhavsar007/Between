@@ -170,8 +170,8 @@ def get_public_job(request, session_id):
             "nice_to_have": criteria.get("nice_to_have", []),
             "preferred_locations": criteria.get("preferred_locations", []),
             "min_experience": criteria.get("min_experience", 0),
-            "created_at": session.created_at.isoformat() if session.created_at else None,
-            "salary_range": _get_salary_range(session),
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+            "salary_range": _get_salary_range(s),
             "location": meta["location"],
             "employment_type": criteria.get("employment_type") or meta["employment_type"],
             "workplace_type": criteria.get("workplace_type") or None

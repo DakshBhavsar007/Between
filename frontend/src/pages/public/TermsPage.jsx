@@ -2,9 +2,23 @@ import React, { useState } from 'react';
 import { Header, Footer } from '../../components/user/site-chrome';
 import { motion } from 'framer-motion';
 import { FileText, Shield, Scale, HelpCircle } from 'lucide-react';
+import useDocumentTitle from '../../hooks/useDocumentTitle';
 
-export default function TermsPage() {
-  const [activeTab, setActiveTab] = useState('terms'); // 'terms' | 'privacy'
+export default function TermsPage({ defaultTab = 'terms' }) {
+  const [activeTab, setActiveTab] = useState(defaultTab); // 'terms' | 'privacy'
+
+  const isPrivacy = activeTab === 'privacy';
+  useDocumentTitle(
+    isPrivacy ? 'Privacy Policy | Between' : 'Terms of Service | Between',
+    isPrivacy
+      ? 'Read Between\'s Privacy Policy detailing how resume data, candidate profiles, encryption, and account preferences are handled securely.'
+      : 'Read Between\'s Terms of Service covering account usage, AI resume parsing, employer workspaces, and developer API terms.',
+    {
+      rawTitle: true,
+      canonicalPath: isPrivacy ? '/privacy' : '/terms',
+      robots: 'index, follow',
+    }
+  );
 
   return (
     <div className="min-h-screen bg-[#fafafa] dark:bg-zinc-950 text-[#111111] dark:text-zinc-100 font-sans transition-colors duration-300">
@@ -25,7 +39,7 @@ export default function TermsPage() {
             transition={{ delay: 0.1 }}
             className="font-display text-4xl sm:text-5xl font-black tracking-tight leading-none mb-6 text-gray-900 dark:text-white"
           >
-            Terms & Privacy
+            {isPrivacy ? 'Privacy Policy' : 'Terms of Service'}
           </motion.h1>
           <motion.p
             initial={{ opacity: 0, y: 15 }}
