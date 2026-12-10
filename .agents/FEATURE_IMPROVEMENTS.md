@@ -1,3 +1,5 @@
+> **Archive Note:** Historical feature backlog audit from June 27, 2026 (prior to the platform rename from Vishleshan to **Between** and subsequent sprints). For current features and architecture, see [README.md](../README.md) and [testing/system_inventory.md](../testing/system_inventory.md).
+
 # 🚀 Vishleshan — Feature Improvements & Updates
 
 > **Date:** June 27, 2026  

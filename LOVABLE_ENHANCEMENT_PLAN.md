@@ -1,3 +1,5 @@
+> **Archive Note:** Historical UI overhaul planning prompt sheet (prior to rebrand to **Between** and subsequent technical SEO / prerendering work). See [README.md](./README.md) and [frontend/README.md](./frontend/README.md) for current implementation details.
+
 # 🚀 Vishleshan UI Enhancement Master Plan (Lovable.dev Edition)
 
 > **Project:** Vishleshan — Multi-Agent Recruitment Intelligence Platform  

@@ -1,36 +1,45 @@
-# Vishleshan Frontend — Recruiter Dashboard
+# Between Frontend (`React 18 + Vite 8`)
 
-This is the Applicant Tracking System (ATS) interface for recruiters.
+Web frontend for the **Between** AI recruiting, resume builder, career discovery, developer API, and admin moderation platform (`https://between.indevs.in/`).
 
-## Setup
+## Setup & Scripts
+
 ```bash
 cd frontend
 npm install
 cp .env.local.example .env.local
-# Set NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1 (or your backend port)
+# Configure:
+# NEXT_PUBLIC_API_URL=http://127.0.0.1:8000/api/v1
+# VITE_GOOGLE_CLIENT_ID=...
+# VITE_GITHUB_CLIENT_ID=...
+# VITE_GITHUB_REDIRECT_URI=http://localhost:5173/auth/github/callback
 npm run dev
-# Opens at http://localhost:5173 (default Vite port)
 ```
 
-## Key Folders & Files
-- `src/lib/api.js`       → All API endpoints and interceptor handling.
-- `src/stores/`          → Zustand state management (`authStore.js`).
-- `src/pages/`           → Pages matching routing endpoints.
-- `src/components/`      → Reusable UI components (like navigation, layout, cards).
-- `src/App.jsx`          → App routing and setup.
+Available scripts in `frontend/package.json`:
+- `npm run dev` — Starts Vite dev server (`http://localhost:5173`)
+- `npm run build` — Runs `vite build`, compiles the SSR bundle (`src/entry-prerender.jsx`), and executes `scripts/prerender.mjs` to emit prerendered static HTML + `dist/_spa.html`
+- `npm run build:client` — Client-only Vite build without prerendering
+- `npm run lint` — Runs ESLint across the frontend codebase
+- `npm run preview` — Serves `dist/` locally for testing
 
-## Session Management & Backend Connection
-- **Session Redirection**: Logged-in users (detected by `vish_jwt` in `localStorage`) are automatically redirected to `/dashboard` when visiting `/login` or clicking Call-To-Action buttons on the landing page `/`.
-- **API Headers**: All backend requests fetch the `X-API-Key` and `Authorization` Bearer tokens from `localStorage`.
-- **Automatic Logout**: If an API call receives a `401 Unauthorized` status code, the application automatically clears storage and redirects to `/login`.
+## Directory Overview
 
-## Pages & Routing (`src/App.jsx`)
-- `/`                            → Landing page (dynamically adjusts to show "Dashboard" if logged in)
-- `/login`                       → Sign In page (auto-redirects to `/dashboard` if already logged in)
-- `/register`                    → Create Account page (auto-redirects to `/dashboard` if already logged in)
-- `/dashboard`                   → Overview
-- `/dashboard/sessions`          → All recruitment sessions
-- `/dashboard/sessions/new`      → Create a new recruitment session
-- `/dashboard/sessions/:id`      → Session workspace (ingestion, chat, analysis)
-- `/dashboard/smart-analyzer`    → Custom analysis tools
-- `/dashboard/settings`          → API keys generation and profile management
+- `src/App.jsx` — Main React Router v7 configuration (`AppShell` supports `BrowserRouter` in the browser and `StaticRouter` during build-time prerendering)
+- `src/seo/routeMeta.js` — Single source of truth for route titles, meta descriptions, self-referencing HTTPS canonicals, robots directives, OG/Twitter tags, and JSON-LD schema
+- `src/components/RouteSEO.jsx` & `src/hooks/useDocumentTitle.js` — Head synchronization on client navigation without duplicate meta tags
+- `src/components/ProtectedRoute.jsx` & `src/components/SeekerProtectedRoute.jsx` — Token guards for recruiter (`/dashboard/*`) and private seeker (`/jobs/dashboard`, `/jobs/profile`, `/resume-builder/edit/*`, etc.) routes
+- `src/pages/` — Portal pages (`public/`, `user/`, `seeker/`, `developer/`, `admin/`, `test/`, and recruiter workspace pages)
+- `src/stores/` — Zustand auth & application stores (`authStore`, `seekerAuthStore`, `portalAuthStore`, `adminAuthStore`, `candidateStore`)
+- `src/lib/` — `api.js` (public, recruiter, seeker, test clients), `portalApi.js`, `plans.js`, and helpers
+- `scripts/prerender.mjs` — Generates static HTML for the 12 public indexable routes and writes `dist/_spa.html` for non-prerendered routes
+- `vercel.json` — Explicit rewrites mapping public routes to prerendered `.html` files, fallback to `/_spa.html`, and `X-Robots-Tag: noindex, nofollow` headers on private/auth routes
+
+## Portal & Route Overview
+
+- **Public Marketing, Legal & Discovery Pages (`index, follow`):** `/`, `/resume-builder`, `/jobs`, `/jobs/search`, `/jobs/companies`, `/jobs/trends`, `/developer`, `/about`, `/contact`, `/terms`, `/privacy`, `/refund-policy` (plus dynamic `/jobs/:jobId` and `/jobs/companies/:companyId`)
+- **Recruiter Dashboard (`/dashboard/*`):** Sessions, candidate screening & clusters, Smart Analyzer, AI Recruiter chat, settings/billing
+- **Job Seeker Private Workspace:** `/jobs/dashboard`, `/jobs/profile`, `/jobs/following`, `/jobs/upload-resume`, `/jobs/apply/:jobId`, `/jobs/applications`, `/jobs/resume`, `/jobs/notifications`, `/jobs/billing`, `/jobs/mock-interview`, `/resume-builder/edit/:resumeId`
+- **Developer Portal (`/developer/portal/*`):** Overview, API keys, usage analytics, billing, webhooks, embed widget setup & docs
+- **Assessment Engine (`/test/*`):** `/test/entry`, `/test/mcq`, `/test/coding`, `/test/interview`
+- **Admin Moderation (`/admin/*`):** `/admin/login`, `/admin/dashboard`

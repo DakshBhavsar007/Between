@@ -1,528 +1,226 @@
 # Between Platform — Comprehensive Manual QA Verification Guide
 
-This guide provides a step-by-step checklist to manually test and verify every feature of the **Between** platform.
+This guide provides a step-by-step checklist to verify every feature of the **Between** platform (`http://localhost:5173` locally or `https://between.indevs.in` in production).
 
 ---
 
 ## SECTION 1: Environment & Infra Sanity
 
 ### **Step 1: Backend API Health Check**
-* **Tool:** Browser or Postman / curl
-* **URL / Endpoint:** `GET http://127.0.0.1:8000/` or `GET http://127.0.0.1:8000/api/v1/health`
+* **Tool:** Browser, `curl`, or Postman
+* **URL / Endpoint:** `GET http://127.0.0.1:8000/health` or `GET http://127.0.0.1:8000/api/v1/health`
 * **Steps:**
-  1. Open terminal and ensure backend is running (`python manage.py runserver 8000` or `gunicorn`).
-  2. Open browser or Postman and send a `GET` request to `http://127.0.0.1:8000/`.
-* **Expected Result:** HTTP 200 OK returning JSON: `{"status": "ok", "app": "Vishleshan Resume Intelligence API"}`.
-* **Common Failure Signs:** `ERR_CONNECTION_REFUSED` (backend django server is not running), HTTP 500 Internal Server Error (ORM or import bug).
+  1. Ensure the Django server is running (`python manage.py runserver 8000`).
+  2. Request `/health` or `/api/v1/health`.
+* **Expected Result:** HTTP `200 OK` returning JSON: `{"status": "healthy", "service": "Between AI Engine API", "timestamp": "..."}`.
+* **Common Failure Signs:** `ERR_CONNECTION_REFUSED` (server not running), HTTP `500` (ORM or config error).
 
 ---
 
 ### **Step 2: Frontend Web App Load**
 * **Tool:** Browser (Chrome / Edge / Firefox)
 * **URL:** `http://localhost:5173`
-* **Steps:**
-  1. Open Chrome DevTools (`F12`) -> Console tab.
-  2. Navigate to `http://localhost:5173`.
-* **Expected Result:** Landing page renders cleanly with dark/light navbar, video/hero background, logo cloud, and features section. **Console shows 0 unhandled errors**.
-* **Common Failure Signs:** Blank screen, red console errors containing `Failed to fetch dynamically imported module` or CORS errors.
+* **Expected Result:** Landing page renders cleanly with hero section, logo cloud, features showcase, and footer. **DevTools Console shows 0 unhandled React/JS errors**.
 
 ---
 
 ### **Step 3: Database & Redis Connectivity**
-* **Tool:** Terminal / `psql` / `redis-cli`
+* **Tool:** Terminal inside `backend/`
 * **Steps:**
-  1. Test PostgreSQL connection: `python manage.py shell -c "from django.db import connection; cursor = connection.cursor(); cursor.execute('SELECT 1'); print('DB OK:', cursor.fetchone())"`
-  2. Test Redis connection: `python manage.py shell -c "from api.decorators import redis_client; print('Redis PING:', redis_client.ping())"`
-* **Expected Result:** Terminal outputs `DB OK: (1,)` and `Redis PING: True`.
-* **Common Failure Signs:** `OperationalError: could not connect to server`, `redis.exceptions.ConnectionError`.
+  1. Test PostgreSQL: `python manage.py shell -c "from django.db import connection; cursor = connection.cursor(); cursor.execute('SELECT 1'); print('DB OK:', cursor.fetchone())"`
+  2. Test Redis: `python manage.py shell -c "from api.decorators import redis_client; print('Redis PING:', redis_client.ping())"`
+* **Expected Result:** `DB OK: (1,)` and `Redis PING: True`.
 
 ---
 
 ## SECTION 2: Authentication (All Roles & Methods)
 
 ### **Step 4: Recruiter Registration & Email Login**
-* **Tool:** Browser
 * **URL:** `http://localhost:5173/register` & `http://localhost:5173/login`
-* **Test Data:** 
-  * Company Name: `TechCorp Solutions`
-  * Email: `recruiter_test@techcorp.com`
-  * Password: `TestPassword123!`
-* **Steps:**
-  1. Go to `/register`, enter company details, and click **Register**.
-  2. Go to `/login`, enter credentials, and click **Sign In**.
-* **Expected Result:** Redirects to Recruiter Dashboard (`/dashboard`). `localStorage.getItem('vish_jwt')` contains a valid JWT token string.
-* **Common Failure Signs:** `HTTP 401 Invalid Credentials`, toast notification showing `Login failed`.
+* **Test Data:** Company `TechCorp Solutions`, Email `recruiter_test@techcorp.com`, Password `TestPassword123!`
+* **Expected Result:** Redirects to `/dashboard`. `localStorage.getItem('vish_jwt')` contains a valid JWT.
 
----
-
-### **Step 5: Recruiter Google OAuth Login**
-* **Tool:** Browser
+### **Step 5: Recruiter Google & GitHub OAuth Login**
 * **URL:** `http://localhost:5173/login`
-* **Steps:**
-  1. Click **Continue with Google**.
-  2. Authenticate with a Google account in the popup/redirect window.
-* **Expected Result:** Redirects back to `/auth/google/callback` and seamlessly into `/dashboard` with logged-in status.
-* **Common Failure Signs:** `redirect_uri_mismatch`, popup blocked by browser.
-
----
+* **Expected Result:** OAuth flow returns to `/auth/google/callback` or `/auth/github/callback` and signs into `/dashboard`.
 
 ### **Step 6: Job Seeker Registration & Login**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/login` & `http://localhost:5173/jobs/register`
-* **Test Data:**
-  * Full Name: `Alice Candidate`
-  * Email: `alice_seeker@example.com`
-  * Password: `SeekerPass123!`
-* **Steps:**
-  1. Go to `/jobs/register`, fill out form, and submit.
-  2. Go to `/jobs/login`, sign in with credentials.
-* **Expected Result:** Redirects to `/jobs`. `localStorage.getItem('seeker_token')` contains seeker token.
+* **URL:** `http://localhost:5173/jobs/register` & `http://localhost:5173/jobs/login`
+* **Test Data:** Full Name `Alice Candidate`, Email `alice_seeker@example.com`, Password `SeekerPass123!`
+* **Expected Result:** Signs into the Job Seeker portal (`/jobs/dashboard` or `/jobs`). `localStorage.getItem('vish_seeker_token')` contains the seeker JWT.
 
----
-
-### **Step 7: Job Seeker Google OAuth Login**
-* **Tool:** Browser
+### **Step 7: Job Seeker Social Login**
 * **URL:** `http://localhost:5173/jobs/login`
-* **Steps:** Click **Google Sign In** on the Job Seeker portal login page.
-* **Expected Result:** Successfully redirects into `/jobs` as logged-in job seeker.
+* **Expected Result:** Google or GitHub OAuth completes authentication and updates `vish_seeker_token`.
 
----
-
-### **Step 8: Developer Portal Login (GitHub OAuth)**
-* **Tool:** Browser
+### **Step 8: Developer Portal Login (Email / Google / GitHub)**
 * **URL:** `http://localhost:5173/developer/login`
-* **Steps:**
-  1. Navigate to `/developer/login`.
-  2. Click **Sign in with GitHub**.
-  3. Authorize GitHub application.
-* **Expected Result:** Redirects to `/developer/portal/dashboard` showing developer API keys and usage telemetry.
-* **Common Failure Signs:** `OAuth secret invalid`, `404 Not Found` on callback handler `/auth/github/callback`.
-
----
+* **Expected Result:** Redirects to `/developer/portal/dashboard` with `portal_jwt` populated in `localStorage`.
 
 ### **Step 9: Superadmin Login**
-* **Tool:** Browser
 * **URL:** `http://localhost:5173/admin/login`
-* **Test Data:** Username: `admin`, Password: `SuperAdminSecretPassword123!` (or active superadmin account).
-* **Steps:** Enter credentials and click **Admin Login**.
-* **Expected Result:** Redirects to `/admin/dashboard` showing company ban controls, key rotation pools, and system metrics.
+* **Expected Result:** Valid `ADMIN_EMAIL` / `ADMIN_PASSWORD` redirects to `/admin/dashboard` with short-lived (20 min) `admin_jwt`.
 
----
+### **Step 10: Phone & Email OTP Verification Flow**
+* **Endpoints:**
+  * `POST http://127.0.0.1:8000/api/v1/auth/verification/send-email-otp` & `verify-email-otp`
+  * `POST http://127.0.0.1:8000/api/v1/auth/verification/send-phone-otp` & `verify-phone-otp`
+* **Expected Result:** Valid OTP returns `{"success": true, ...}` via Brevo / 2Factor verification handlers.
 
-### **Step 10: SMS OTP 2FA Verification Flow**
-* **Tool:** Postman / Browser
-* **URL:** `POST http://127.0.0.1:8000/api/v1/auth/send-otp` & `/verify-otp`
-* **Test Data:** `{"phone_number": "+919876543210"}`
-* **Steps:**
-  1. Trigger send OTP endpoint.
-  2. Observe standard output/SMS log or enter test OTP `123456` in `/verify-otp`.
-* **Expected Result:** `{"success": true, "message": "OTP verified successfully"}`.
-
----
-
-### **Step 11: JWT Expiry & Refresh Observation**
-* **Tool:** Browser DevTools Application / Console
-* **Steps:**
-  1. Log into `/dashboard`.
-  2. Open DevTools Console and clear token: `localStorage.removeItem('vish_jwt')`.
-  3. Refresh the page or click a menu item (e.g. `Settings`).
-* **Expected Result:** App cleanly detects missing auth state and redirects to `/login`.
+### **Step 11: Unauthenticated Route Guards**
+* **Steps:** Clear tokens (`localStorage.clear()`), visit `/dashboard` and `/jobs/dashboard`.
+* **Expected Result:** `ProtectedRoute` redirects `/dashboard` to `/login`; `SeekerProtectedRoute` redirects `/jobs/dashboard` to `/jobs/login?redirect=%2Fjobs%2Fdashboard`.
 
 ---
 
 ## SECTION 3: Recruiter Dashboard (`/dashboard/*`)
 
 ### **Step 12: Create a Hiring Session**
-* **Tool:** Browser
 * **URL:** `http://localhost:5173/dashboard/sessions/new`
-* **Test Data:**
-  * Job Title: `Senior Python Engineer`
-  * Job Description: `Looking for a Senior Python Developer with 4+ years experience in FastAPI, Django, Redis, PostgreSQL, and React.`
-* **Steps:** Click **New Session**, fill in details, select assessment rounds (MCQ + Coding + Interview), and click **Create Session**.
-* **Expected Result:** Redirects to `/dashboard/sessions/:id` workspace.
-
----
+* **Steps:** Enter job title, optionally click **Generate with AI** to generate a JD (`POST /api/v1/sessions/generate-jd`), configure skill weights & rounds (MCQ / Coding / Interview), and submit.
+* **Expected Result:** Redirects to `/dashboard/sessions/:id`.
 
 ### **Step 13: Single Resume Upload & Parsing**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/sessions/:id` (Tab: **Upload Resumes**)
-* **Test File:** Upload a sample PDF resume (`john_doe_resume.pdf`).
-* **Steps:** Drag and drop or browse to select resume PDF, click **Upload**.
-* **Expected Result:** File uploads, toast displays `Upload started!`, and candidate appears under **Candidates** tab with computed AI match score (e.g., `88% Match`).
-
----
+* **URL:** `http://localhost:5173/dashboard/sessions/:id` (**Upload Resumes**)
+* **Expected Result:** Candidate PDF/DOCX parses cleanly (`<= 10MB`), appears under **Candidates**, and displays computed AI match score.
 
 ### **Step 14: Bulk ZIP Resume Archive Ingestion**
-* **Tool:** Browser
 * **URL:** `http://localhost:5173/dashboard/sessions/:id`
-* **Test File:** Upload a `.zip` archive containing 3-5 sample resume PDFs.
-* **Steps:**
-  1. Select ZIP upload card.
-  2. If on Starter plan, click **Enterprise** badge -> verify it opens `/dashboard/settings?tab=billing`.
-  3. On Enterprise session, upload ZIP file.
-* **Expected Result:** Background Celery task `process_bulk_ingest_job` processes all resumes into candidate pipeline.
+* **Expected Result:** Celery task `process_resume_batch` processes resumes asynchronously and populates candidate cards.
 
----
+### **Step 15: Google Drive, Gmail & Google Forms Sync**
+* **URL:** `http://localhost:5173/dashboard/sessions/:id`
+* **Expected Result:** OAuth consent connects Drive/Gmail/Forms and imports attached PDF/DOCX resumes (`sync_gmail_resumes`, `sync_gdrive_resumes`, `sync_google_form_resumes`). See [`google_integrations_testing.md`](./google_integrations_testing.md).
 
-### **Step 15: Google Drive & Gmail Resume Auto-Sync**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/sessions/:id` -> **Upload Resumes** -> Drive/Gmail card
-* **Steps:** Click **Connect Google Drive** or **Connect Gmail**.
-* **Expected Result:** Google OAuth authorization prompt opens, allowing folder link configuration.
+### **Step 16: Candidate Pipeline, Skills Clusters & Offer Upload**
+* **URL:** `http://localhost:5173/dashboard/sessions/:id`
+* **Expected Result:** Match score breakdowns, Hiring Funnel analytics, K-Means **Clusters** tab, and offer letter upload (`<= 10MB` PDF) all operate cleanly.
 
----
+### **Step 17: Smart Analyzer & AI Recruiter Chat**
+* **URL:** `http://localhost:5173/dashboard/smart-analyzer` & `/dashboard/ai-recruiter`
+* **Expected Result:** Candidate comparisons and natural language candidate search (`POST /api/v1/sessions/:session_id/chat`) return structured responses.
 
-### **Step 16: Candidate Pipeline & AI Match Scores**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/sessions/:id` (Tab: **Candidates**)
-* **Steps:** Review candidate cards, filter by match score, click candidate to view normalized skills and resume breakdown.
-* **Expected Result:** Displays matching score breakdown, skills radar, work history, and **Send Assessment Token** action button.
-
----
-
-### **Step 17: Smart Analyzer**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/smart-analyzer`
-* **Steps:** Select hiring session, choose candidates to compare side-by-side, click **Run Smart Analysis**.
-* **Expected Result:** Displays comparative evaluation table highlighting strengths, weaknesses, and skill gaps.
-
----
-
-### **Step 18: AI Recruiter Chat Assistant**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/ai-recruiter`
-* **Steps:** Type prompt: `"Who is the top candidate for Python with 3+ years experience?"` and press Enter.
-* **Expected Result:** AI assistant analyzes active session candidate pool and returns detailed recommendations.
-
----
-
-### **Step 19: Recruiter Settings, API Keys & Razorpay Plan Upgrade**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/settings?tab=billing`
-* **Test Payment Data (Razorpay Test Mode):**
-  * Card Number: `4111 1111 1111 1111`
-  * Expiry: `12/28`
-  * CVV: `123`
-  * OTP: `123456`
-* **Steps:**
-  1. Click **Upgrade to Business** or **Upgrade to Enterprise**.
-  2. Complete payment in Razorpay modal.
-* **Expected Result:** Modal displays payment success, page updates active tier to **Business / Enterprise**.
+### **Step 18: Recruiter Settings & Razorpay Billing Upgrade**
+* **URL:** `http://localhost:5173/dashboard/settings`
+* **Expected Result:** Displays `Starter Plan` (`free`), `Business Plan` (₹1,499), and `Enterprise Plan` (₹3,999), Razorpay modal test verification, and company logo upload (`<= 5MB`).
 
 ---
 
 ## SECTION 4: Candidate Assessment Engine (`/test/*`)
 
-### **Step 20: Candidate Test Entry with Access Token**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/test/entry?token=<token_from_candidate_table>`
-* **Steps:** Enter token and click **Start Assessment**.
-* **Expected Result:** Authenticates candidate attempt and loads assessment instructions.
+### **Step 19: Candidate Test Entry with Access Token**
+* **URL:** `http://localhost:5173/test/entry?token=<token>`
+* **Expected Result:** Validates token via `POST /api/v1/test/validate-token` and routes into assigned rounds.
+
+### **Step 20: MCQ Technical Test Round**
+* **URL:** `http://localhost:5173/test/mcq?token=<token>`
+* **Expected Result:** Shuffles options, records selections, and submits answers to `/api/v1/test/submit-mcq`.
+
+### **Step 21: Sandboxed Coding Round (Python / JavaScript)**
+* **URL:** `http://localhost:5173/test/coding?token=<token>`
+* **Steps:** Select Python or JavaScript, enter solution for `two_sum`, click **Run Code** (`/api/v1/test/run-code`), then **Submit** (`/api/v1/test/submit-coding`).
+* **Expected Result:** Piston / Wandbox sandbox returns test-case results cleanly.
+
+### **Step 22: AI Interview Round & Session Results**
+* **URL:** `http://localhost:5173/test/interview?token=<token>` and `/dashboard/sessions/:id/results`
+* **Expected Result:** Candidate answers voice/text questions and finalizes assessment; scores appear in recruiter results view.
 
 ---
 
-### **Step 21: MCQ Technical Test Round**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/test/mcq`
-* **Steps:** Select answers for multiple-choice questions, click **Next Question**, and click **Submit MCQ Round**.
-* **Expected Result:** Answers recorded, redirects to next round (Coding).
+## SECTION 5: Job Seeker Portal (`/jobs/*` & `/resume-builder`)
 
----
+### **Step 23: Public Discovery Pages (`/jobs`, `/jobs/search`, `/jobs/companies`, `/jobs/trends`)**
+* **Expected Result:** All pages load publicly without login, paginate real jobs (`GET /api/v1/public/jobs`), render company logos via Hunter.io fallback, and plot salary/skill market trends (`GET /api/v1/public/market-trends`).
 
-### **Step 22: Sandboxed Coding Round — Python Submission**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/test/coding`
-* **Problem:** Two Sum (Python)
-* **Steps:**
-  1. Select **Python** language dropdown.
-  2. Paste valid Python solution:
-     ```python
-     def two_sum(nums, target):
-         seen = {}
-         for i, num in enumerate(nums):
-             diff = target - num
-             if diff in seen:
-                 return [seen[diff], i]
-             seen[num] = i
-         return []
-     ```
-  3. Click **Run Code** / **Submit Code**.
-* **Expected Result:** Execution output shows `All 3 Test Cases Passed (100%)`.
+### **Step 24: Job Detail Skills Gap Analysis & AI Cover Letter**
+* **URL:** `/jobs/:jobId` and `/jobs/apply/:jobId` (while signed in)
+* **Expected Result:** Job detail shows matched vs. missing skills; apply step generates tailored cover letters via **Write with AI**.
 
----
-
-### **Step 23: Sandboxed Coding Round — JavaScript Submission**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/test/coding`
-* **Problem:** Two Sum (JavaScript)
-* **Steps:**
-  1. Select **JavaScript** language dropdown.
-  2. Paste valid JS solution:
-     ```javascript
-     function twoSum(nums, target) {
-         const map = new Map();
-         for (let i = 0; i < nums.length; i++) {
-             const diff = target - nums[i];
-             if (map.has(diff)) {
-                 return [map.get(diff), i];
-             }
-             map.set(nums[i], i);
-         }
-         return [];
-     }
-     ```
-  3. Click **Run Code**.
-* **Expected Result:** Execution output shows `All 3 Test Cases Passed (100%)`.
-
----
-
-### **Step 24: AI Technical Voice & Text Interview Round**
-* **Tool:** Browser (Microphone permission granted)
-* **URL:** `http://localhost:5173/test/interview`
-* **Steps:**
-  1. Click **Start Interview**.
-  2. Respond via text input or voice microphone to AI interviewer questions.
-  3. Click **Finish Assessment**.
-* **Expected Result:** Interview transcript recorded, completion status updated.
-
----
-
-### **Step 25: Recruiter Assessment Results Review**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/sessions/:id/results`
-* **Steps:** Open session results page as recruiter.
-* **Expected Result:** Candidate test scores (MCQ, Coding, Interview) displayed cleanly in recruiter table.
-
----
-
-## SECTION 5: Job Seeker Portal (`/jobs/*`)
-
-### **Step 26: Browse & Filter Jobs**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/search`
-* **Steps:** Enter keyword `"Python"`, select location `"Remote"`, click **Search**.
-* **Expected Result:** Returns filtered job cards.
-
----
-
-### **Step 27: View Salary & Market Skill Trends**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/trends`
-* **Steps:** View demand charts, high-growth skill tags, and salary benchmarks.
-* **Expected Result:** Charts render smoothly with salary trajectory statistics.
-
----
-
-### **Step 28: Company Directory & Public Profiles**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/companies`
-* **Steps:** Click on a company card (e.g. `TechCorp Solutions`).
-* **Expected Result:** Displays company profile, rating, industry details, and active job openings.
-
----
-
-### **Step 29: AI Resume Builder & Text-Extractable PDF Export**
-* **Tool:** Browser & PDF Reader (Adobe / Chrome PDF viewer / PyMuPDF)
+### **Step 25: Public AI Resume Builder Landing, Editor & ReportLab PDF Export**
 * **URL:** `http://localhost:5173/resume-builder`
 * **Steps:**
-  1. Fill in personal information, work experience, and skills.
-  2. Click **Export PDF**.
-  3. Open downloaded PDF and attempt to highlight/select text.
-* **Expected Result:** PDF renders with professional formatting and **text is fully selectable/extractable** (not rasterized image).
+  1. Open `/resume-builder` logged out — confirm full landing page & 7 templates display with NO redirect to `/jobs/login`.
+  2. Click **Build from scratch** or **Scan current profile resume** while logged out — confirm clean prompt/redirect to `/jobs/login?redirect=/resume-builder`.
+  3. Sign in, open `/resume-builder/edit/:resumeId`, run ATS check, test version history, and export PDF.
+* **Expected Result:** Downloaded PDF is multi-page, clean, and has selectable text.
 
----
-
-### **Step 30: Apply to Job & Track Application Status**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/search` & `/jobs/applications`
-* **Steps:**
-  1. Open a job detail page (`/jobs/:jobId`).
-  2. Click **Apply Now**, attach resume draft, submit application.
-  3. Navigate to `/jobs/applications`.
-* **Expected Result:** Application status shows `Submitted / Under Review`.
-
----
-
-### **Step 31: Bookmark / Save Jobs**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/search`
-* **Steps:** Click bookmark icon on job card.
-* **Expected Result:** Bookmark toggles active, job appears in saved list.
-
----
-
-### **Step 32: AI Practice Mock Interview**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/mock-interview`
-* **Steps:** Select topic `"Frontend React & JavaScript"`, answer practice questions.
-* **Expected Result:** AI evaluates response and provides instant constructive feedback score.
-
----
-
-### **Step 33: Job Seeker Pro Billing Upgrade**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/billing`
-* **Steps:** Click **Upgrade to Pro**, complete test payment with Razorpay.
-* **Expected Result:** Account tier updates to `Seeker Pro`.
+### **Step 26: Bookmarks, Practice Mock Interview & Seeker Billing**
+* **URL:** `/jobs/search`, `/jobs/mock-interview`, `/jobs/billing`, `/jobs/applications`
+* **Expected Result:** Private routes require valid `vish_seeker_token`, saved jobs toggle cleanly, mock interviews score responses, and Seeker Pro upgrades sync Zustand tier state.
 
 ---
 
 ## SECTION 6: Developer Portal (`/developer/portal/*`)
 
-### **Step 34: Generate Developer API Key**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/developer/portal/keys`
-* **Steps:** Click **Create New API Key**, enter key name `"Test Key"`, click **Generate**.
-* **Expected Result:** Displays generated API Key (e.g. `dev_live_...`).
+### **Step 27: Generate API Keys (`vish_live_*` / `vish_test_*`)**
+* **URL:** `/developer/portal/keys`
+* **Expected Result:** Generates environment-scoped API keys (`vish_test_...` for test, `vish_live_...` for production) plus `vish_pub_...` public identifiers.
 
----
+### **Step 28: API Call via `X-API-Key` & Usage Telemetry**
+* **Endpoint:** `POST http://127.0.0.1:8000/api/v1/parse` (multipart `file=@resume.pdf`) or `POST http://127.0.0.1:8000/api/v1/match` with header `X-API-Key: vish_test_...` (or `vish_live_...`)
+* **Expected Result:** Returns HTTP `200 OK` JSON response (with test watermark when using `vish_test_*`), and increments metrics on `/developer/portal/usage`.
 
-### **Step 35: API Call via `X-API-Key` & Usage Telemetry**
-* **Tool:** Postman / curl
-* **Endpoint:** `GET http://127.0.0.1:8000/api/v1/developer/candidates`
-* **Headers:** `X-API-Key: dev_live_...`
-* **Steps:** Send request in Postman, then refresh `/developer/portal/usage` page in browser.
-* **Expected Result:** API returns HTTP 200 OK, and request count increases in Developer usage graph.
+### **Step 29: Webhook Endpoint Registration & Test Delivery**
+* **URL:** `/developer/portal/webhooks`
+* **Steps:**
+  1. Copy a temporary URL from `https://webhook.site`.
+  2. Create a webhook selecting events (e.g., `candidate.parsed`, `match.completed`, `session.created`).
+  3. Click **Test Delivery** and open **View Logs**.
+* **Expected Result:** Target receives HTTP POST JSON payload `{"event": "test", "timestamp": "...", "data": {"message": "This is a test webhook delivery from Between", "webhook_id": "..."}}`, and `WebhookDeliveryLog` records HTTP `200`.
 
----
+### **Step 30: Embed Widget Token (`vish_embed_*`) & `embed.js` SDK**
+* **URL:** `/developer/portal/embed` (and `testing/embed.html`)
+* **Steps:**
+  1. Generate an embed token (`vish_embed_...`) scoped to `localhost` or `*`.
+  2. Mount `<script src="https://api.between.indevs.in/embed.js"></script>` with `Between.init({ token, container: "#between-panel" })`.
+  3. Confirm `GET /api/v1/developer/embed/validate?token=...` returns `200 OK` (`valid: true`) and console prints `[Between Embed] Widget initialized successfully.`.
+  4. Revoke the token and reload — confirm `401 Invalid or revoked embed token`.
 
-### **Step 36: Webhook Endpoint Registration, Signing & Delivery Logs Verification**
-* **Tool:** Browser + Webhook Site (`https://webhook.site`) + DevTools
-* **URL:** `http://localhost:5173/developer/portal/webhooks` or `https://between.indevs.in/developer/portal/webhooks`
-* **Detailed Steps:**
-  1. Open `https://webhook.site` in a new browser tab and copy your unique temporary Webhook URL (e.g. `https://webhook.site/abc12345-xyz-789`).
-  2. Navigate to **Developer Portal -> Webhooks** (`/developer/portal/webhooks`).
-  3. Click **Create Webhook** button.
-  4. Paste your Webhook URL into the **Endpoint URL** input field.
-  5. Select event checkboxes: `candidate.parsed`, `match.completed`, `session.created`.
-  6. Click **Create Webhook**. Save the displayed **Webhook Secret** (`whsec_...`).
-  7. On the active webhook card, click the **Test Delivery** button.
-  8. Click **View Logs** to open the side panel and inspect the HTTP delivery attempt (Status: `200 OK`, Timestamp, Latency).
-  9. Switch to your `webhook.site` tab and verify that a live HTTP POST payload was received containing:
-     * Header: `X-Between-Signature` (HMAC SHA-256 signature string)
-     * Header: `Content-Type: application/json`
-     * Body: `{"event": "test.delivery", "message": "This is a test webhook delivery from Vishleshan", "webhook_id": "..."}`
-  10. To test deletion: Click **Delete** icon on the webhook card, confirm dialog, and verify it is removed from the active list.
-* **Expected Result:** Webhooks create smoothly, test delivery returns HTTP 200 OK, delivery logs record payload status, and live requests arrive signed on `webhook.site`.
-
----
-
-### **Step 37: Embed Widget Token Generation, Iframe SDK Loader & Domain Validation Test**
-* **Tool:** Browser + Local HTML Test File + DevTools Console & Network Tab
-* **URL:** `http://localhost:5173/developer/portal/embed` or `https://between.indevs.in/developer/portal/embed`
-* **Detailed Steps:**
-  1. Navigate to **Developer Portal -> Embed UI** (`/developer/portal/embed`).
-  2. Click **Generate Embed Token** button.
-  3. Enter **Allowed Domain**: `localhost` (or `*` to allow all origins).
-  4. Check permissions checkboxes: `read`, `upload`, `chat`.
-  5. Click **Generate Token**. Copy your generated token (e.g. `vish_embed_abc123...`).
-  6. Switch snippet tabs (**HTML**, **React**, **Vue**) and click **Copy Snippet**. Verify the snippet copies cleanly to clipboard with `https://api.between.indevs.in/embed.js`.
-  7. **Live SDK Test**: Create a local file named `test_embed.html` with the following content:
-     ```html
-     <!DOCTYPE html>
-     <html>
-     <head>
-       <title>Between Embed SDK Test</title>
-       <meta charset="utf-8">
-     </head>
-     <body style="font-family: sans-serif; padding: 40px; background: #f4f4f5;">
-       <h2>Host Application Integration Test</h2>
-       <div id="between-panel"></div>
-       <script src="https://api.between.indevs.in/embed.js"></script>
-       <script>
-         Between.init({
-           token: "YOUR_COPIED_EMBED_TOKEN",
-           container: "#between-panel",
-           theme: "light"
-         });
-       </script>
-     </body>
-     </html>
-     ```
-  8. Open `test_embed.html` in your browser and press `F12` to open DevTools Console & Network tab.
-  9. Verify DevTools Console prints: `[Between Embed] Widget initialized successfully.`
-  10. Check Network tab: Verify request `GET /api/v1/developer/embed/validate?token=YOUR_TOKEN` returns HTTP 200 OK with `valid: true` and short-lived JWT token!
-  11. Verify the iframe mounts smoothly inside `#between-panel`, rendering the Between candidate upload & matching interface!
-  12. **Revocation Check**: Go back to `/developer/portal/embed`, click **Revoke** on the active token, and refresh `test_embed.html`. Verify Network tab shows `HTTP 401 Invalid or revoked embed token`.
-* **Expected Result:** Tokens generate cleanly, `embed.js` mounts the widget iframe seamlessly, domain validation passes for authorized domains, and revoking tokens blocks widget access.
-
----
-
-### **Step 38: Check Developer API Usage Billing**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/developer/portal/billing`
-* **Steps:** View monthly request quota gauge and tier limits.
-* **Expected Result:** Displays current month API consumption and tier limits.
+### **Step 31: Developer Plans & Quota Limits**
+* **URL:** `/developer/portal/billing`
+* **Expected Result:** Displays `Free` (`100` parses/mo), `Starter` (₹2,999, `1,000` parses/mo), and `Business` (₹9,999, `10,000` parses/mo).
 
 ---
 
 ## SECTION 7: Superadmin Panel (`/admin/*`)
 
-### **Step 39: Superadmin Overview Metrics**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/admin/dashboard`
-* **Steps:** Review total registered companies, sessions, candidates, and system health metrics.
-* **Expected Result:** Admin dashboard cards render cleanly.
-
----
-
-### **Step 40: Company Ban & Unban Verification**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/admin/dashboard` (Tab: **Companies**)
-* **Steps:**
-  1. Find a test company and click **Ban Company**.
-  2. Open another tab and attempt to log in as that company.
-  3. Return to admin panel and click **Unban Company**.
-* **Expected Result:** Banned company login attempt is blocked with error `Account is banned`. Unbanning restores immediate access.
-
----
-
-### **Step 41: Rotate API Key Pools & Audit Logs**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/admin/dashboard` (Tab: **Audit Logs / LLM Keys**)
-* **Steps:** View active Gemini and Groq API key rotation pools.
-* **Expected Result:** Displays active key status, model configurations, and administrative audit logs.
+### **Step 32: Moderation, Bans & LLM Key Rotation Status**
+* **URL:** `/admin/dashboard`
+* **Steps:** Review platform counts, test banning/unbanning a test company (confirm banned user login fails immediately via fail-closed Redis/DB check and unban restores access), inspect Gemini/Groq key pool status, and review `AdminBanLog` / `AdminAuditLog`.
 
 ---
 
 ## SECTION 8: Support & Reviews
 
-### **Step 42: Submit Support Ticket**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/support`
-* **Steps:** Enter email, subject `"Integration Question"`, message body, click **Submit Ticket**.
-* **Expected Result:** Ticket created with reference ID and confirmation toast.
+### **Step 33: Support Tickets (`/contact` & `/support`) & Company Reviews**
+* **Steps:** Submit a ticket at `/support` or `/contact`, check live lookup (`/api/v1/support/lookup`), and post a company review on `/jobs/companies/:companyId`.
 
 ---
 
-### **Step 43: Submit Candidate Review for Company/Session**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/jobs/companies/:companyId`
-* **Steps:** Click **Write a Review**, rate star score, enter text review, click **Submit**.
-* **Expected Result:** Review appears under company reviews list.
+## SECTION 9: Edge Cases & Fallbacks
+
+### **Step 34: Pagination, Rate Limits & LLM Fallback**
+* Verify `page`/`per_page` pagination on `/jobs/search`, `429` throttling when exceeding rate-limit buckets, and automatic Gemini -> Groq -> Ollama failover in `RotateLLMClient`.
 
 ---
 
-## SECTION 9: Cross-Cutting & Edge Case Checks
+## SECTION 10: Technical SEO, Static Prerendering & Crawler Checks
 
-### **Step 44: Candidate List Pagination Test**
-* **Tool:** Browser
-* **URL:** `http://localhost:5173/dashboard/sessions/:id` (Candidate List)
-* **Steps:** Navigate to session with >20 candidates, click Page `2`, `Next`, `Previous`.
-* **Expected Result:** Candidate list updates dynamically without page reload.
+### **Step 35: Verify Built / Live Static Prerendering**
+* **URLs:** `/`, `/resume-builder`, `/jobs`, `/jobs/search`, `/jobs/companies`, `/jobs/trends`, `/developer`, `/about`, `/contact`, `/terms`, `/privacy`, `/refund-policy`
+* **Steps:** Inspect raw HTTP response (`curl -s https://between.indevs.in/<route>` without executing JavaScript).
+* **Expected Result:**
+  * Every route returns HTTP `200` with full semantic HTML inside `<div id="root">` (zero `"Loading Between..."` suspense placeholder), unique `<title>`, unique `<meta name="description">`, `<meta name="robots" content="index, follow">`, unique `<h1>`, and self-referencing `<link rel="canonical" href="https://between.indevs.in/<route>" />`.
+  * `/terms` renders `<h1>Terms of Service</h1>` while `/privacy` renders `<h1>Privacy Policy</h1>`.
 
----
+### **Step 36: Verify `sitemap.xml`, `robots.txt` & Verification File**
+* **Expected Result:**
+  * `GET /sitemap.xml` returns HTTP `200` (`application/xml`) with the 12 canonical indexable URLs (no `/careers`, no `/hiring-safety`).
+  * `GET /robots.txt` returns HTTP `200` (`text/plain`), allows `/assets/`, disallows `/_spa.html`, `/flux_hero.html`, and `/stillwater_hero.html`, and lists `Sitemap: https://between.indevs.in/sitemap.xml`.
+  * `GET /googleb416c6dd0268a2b6.html` returns HTTP `200` directly without a `308` redirect.
 
-### **Step 45: API Rate Limit Throttling Test**
-* **Tool:** Postman / Apache Bench (`ab`) / Python Script
-* **Steps:** Send 60 requests in 10 seconds to `http://127.0.0.1:8000/api/v1/sessions`.
-* **Expected Result:** HTTP 429 Too Many Requests response after exceeding quota threshold (`Piston / API rate limit exceeded`).
-
----
-
-### **Step 46: LLM Quota Exhaustion & Fallback Chain Simulation**
-* **Tool:** Python shell
-* **Steps:**
-  1. Temporarily invalidate primary `GEMINI_API_KEY`.
-  2. Invoke `call_llm("Summarize this resume")`.
-* **Expected Result:** System logs warning, automatically fails over to **Groq Cloud API** (`llama-3.3-70b-versatile`), and returns valid response without throwing an exception to the user.
+### **Step 37: Verify Private Routes & Soft-404 Isolation**
+* **Steps:** Check HTTP headers on `/login`, `/jobs/login`, `/jobs/dashboard`, `/dashboard`, `/developer/portal/keys`, plus client DOM on `/nonexistent-test-404-page`.
+* **Expected Result:**
+  * Auth/dashboard routes return HTTP `200` with `X-Robots-Tag: noindex, nofollow` header (serving neutral `_spa.html` with zero conflicting `/` canonical).
+  * `/nonexistent-test-404-page` renders `<NotFoundPage />` (`<h1>404</h1>`), sets `<meta name="robots" content="noindex, nofollow">`, and omits `<link rel="canonical">`.

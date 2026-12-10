@@ -1,3 +1,5 @@
+> **Archive Note:** Historical security/architecture audit snapshot from June 27, 2026 (kept for reference). For current implemented controls, see [SECURITY.md](../SECURITY.md) and [README.md](../README.md).
+
 # 🏭 Vishleshan — Production Readiness Improvement Plan
 
 > **Audit Date:** June 27, 2026  

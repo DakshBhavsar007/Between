@@ -1,271 +1,173 @@
-# Vishleshan — Application Flow & Architecture Document
+# Between — Application Flow & Architecture Document
 
-> **Version:** 1.0.0
-> **Created:** 2026-07-11
-> **Status:** Active — Production Ready
+> **Version:** 1.1.0
+> **Updated:** 2026-12-10
+> **Status:** Active — Aligned with Production Codebase (`https://between.indevs.in/`)
 > **Parent Documents:**
-> - [README.md](./README.md) — Master context, vision, tech stack
-> - [SECURITY.md](./SECURITY.md) — Security policies & hardening features
-> **Audience:** Engineering, Design, QA, Product — anyone building, testing, or reviewing the platform
+> - [`README.md`](../README.md) — Platform overview, setup, agents, API reference
+> - [`SECURITY.md`](../SECURITY.md) — Security policy & privacy controls
+> **Audience:** Engineering, QA, Product — anyone building, testing, or reviewing the platform
 
 ---
 
-## 1. 📋 Document Purpose
+## 1. Document Purpose
 
-This document maps every major user journey and system process in **Vishleshan** using Mermaid diagrams. It answers the question: **"What happens when?"** — for every actor, interaction, and AI pipeline in the platform.
+This document maps every core user journey and backend pipeline in **Between** using Mermaid diagrams.
 
 ---
 
-## 2. 🗺️ Platform Overview — System Context
+## 2. Platform Overview — System Context
 
 ```mermaid
 flowchart TD
-    S([🎓 Job Seeker]) --> FE[React + Vite Frontend]
-    R([🏢 Recruiter]) --> FE
-    D([💻 Developer]) --> FE
+    S([Job Seeker]) --> FE[React 18 + Vite 8 Frontend\nVercel Static Prerender + SPA]
+    R([Recruiter]) --> FE
+    D([Developer]) --> FE
 
-    FE -->|REST JSON over HTTPS| DJ[Django REST Backend]
+    FE -->|REST JSON over HTTPS| DJ[Django 5 Backend\napi.between.indevs.in]
 
-    DJ -->|Sync ORM queries| PG[(Supabase PostgreSQL\nUsers · Sessions · Candidates)]
-    DJ -->|Semantic embeddings| DB[(ChromaDB Vector Store\nResume Embeddings)]
-    DJ -->|Rate Limits & Blacklist| RD[(Redis Cache\nJWT Blacklist · IP limits)]
-    DJ -->|Asynchronous tasks| CEL[Celery Workers\nResume Parsing · Matching]
-    DJ -->|Payment metadata| RP[Razorpay Gateway]
-    DJ -->|Email triggers| EMAIL[SMTP Email Service]
+    DJ -->|ORM queries| PG[(Neon PostgreSQL\n41 Models)]
+    DJ -->|Semantic embeddings| VDB[(ChromaDB / Embeddings)]
+    DJ -->|Rate limits, bans, JWT blacklist| RD[(Redis Cache & Broker)]
+    DJ -->|Async tasks| CEL[Celery Workers\nprocess_resume_batch · Google Sync]
+    DJ -->|Subscriptions| RP[Razorpay Gateway]
+    DJ -->|Transactional Emails & OTP| COM[Brevo Email + 2Factor SMS]
 
-    CEL -->|Uses Multi-Agent Pipeline| AG[Vishleshan AI Agents\nParser · Matcher · Fraud Detection]
-    AG -->|API key rotation| ROT[RotateLLMClient]
-    ROT -->|Load balanced calls| GEM[Google Gemini API]
+    CEL -->|Multi-Agent Pipeline| AG[Between AI Agents\nParser · Matcher · ATS · Enhancer · Interview]
+    AG -->|API key rotation + failover| ROT[RotateLLMClient]
+    ROT -->|Primary| GEM[Google Gemini API]
+    ROT -->|Fallback| GRQ[Groq / Ollama]
 ```
 
 ---
 
-## 3. 👤 Job Seeker Journey
-
-### 3.1 Full Candidate Lifecycle
+## 3. Job Seeker Journey (`/jobs/*` & `/resume-builder`)
 
 ```mermaid
 flowchart TD
-    START([🎓 New Seeker\nVisits Vishleshan]) --> REG
+    START([New Seeker\nVisits Between]) --> BROWSE
 
-    REG[Register with Email\nor Google OAuth]
-    REG --> ROLE[Role Auto-assigned: SEEKER]
+    BROWSE{Public Entry?} -->|Resume Builder| RB[/resume-builder\nPublic SEO Landing + 7 Templates/]
+    BROWSE -->|Jobs Portal| JB[/jobs · /jobs/search · /jobs/companies/]
+    BROWSE -->|Register / Login| REG[/jobs/register or Google/GitHub OAuth/]
 
-    ROLE --> ONBOARD[Complete Profile Details]
-    ONBOARD --> PROFILE[Fill: Name · Location\nJob Title · Skills\nExperience · Target Category]
+    REG --> PROF[Complete Profile & Upload Resume PDF/DOCX]
+    PROF --> PARSE[ResumeParsingAgent + SkillNormalizationAgent\nAuto-syncs Skills & Experience]
 
-    PROFILE --> UPLOAD[Upload Resume\nPDF or DOCX]
-    UPLOAD --> PARSER[AI Resume Parser Agent\nExtracts Skills & Details]
+    PARSE --> GAP[Open Job Detail /jobs/:jobId\nView Skills Gap Analysis]
+    RB -->|Sign in on action| EDITOR[/resume-builder/edit/:resumeId\nDrafts · Versions · ATS Check · ReportLab PDF/]
 
-    PARSER --> SYNC[Auto-sync parsed details\nto Seeker Profile]
-    SYNC --> DASH[Seeker Dashboard\n100% Completed Profile]
+    GAP --> APPLY[/jobs/apply/:jobId\nWrite Cover Letter with AI + Submit/]
+    APPLY --> TRACK[/jobs/applications\nTrack Status Pipeline/]
 
-    DASH --> BROWSE{What does\nseeker do?}
-
-    BROWSE -->|Browse Jobs| BOARD[Jobs Board\nSee Legitimacy Score on each]
-    BROWSE -->|AI Resume Enhancer| OPTIMIZE[ATS Resume Optimizer\nGet suggestions vs Target Role]
-    BOARD --> FILTER[Filter by:\nLocation · Job Type · Verified]
-    FILTER --> VIEW[View Job Details\nSee Match Score %]
-
-    VIEW --> APPLY{Already\nApplied?}
-    APPLY -->|Yes| BADGE[Show Disabled\nApplied Status]
-    APPLY -->|No| DO_APPLY[One-click Apply\nSends synced profile data]
-
-    DO_APPLY --> CONFIRM[Confirmation:\nApplication Submitted]
-    CONFIRM --> TRACK[Track in Dashboard:\nApplication History]
-
-    TRACK --> STATUS{Recruiter\nUpdates Status}
-    STATUS -->|Shortlisted| EVAL_MCQ[Attempt MCQ Round\nGenerated by AI]
-    STATUS -->|Rejected| REJ_EMAIL[Receive Status Update\nRejected email]
-    
-    EVAL_MCQ --> EVAL_CODE[Attempt Coding Round\nSolve Algorithmic Challenges]
-    EVAL_CODE --> EVAL_INT[Attempt AI Conversational\nMock Interview Round]
-    EVAL_INT --> HIRE_DEC{Hiring\nDecision}
-    HIRE_DEC -->|Hired| HIRED[Receive Congratulations\nOffer letter generated]
+    TRACK --> ROUND{Recruiter Advances Round?}
+    ROUND -->|MCQ / Coding / Interview| TEST[/test/entry -> MCQ -> Coding -> AI Interview/]
+    ROUND -->|Hired| OFFER[Download & Accept Offer Letter]
 ```
 
 ---
 
-## 4. 🏢 Recruiter Journey
-
-### 4.1 Full Recruiter Lifecycle
+## 4. Recruiter Journey (`/dashboard/*`)
 
 ```mermaid
 flowchart TD
-    START([🏢 New Recruiter\nVisits Vishleshan]) --> REG
+    START([Recruiter Visits Between]) --> AUTH[/login or Google/GitHub OAuth/]
+    AUTH --> DASH[/dashboard\nProtectedRoute Verified/]
 
-    REG[Register with Email\nor Google OAuth]
-    REG --> ROLE[Select Role: RECRUITER]
-    ROLE --> PROF[Complete Company Profile:\nName · Website · Industry\nSize · Location · Description]
-    PROF --> LOGO[Upload Company Logo]
-    LOGO --> DASH[Employer Dashboard]
+    DASH --> SESS[/dashboard/sessions/new\nCreate Session + AI JD Generator + Rounds Config/]
+    SESS --> INGEST{Ingestion Mode}
+    INGEST -->|Single / ZIP| UP[POST /api/v1/ingest/upload or /zip]
+    INGEST -->|Google Workspace| GSYNC[Sync Gmail · Drive Folder · Google Form]
 
-    DASH --> ACTION{What does\nrecruiter do?}
+    UP & GSYNC --> CEL[Celery Worker: process_resume_batch\nParses + Normalizes + Matches]
+    CEL --> REVIEW[/dashboard/sessions/:id\nCandidate Pipeline · Match Score · Clusters/]
 
-    ACTION -->|Post a Job| POST[Create Job Session:\nTitle · Description · Rounds Config]
-    ACTION -->|Scan for Fraud| SCAN[Scan Job Posting/Resume\nFor Scam indicators]
-    ACTION -->|View Candidates| BROWSE[View Applicants\nSorted by Match Score]
-
-    POST --> MATCH[Celery Batch Processing\nComputes Match & Fraud Scores]
-    MATCH --> APPLICANTS[Candidates Evaluated\nScores stored in DB]
-
-    BROWSE --> REVIEW[Review Applicant List\nFilter by Location/Skills]
-    REVIEW --> CANDIDATE_VIEW[View Candidate Details\nRead ATS Compatibility Report]
-    CANDIDATE_VIEW --> STATUS_SET{Set Application\nStatus}
-    STATUS_SET -->|Shortlisted| SHORT[Status: Shortlisted\nEmail Sent to Seeker]
-    STATUS_SET -->|Rejected| REJECT[Status: Rejected\nEmail Sent to Seeker]
-    SHORT --> INTERVIEW[Status: Interview Scheduled\nEmail Sent to Seeker]
-    INTERVIEW --> HIRE_DEC{Hiring\nDecision}
-    HIRE_DEC -->|Hire| HIRED[Status: Hired\nGenerate Offer Letter]
+    REVIEW --> CHAT[/dashboard/ai-recruiter\nNatural Language Pool Search/]
+    REVIEW --> ACT{Candidate Decision}
+    ACT -->|Forward| RND[Send Assessment Round Test Token]
+    ACT -->|Hire| HIR[Upload Offer Letter up to 10MB + Notify Seeker]
 ```
 
 ---
 
-## 5. 📄 Resume Upload & ATS Parsing Flow
+## 5. Resume Upload, ATS Evaluation & Builder Export Flow
 
 ```mermaid
 flowchart TD
-    A([Candidate uploads\nresume]) --> B[Select File\nPDF or DOCX]
+    A([Candidate uploads PDF/DOCX/TXT]) --> B{Client & Server\nValidation <= 10MB}
+    B -->|Invalid| C[400 Error Returned]
+    B -->|Valid| D[POST /api/v1/seeker/resume/upload\nor /drafts/import-file]
 
-    B --> C{Client-side\nValidation}
-    C -->|Wrong format| D[Error: Only PDF/DOCX supported]
-    C -->|File too large| E[Error: Max size is 10MB]
-    C -->|Valid| F[POST /api/v1/seeker/resume/upload]
-
-    D --> B
-    E --> B
-
-    F --> G[Django REST parser]
-    G --> H{Server-side\nFile Validation}
-    H -->|Invalid| I[400 Error: Format rejected]
-    H -->|Valid| J[Save file locally\nuploads/seekers/seekerId/uuid.pdf]
-
-    J --> K[Celery async task trigger\nparse_resume_job]
-    K --> L[Candidate sees:\nAI Ingesting details...]
-
-    L --> M[Resume Parser Agent\nExtracts raw text via PyMuPDF]
-    M --> N[NLP Extraction Pipeline\nIdentify sections: Experience, Skills, Education]
-    
-    N --> O[Skill Normalization Agent\nMap raw skills to 1000+ standard taxonomy]
-    O --> P[ATS Compatibility Agent\nCalculates ATS Report and Scores]
-    P --> Q[Auto-sync details to seeker profile]
-    Q --> R[Dashboard updated with parsed data]
+    D --> E[ResumeParsingAgent extracts sections\nSkillNormalizationAgent maps canonical taxonomy]
+    E --> F[ATSCompatibilityAgent computes\nFormatting, Structure & Keyword Score]
+    F --> G[Sync to ResumeDraft / Seeker Profile]
+    G --> H[Export selectable multi-page PDF via ReportLab\nresume_pdf_renderer.py]
 ```
 
 ---
 
-## 6. 🎙️ AI Evaluation & Interview Flow
+## 6. Candidate Assessment Round Flow (`/test/*`)
 
 ```mermaid
 sequenceDiagram
     actor Candidate
-    participant FE as React Frontend
+    participant FE as React Frontend (/test/*)
     participant DJ as Django Backend
-    participant AG as AI Interview Agent
-    participant DB as Supabase DB
+    participant SB as Piston / Wandbox Sandbox
+    participant AG as Interview Agent
 
-    Candidate->>FE: Click: Start Evaluation Round
-    FE->>DJ: GET /api/v1/sessions/{session_id}/rounds
+    Candidate->>FE: Open /test/entry?token=...
+    FE->>DJ: POST /api/v1/test/validate-token
+    DJ-->>FE: Context & Assigned Rounds
 
-    alt MCQ Round
-        DJ->>AG: Generate custom technical MCQs matching JD
-        AG-->>DJ: Return MCQs list
-        DJ-->>FE: Load MCQ interface
+    alt MCQ Round (/test/mcq)
+        FE->>DJ: GET /api/v1/test/mcq-questions
         Candidate->>FE: Submit answers
-        FE->>DJ: POST /api/v1/rounds/{round_id}/submit-mcq
-        Note over DJ: Auto-grade and save score to DB
-    else Coding Round
-        DJ->>AG: Generate coding problems (Python/JS)
-        AG-->>DJ: Return challenges
-        DJ-->>FE: Render custom code editor
-        Candidate->>FE: Write & Run Code against test cases
-        Candidate->>FE: Submit final code
-        FE->>DJ: POST /api/v1/rounds/{round_id}/submit-code
-        Note over DJ: Save coding score to DB
-    else AI Voice/Chat Mock Interview
-        FE->>DJ: GET /api/v1/rounds/{round_id}/interview/next-question
-        DJ->>AG: Generate question based on resume + JD
-        AG-->>DJ: Question text
-        DJ-->>FE: Speak question (TTS) or show text
-        Candidate->>FE: Answer via audio (STT) or chat input
-        FE->>DJ: POST /api/v1/rounds/{round_id}/interview/submit-answer
-        Note over DJ: Evaluate answer & store response
-        Note over FE,DJ: Loop for 5 conversational questions
-        FE->>DJ: POST /api/v1/rounds/{round_id}/interview/complete
-        DJ->>AG: Generate final scorecard & feedback report
-        AG-->>DJ: Scorecard JSON
-        DJ->>DB: Save interview results
-        DJ-->>FE: Render final interview performance report
+        FE->>DJ: POST /api/v1/test/submit-mcq
+    else Coding Round (/test/coding)
+        FE->>DJ: GET /api/v1/test/coding-problems
+        Candidate->>FE: Run code against test cases
+        FE->>DJ: POST /api/v1/test/run-code
+        DJ->>SB: Execute inside remote sandbox
+        SB-->>DJ: stdout / stderr / test pass count
+        FE->>DJ: POST /api/v1/test/submit-coding
+    else AI Interview Round (/test/interview)
+        FE->>DJ: GET /api/v1/test/interview-questions
+        loop Conversational Turns
+            Candidate->>FE: Audio STT / text response
+            FE->>DJ: POST /api/v1/test/submit-interview-answer
+        end
+        FE->>DJ: POST /api/v1/test/finalize-interview
+        DJ->>AG: Compute evaluation scorecard
+        AG-->>DJ: Scorecard & feedback saved
     end
 ```
 
 ---
 
-## 7. 🔍 Fraud Score (Trust Score) Flow
+## 7. Authentication, Route Protection & Crawler Isolation Flow
 
 ```mermaid
 flowchart TD
-    A([Recruiter posts job\nor Seeker scans URL]) --> B[Scan request submitted]
-    B --> C[Fraud Detection Agent triggered]
+    REQ([Incoming Request]) --> VERCEL{Vercel Edge Routing}
 
-    C --> D1{Website Domain\nreachable?}
-    C --> D2{Corporate domain\nmatches email?}
-    C --> D3{Salary ranges\nrealistic vs market?}
-    C --> D4{LinkedIn page\nexists?}
-    C --> D5{Boilerplate scan\ncloned text?}
+    VERCEL -->|Static public route\ne.g. / /about /resume-builder /jobs| PREREND[Serve Prerendered .html\nindex, follow + self-canonical + full H1/DOM]
+    VERCEL -->|Private / Auth prefix| HDR[Add HTTP X-Robots-Tag: noindex, nofollow\nRewrite internally to /_spa.html]
+    VERCEL -->|Dynamic / 404 route| SPA[Rewrite to neutral /_spa.html\nNo conflicting homepage canonical]
 
-    D1 -->|No| P1[Penalty: site offline]
-    D2 -->|No| P2[Penalty: public email domain]
-    D3 -->|No| P3[Penalty: scam salary]
-    D4 -->|No| P4[Penalty: ghost presence]
-    D5 -->|Yes| P5[Penalty: copied content]
-
-    P1 & P2 & P3 & P4 & P5 --> CALC[Compute Trust Score /100\nAssign Risk level: Low/Med/High]
-    CALC --> DB[Save scan history to DB]
-    DB --> FE[Render detailed interactive safety metrics]
+    HDR & SPA --> CLIENT{Client Route Guard}
+    CLIENT -->|Recruiter /dashboard/* without valid vish_jwt| RLOG[Redirect to /login]
+    CLIENT -->|Seeker private route without valid vish_seeker_token| SLOG[Redirect to /jobs/login]
+    CLIENT -->|Logout / Ban Event| BLK[Redis Token Blacklist / AdminBanLog\nAtomic transaction.on_commit cache clear]
 ```
 
 ---
 
-## 8. 🔐 Authentication & Token Blacklisting Flow
+## 8. Related Documents
 
-```mermaid
-flowchart TD
-    A([User clicks login/logout]) --> B{Action?}
-
-    B -->|Login| C[Submit Credentials]
-    C --> D{Verify Password hash}
-    D -->|Invalid| E[Increment Redis IP attempts]
-    E --> F{IP limits exceeded?}
-    F -->|Yes| G[Lock IP in Redis for 15 min]
-    F -->|No| H[Error: Invalid login]
-
-    D -->|Valid| I[Generate JWT access + refresh tokens]
-    I --> J[Store active session]
-
-    B -->|Logout| K[POST /api/v1/auth/logout]
-    K --> L[Extract Bearer token from header]
-    L --> M[Save token to Redis blacklist\nblacklist:token with TTL 7 days]
-    M --> N[Confirm logout to client]
-
-    N --> O{User requests resource?}
-    O --> P[Auth decorator inspects token]
-    P --> Q{Is token in Redis blacklist?}
-    Q -->|Yes| R[Return 401: Logged Out / Unauthorized]
-    Q -->|No| S[Validate signature and grant access]
-```
-
----
-
-## 9. 📁 Related Documents
-
-| Document | Purpose | Status |
-|----------|---------|--------|
-| [README.md](./README.md) | Platform context, multi-agent details, setup | ✅ Active (v1.0.0) |
-| [SECURITY.md](./SECURITY.md) | Auth policies, data security, hardening features | ✅ Active (v1.0.0) |
-| `testing/workflow_diagram_employer.png` | Visual flowchart of employer & trust scores | ✅ Active (v1.0.0) |
-
----
-
-*© 2026 Vishleshan AI. Confidential — Internal Use Only.*
-*AppFlow Version 1.0.0 | Created: 2026-07-11 | Author: Vishleshan Engineering Team*
+| Document | Purpose |
+|----------|---------|
+| [`README.md`](../README.md) | Platform overview, architecture, agents, Quick Start |
+| [`SECURITY.md`](../SECURITY.md) | Vulnerability disclosure policy & implemented controls |
+| [`testing/system_inventory.md`](./system_inventory.md) | Complete module, ORM model, Celery task, and route inventory |
+| [`testing/manual_testing_guide.md`](./manual_testing_guide.md) | Step-by-step QA verification guide |

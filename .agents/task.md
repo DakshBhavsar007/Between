@@ -54,4 +54,8 @@
 - [x] Implement AI Job Description Generator for Recruiter Session workspace (`NewSessionPage.jsx` and `jd_generator_agent.py` backend)
 - [x] Implement AI Cover Letter Generator for Seeker Apply Page (`UserApply.jsx` and `cover_letter_agent.py` backend)
 - [x] Implement dynamic CSS-based Hiring Funnel analytics visualization inside Recruiter Session Workspace (`SessionWorkspacePage.jsx`)
+- [x] Remove Fraud Detection / Hiring Safety feature (`cdbd239`, `8b143c7`) and clean up obsolete sitemap/footer references
+- [x] Implement build-time static prerendering (`Vite SSR` + `scripts/prerender.mjs` + `dist/_spa.html`), centralized SEO metadata (`src/seo/routeMeta.js`, `RouteSEO.jsx`), `SeekerProtectedRoute.jsx`, canonical tags, `X-Robots-Tag` headers (`vercel.json`), and `get_public_job` `NameError` fix (`backend/api/views/jobs.py`)
+- [x] Verify live production deployment (`https://between.indevs.in/`) across all public, auth, verification, and 404 routes
+- [x] Audit and synchronize all project documentation (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `frontend/README.md`, `testing/*.md`) with the current codebase
 
