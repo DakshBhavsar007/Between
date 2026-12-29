@@ -202,7 +202,8 @@ PHOTO_DIR = os.getenv("PHOTO_DIR", "photos")
 DATA_UPLOAD_MAX_MEMORY_SIZE = 10485760
 FILE_UPLOAD_MAX_MEMORY_SIZE = 10485760
 
-# Email settings using django-anymail for Brevo (HTTP-based API to bypass Render SMTP block)
+# Email provider selection (defaults to "brevo" for safe staged rollout & instant rollback)
+# Supported values: "brevo" (django-anymail HTTP API) | "zeptomail" (Zoho CPaaS HTTPS API)
 INSTALLED_APPS += [
     'anymail',
 ]
@@ -211,6 +212,21 @@ ANYMAIL = {
     "BREVO_API_KEY": os.getenv("BREVO_API_KEY"),
 }
 
-EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
-DEFAULT_FROM_EMAIL = os.getenv("MAIL_FROM", "Between <support@between.indevs.in>")
+EMAIL_PROVIDER = (os.getenv("EMAIL_PROVIDER") or "brevo").strip().lower()
+ZOHO_CPAAS_API_URL = (os.getenv("ZOHO_CPAAS_API_URL") or "https://cpaas.zoho.in/v1.1/email").strip()
+ZOHO_CPAAS_API_KEY = (os.getenv("ZOHO_CPAAS_API_KEY") or "").strip()
+ZOHO_CPAAS_TIMEOUT = float((os.getenv("ZOHO_CPAAS_TIMEOUT") or "15").strip())
+
+if EMAIL_PROVIDER == "zeptomail":
+    EMAIL_BACKEND = "api.services.zeptomail_backend.ZohoCPaaSEmailBackend"
+elif EMAIL_PROVIDER == "brevo":
+    EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
+else:
+    raise ValueError(
+        f"Critical Error: Unsupported EMAIL_PROVIDER '{EMAIL_PROVIDER}'. "
+        "Expected 'brevo' or 'zeptomail'."
+    )
+
+DEFAULT_FROM_EMAIL = (os.getenv("MAIL_FROM") or "Between AI <support@between.indevs.in>").strip()
+SERVER_EMAIL = (os.getenv("SERVER_EMAIL") or "support@between.indevs.in").strip()
 

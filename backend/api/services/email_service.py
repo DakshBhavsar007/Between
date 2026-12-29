@@ -11,12 +11,22 @@ import os
 import logging
 from django.core.mail import EmailMultiAlternatives
 from django.conf import settings
+from api.services.zeptomail_backend import mask_email, sanitize_error_text
 
 logger = logging.getLogger(__name__)
 
-# Sender address — falls back to settings.DEFAULT_FROM_EMAIL
-FROM_EMAIL = getattr(settings, "DEFAULT_FROM_EMAIL", "noreply@between.indevs.in")
+# Sender address — kept for backward compatibility; send_email() resolves dynamically from settings.
+DEFAULT_FALLBACK_FROM_EMAIL = "Between AI <support@between.indevs.in>"
+FROM_EMAIL = getattr(settings, "DEFAULT_FROM_EMAIL", DEFAULT_FALLBACK_FROM_EMAIL)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://between.indevs.in")
+
+
+def _get_from_email() -> str:
+    """Resolve the active sender dynamically from Django settings."""
+    configured = getattr(settings, "DEFAULT_FROM_EMAIL", None)
+    if configured and str(configured).strip():
+        return str(configured).strip()
+    return DEFAULT_FALLBACK_FROM_EMAIL
 
 
 def build_between_email_html(
@@ -141,22 +151,25 @@ def build_between_email_html(
 
 def send_email(to_email: str, subject: str, html_body: str = "", text_body: str = "") -> bool:
     """
-    Core helper — sends email with HTML & plain text support.
+    Core helper — sends email with HTML & plain text support via active Django EMAIL_BACKEND.
     """
+    recipient_hint = mask_email(to_email)
     try:
         msg = EmailMultiAlternatives(
             subject=subject.strip(),
             body=text_body or "Please view this email in an HTML-capable email client.",
-            from_email=FROM_EMAIL,
+            from_email=_get_from_email(),
             to=[to_email.strip()],
         )
         if html_body:
             msg.attach_alternative(html_body, "text/html")
         msg.send(fail_silently=False)
-        logger.info("Email successfully sent to %s: %s", to_email, subject)
+        logger.info("Email successfully dispatched to %s", recipient_hint)
         return True
     except Exception as exc:
-        logger.warning("Email send failed to %s (%s): %s", to_email, subject, exc)
+        api_key = getattr(settings, "ZOHO_CPAAS_API_KEY", "") or ""
+        safe_err = sanitize_error_text(str(exc), api_key)
+        logger.warning("Email send failed to %s (%s): %s", recipient_hint, type(exc).__name__, safe_err)
         return False
 
 
