@@ -65,9 +65,10 @@ def ats_score_view(request):
         
         # Resolve JD from job_id if provided
         if job_id and not job_description:
-            session = Session.objects.filter(id=job_id).first()
-            if session:
-                job_description = session.job_description
+            session = Session.objects.filter(id=job_id, status="active").first()
+            if not session:
+                return JsonResponse(error_response("Job not found"), status=404)
+            job_description = session.job_description
                 
         if not resume_text or not job_description:
             return JsonResponse(error_response("Both resume_text and job_description or job_id are required"), status=400)

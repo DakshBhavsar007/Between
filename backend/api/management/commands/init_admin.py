@@ -11,22 +11,20 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         username = os.getenv("ADMIN_USERNAME", "admin").strip('"\'')
         email = os.getenv("ADMIN_EMAIL", "admin@between.com").strip('"\'')
-        password = os.getenv("ADMIN_PASSWORD", "Between@Admin#2026").strip('"\'')
+        explicit_password = (os.getenv("ADMIN_PASSWORD") or "").strip('"\'')
 
         try:
-            user, created = User.objects.get_or_create(username=username, defaults={"email": email})
-            user.email = email
-            user.set_password(password)
-            user.is_staff = True
-            user.is_superuser = True
-            user.save()
-
-            if created:
+            user = User.objects.filter(username=username).first() or User.objects.filter(email=email).first()
+            if not user:
+                if not explicit_password:
+                    self.stdout.write(self.style.WARNING("ADMIN_PASSWORD not set; skipping superuser creation."))
+                    return
+                User.objects.create_superuser(username=username, email=email, password=explicit_password)
                 self.stdout.write(self.style.SUCCESS(f"Superuser '{username}' created successfully!"))
-                logger.info(f"Superuser '{username}' created.")
+                logger.info("Superuser '%s' created.", username)
             else:
-                self.stdout.write(self.style.SUCCESS(f"Superuser '{username}' refreshed successfully!"))
-                logger.info(f"Superuser '{username}' updated.")
+                self.stdout.write(self.style.SUCCESS(f"Superuser '{username}' already exists; password left unchanged."))
+                logger.info("Superuser '%s' already exists; password left unchanged.", username)
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f"Error creating/updating superuser: {e}"))
-            logger.error(f"Error creating superuser: {e}")
+            self.stdout.write(self.style.ERROR("Error initializing superuser."))
+            logger.error("Error initializing superuser (%s).", type(e).__name__)

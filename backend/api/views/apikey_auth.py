@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
+import logging
+from api.decorators import require_recruiter_jwt
 from api.models import Company, APIKey
+
+logger = logging.getLogger(__name__)
 from auth.utils import (
     generate_api_key,
     verify_api_key as verify_api_key_bcrypt,
@@ -23,19 +27,14 @@ from models.schemas import success_response, error_response
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 
 @csrf_exempt
+@require_recruiter_jwt
 def generate_key_endpoint(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
-        user_id = data.get("user_id")
-        label = data.get("label", "Default Key")
-        if not user_id:
-            return JsonResponse(error_response("user_id is required"), status=400)
-
-        user = Company.objects.filter(id=user_id).first()
-        if not user:
-            return JsonResponse(error_response("User not found"), status=404)
+        data = json.loads(request.body or "{}")
+        label = str(data.get("label") or "Default Key")[:100]
+        user = request.company
 
         raw_key, key_hash = generate_api_key()
 
@@ -54,7 +53,8 @@ def generate_key_endpoint(request):
             "message": "Save this key securely — it will NOT be shown again.",
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("generate_key_endpoint failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt

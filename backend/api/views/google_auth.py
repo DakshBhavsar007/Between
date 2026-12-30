@@ -22,29 +22,33 @@ CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID")
 CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET")
 
 def verify_google_token(token):
-    # Method 1: Verify as ID token (JWT)
-    try:
-        idinfo = id_token.verify_oauth2_token(token, requests.Request(), CLIENT_ID)
-        return {
-            "email": idinfo["email"].strip().lower(),
-            "name": idinfo.get("name", "Google User")
-        }
-    except Exception as e:
-        logger.info("Google token not verified as ID token, trying as access token: %s", e)
+    # Method 1: Verify as ID token (JWT) — require CLIENT_ID and email_verified=True
+    if CLIENT_ID:
+        try:
+            idinfo = id_token.verify_oauth2_token(token, requests.Request(), CLIENT_ID)
+            if not idinfo.get("email_verified", False):
+                raise ValueError("Google email is not verified")
+            return {
+                "email": idinfo["email"].strip().lower(),
+                "name": idinfo.get("name", "Google User")
+            }
+        except Exception as e:
+            logger.info("Google token not verified as ID token (%s)", type(e).__name__)
 
-    # Method 2: Verify as Access token
+    # Method 2: Verify as Access token — require email_verified=True
     try:
-        url = f"https://www.googleapis.com/oauth2/v3/userinfo?access_token={token}"
+        from urllib.parse import quote
+        url = f"https://www.googleapis.com/oauth2/v3/userinfo?access_token={quote(str(token), safe='')}"
         req = urllib.request.Request(url)
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=8.0) as response:
             data = json.loads(response.read().decode())
-            if "email" in data:
+            if data.get("email") and data.get("email_verified") is True:
                 return {
                     "email": data["email"].strip().lower(),
                     "name": data.get("name") or data.get("given_name") or "Google User"
                 }
     except Exception as e:
-        logger.error("Failed to verify Google token: %s", e)
+        logger.error("Failed to verify Google token (%s)", type(e).__name__)
 
     raise ValueError("Invalid Google credentials")
 

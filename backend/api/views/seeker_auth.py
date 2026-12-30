@@ -188,7 +188,7 @@ def register(request):
         if not isinstance(skills, list):
             skills = [s.strip() for s in str(skills).split(",") if s.strip()]
 
-        resume_file_path = data.get("resume_file_path", "").strip() or None
+        resume_file_path = None
         resume_data = data.get("resume_data") or {}
 
         seeker = JobSeekerAccount.objects.create(
@@ -202,8 +202,8 @@ def register(request):
             resume_file_path=resume_file_path,
             resume_data=resume_data,
             tier="free",
-            phone_verified=data.get("phone_verified", False),
-            email_verified=data.get("email_verified", False),
+            phone_verified=False,
+            email_verified=False,
         )
 
         token = _make_seeker_token(seeker)
@@ -303,9 +303,6 @@ def update_profile(request):
         if "open_to" in data:
             seeker.open_to = data["open_to"]
             fields_changed.append("open_to")
-        if "resume_file_path" in data and data["resume_file_path"]:
-            seeker.resume_file_path = data["resume_file_path"]
-            fields_changed.append("resume_file_path")
         
         # Handle experience and education inside resume_data
         if "experience" in data or "education" in data or "resume_data" in data:

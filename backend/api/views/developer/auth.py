@@ -40,8 +40,8 @@ def register(request):
             company_name=company_name,
             email=email,
             password_hash=hashed_pwd,
-            tier=data.get("tier", "free"),
-            is_verified=True,
+            tier="free",
+            is_verified=False,
             verification_token=verification_token,
             website_url=data.get("website_url")
         )
@@ -133,8 +133,7 @@ def login(request):
         if not pwd_context.verify(password[:72], dev.password_hash):
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
-        comp = Company.objects.filter(email=email).first()
-        if comp and getattr(comp, "is_banned", False):
+        if getattr(dev, "is_banned", False):
             return JsonResponse(error_response("You are banned by admin. Please contact support."), status=403)
 
         payload = {

@@ -68,8 +68,8 @@ def register(request):
             founded_year=parsed_founded,
             website_url=website_url,
             about=about,
-            email_verified=bool(is_email_verified),
-            phone_verified=bool(is_phone_verified)
+            email_verified=False,
+            phone_verified=False
         )
 
         secret = "vish_live_" + secrets.token_urlsafe(24)
@@ -549,14 +549,14 @@ def upload_logo(request):
         if file.size > 5 * 1024 * 1024:
             return JsonResponse(error_response("File size must be under 5 MB"), status=400)
 
-        allowed_ext = (".png", ".jpg", ".jpeg", ".svg", ".webp")
+        allowed_ext = (".png", ".jpg", ".jpeg", ".webp")
         ext = os.path.splitext(file.name.lower())[1]
         if ext not in allowed_ext:
-            return JsonResponse(error_response("Only PNG, JPG, JPEG, SVG, or WEBP images are allowed"), status=400)
+            return JsonResponse(error_response("Only PNG, JPG, JPEG, or WEBP images are allowed"), status=400)
 
         import base64
         file_content = file.read()
-        mime_type = "image/png" if ext == ".png" else "image/svg+xml" if ext == ".svg" else "image/webp" if ext == ".webp" else "image/jpeg"
+        mime_type = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
         base64_encoded = base64.b64encode(file_content).decode("utf-8")
         logo_url_path = f"data:{mime_type};base64,{base64_encoded}"
 
@@ -654,14 +654,37 @@ def cross_portal_login(request):
         if token and token.startswith("Bearer "):
             token = token.split(" ", 1)[1]
 
-        # Decode token to find email
+        # Reject blacklisted, reset-purpose, or scoped embed tokens on cross-portal login
+        try:
+            if redis_client.exists(f"blacklist:{token}"):
+                return JsonResponse(error_response("Token has been revoked"), status=401)
+        except Exception:
+            pass
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+            if payload.get("purpose") or payload.get("scope") == "embed_widget" or payload.get("is_admin"):
+                return JsonResponse(error_response("Token cannot be used for cross-portal login"), status=403)
             email = payload.get("email")
             if not email:
                 return JsonResponse(error_response("Invalid token payload"), status=400)
-        except Exception as jwt_err:
-            return JsonResponse(error_response(f"Invalid token: {str(jwt_err)}"), status=401)
+        except Exception:
+            return JsonResponse(error_response("Invalid token"), status=401)
+
+        # Require verified source account to prevent unverified signup -> account takeover
+        source_verified = False
+        if payload.get("company_id"):
+            src = Company.objects.filter(id=payload["company_id"], is_active=True, is_banned=False).first()
+            source_verified = bool(src and getattr(src, "email_verified", False) and src.email.strip().lower() == email.strip().lower())
+        elif payload.get("seeker_id"):
+            from api.models import JobSeekerAccount
+            src = JobSeekerAccount.objects.filter(id=payload["seeker_id"], is_active=True, is_banned=False).first()
+            source_verified = bool(src and getattr(src, "email_verified", False) and src.email.strip().lower() == email.strip().lower())
+        elif payload.get("developer_id"):
+            from api.models import DeveloperAccount
+            src = DeveloperAccount.objects.filter(id=payload["developer_id"], is_banned=False).first()
+            source_verified = bool(src and getattr(src, "is_verified", False) and src.email.strip().lower() == email.strip().lower())
+        if not source_verified:
+            return JsonResponse(error_response("Please verify your email address before switching portals."), status=403)
 
         email = email.strip().lower()
         if target_role == "recruiter":
@@ -730,7 +753,7 @@ def cross_portal_login(request):
                         email=email,
                         password_hash=pwd_context.hash(secrets.token_urlsafe(16)),
                         tier="free",
-                        is_verified=True
+                        is_verified=False
                     )
                     try:
                         test_secret = "vish_test_" + secrets.token_urlsafe(24)

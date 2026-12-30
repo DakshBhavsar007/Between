@@ -13,16 +13,19 @@ def ensure_default_superuser(sender=None, **kwargs):
         user = User.objects.filter(username=username).first() or User.objects.filter(email=admin_email).first()
         if not user:
             User.objects.create_superuser(username=username, email=admin_email, password=admin_password)
-            print(f"[INIT] Superuser '{username}' ({admin_email}) created successfully.")
+            print(f"[INIT] Superuser '{username}' created.")
         else:
-            user.username = username
-            user.email = admin_email
-            user.set_password(admin_password)
-            user.is_staff = True
-            user.is_superuser = True
-            user.is_active = True
-            user.save()
-            print(f"[INIT] Superuser '{username}' ({admin_email}) password & permissions synced.")
+            # Never overwrite an existing superuser's password during post_migrate.
+            changed = []
+            if not user.is_staff:
+                user.is_staff = True
+                changed.append("is_staff")
+            if not user.is_superuser:
+                user.is_superuser = True
+                changed.append("is_superuser")
+            if changed:
+                user.save(update_fields=changed)
+            print(f"[INIT] Superuser '{username}' already exists; password left unchanged.")
     except Exception as e:
         print(f"[INIT] Superuser sync skipped: {e}")
 

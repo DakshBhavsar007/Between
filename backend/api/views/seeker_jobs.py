@@ -496,11 +496,8 @@ def apply_job(request, session_id):
         company_name = session.company.name if (session.company and session.company.name) else "Between Partner"
         min_score = session.criteria.get("min_match_score", 60) if isinstance(session.criteria, dict) else 60
 
+        # Never auto-reject or claim shortlist based on automated match score.
         initial_app_status = "applied"
-        if match_val is not None and match_val < min_score:
-            candidate.status = "rejected"
-            candidate.save(update_fields=["status"])
-            initial_app_status = "rejected"
 
         # Create JobApplication record
         application = JobApplication.objects.create(
@@ -511,31 +508,14 @@ def apply_job(request, session_id):
             status=initial_app_status,
         )
 
-        # Notification for seeker
+        # Factual neutral notification for seeker (no match score or shortlist claim)
         Notification.objects.create(
             seeker=seeker,
             type="general",
             title=f"Application Submitted: {session.job_title} at {company_name}",
-            message=f"Your application for {session.job_title} at {company_name} [{match_score_str} Match Score] has been submitted successfully.",
+            message=f"Your application for {session.job_title} at {company_name} has been submitted and is pending recruiter review.",
             link=f"/jobs/applications?app_id={application.id}",
         )
-
-        if match_val is not None and match_val >= min_score:
-            Notification.objects.create(
-                seeker=seeker,
-                type="shortlisted",
-                title=f"Application Shortlisted",
-                message=f"Congratulations! Your profile matched for {session.job_title} at {company_name} ({match_score_str} Match). Your application is currently under screening.",
-                link=f"/jobs/applications?app_id={application.id}",
-            )
-        else:
-            Notification.objects.create(
-                seeker=seeker,
-                type="general",
-                title=f"Application Archived",
-                message=f"Your application match score ({match_score_str}) is below the required threshold ({min_score}%).",
-                link=f"/jobs/applications?app_id={application.id}",
-            )
 
         # Notification for company
         if session.company:
@@ -805,7 +785,21 @@ def my_applications(request):
                         r_passing_score = sr_obj.passing_score
                         att = ApplicantRoundAttempt.objects.filter(candidate=candidate, round=sr_obj).first()
                         if att:
-                            r_score = att.overall_score if att.overall_score is not None else (att.mcq_score or att.coding_score or att.interview_score)
+                            # Never expose unreleased round scores to candidates before release date/review
+                            round_awaiting = False
+                            raw_ann = r.get("result_announcement_date")
+                            if raw_ann:
+                                try:
+                                    ann_dt = parse_datetime(raw_ann)
+                                    if ann_dt:
+                                        if not is_aware(ann_dt):
+                                            ann_dt = make_aware(ann_dt)
+                                        if now < ann_dt:
+                                            round_awaiting = True
+                                except Exception:
+                                    pass
+                            if not round_awaiting and att.round.round_type != "interview" and att.status in ("evaluated", "released"):
+                                r_score = att.overall_score if att.overall_score is not None else (att.mcq_score if att.mcq_score is not None else att.coding_score)
                             r_status = att.status
                 else:
                     sr_obj = SessionRound.objects.filter(session=session, round_number=r_order).first()

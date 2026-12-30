@@ -151,40 +151,41 @@ def verify_payment(request):
         if not all([razorpay_payment_id, razorpay_order_id, razorpay_signature, plan]):
             return JsonResponse(error_response("Missing required verification parameters"), status=400)
 
-        # Allow bypass signature verification only for mock orders in testing if key is not configured
-        if razorpay_order_id.startswith("order_mock_") or not RAZORPAY_KEY_SECRET:
-            print("[Razorpay Developer] Skipping signature check: mock order or missing key secret", flush=True)
-            pass
-        else:
-            verified = False
-            try:
-                import razorpay
-                client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-                client.utility.verify_payment_signature({
-                    'razorpay_order_id': razorpay_order_id,
-                    'razorpay_payment_id': razorpay_payment_id,
-                    'razorpay_signature': razorpay_signature
-                })
-                verified = True
-                print("[Razorpay Developer] Signature verified successfully using SDK", flush=True)
-            except Exception as sdk_err:
-                print(f"[Razorpay Developer] SDK verification failed: {sdk_err}. Retrying manually...", flush=True)
-                # Fallback to manual verification
-                try:
-                    msg = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
-                    expected = hmac.new(
-                        RAZORPAY_KEY_SECRET.encode(), msg, hashlib.sha256
-                    ).hexdigest()
-                    if expected == razorpay_signature:
-                        verified = True
-                        print("[Razorpay Developer] Signature verified successfully manually", flush=True)
-                    else:
-                        print(f"[Razorpay Developer] Manual verification mismatch. Expected: {expected}, Got: {razorpay_signature}", flush=True)
-                except Exception as manual_err:
-                    print(f"[Razorpay Developer] Manual verification failed: {manual_err}", flush=True)
+        plan_clean = str(plan).replace("developer_", "").strip().lower()
+        if plan_clean not in ("starter", "business"):
+            return JsonResponse(error_response("Invalid subscription plan"), status=400)
 
-            if not verified:
-                return JsonResponse(error_response("Invalid payment signature"), status=400)
+        if not RAZORPAY_KEY_SECRET:
+            return JsonResponse(error_response("Payment verification is temporarily unavailable."), status=503)
+
+        if str(razorpay_order_id).startswith("order_mock_"):
+            return JsonResponse(error_response("Invalid payment order"), status=400)
+
+        verified = False
+        try:
+            import razorpay
+            client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+            client.utility.verify_payment_signature({
+                'razorpay_order_id': razorpay_order_id,
+                'razorpay_payment_id': razorpay_payment_id,
+                'razorpay_signature': razorpay_signature
+            })
+            verified = True
+        except Exception:
+            try:
+                msg = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
+                expected = hmac.new(
+                    RAZORPAY_KEY_SECRET.encode(), msg, hashlib.sha256
+                ).hexdigest()
+                if hmac.compare_digest(expected, str(razorpay_signature)):
+                    verified = True
+            except Exception:
+                pass
+
+        if not verified:
+            return JsonResponse(error_response("Invalid payment signature"), status=400)
+
+        plan = plan_clean
 
         dev.tier = plan
         dev.save(update_fields=['tier'])

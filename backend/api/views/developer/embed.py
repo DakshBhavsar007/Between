@@ -159,16 +159,19 @@ def validate_embed_token(request):
         else:
             request_domain = ""
 
-        # Validate domain if domain restriction is set (allow *, localhost, 127.0.0.1, or exact host match)
-        allowed = (token.allowed_domain or "").lower()
+        # Exact host match; fail closed when Origin/Referer is missing on domain-restricted tokens.
+        allowed = (token.allowed_domain or "").strip().lower().rstrip(".")
         if allowed and allowed != "*":
-            if request_domain and request_domain not in ["localhost", "127.0.0.1"] and allowed not in request_domain:
+            allowed_host = (urlparse(allowed).hostname or allowed).strip().lower().rstrip(".")
+            req_host = (request_domain or "").strip().lower().rstrip(".")
+            if not req_host or req_host != allowed_host:
                 return JsonResponse(error_response("Domain not authorized for this embed token"), status=403)
 
-        # Generate short-lived JWT (1 hour) for widget iframe
+        # Generate short-lived SCOPED JWT (1 hour) — cannot access developer portal management routes
         payload = {
             "developer_id": str(token.developer_id),
             "embed_token_id": str(token.id),
+            "scope": "embed_widget",
             "permissions": token.permissions,
             "exp": datetime.utcnow() + timedelta(hours=1)
         }

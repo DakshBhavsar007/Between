@@ -38,7 +38,7 @@ def verify_github_code(code):
             headers={'Accept': 'application/json'}
         )
         
-        with urllib.request.urlopen(token_req) as response:
+        with urllib.request.urlopen(token_req, timeout=8.0) as response:
             token_res = json.loads(response.read().decode())
             access_token = token_res.get('access_token')
             
@@ -55,7 +55,7 @@ def verify_github_code(code):
             }
         )
         
-        with urllib.request.urlopen(profile_req) as response:
+        with urllib.request.urlopen(profile_req, timeout=8.0) as response:
             user_profile = json.loads(response.read().decode())
             
         # Step 3: Fetch emails (emails can be null in profile if private)
@@ -69,18 +69,21 @@ def verify_github_code(code):
         
         primary_email = None
         try:
-            with urllib.request.urlopen(emails_req) as response:
+            with urllib.request.urlopen(emails_req, timeout=8.0) as response:
                 emails_res = json.loads(response.read().decode())
                 for item in emails_res:
                     if item.get('primary') and item.get('verified'):
                         primary_email = item.get('email')
                         break
-                if not primary_email and emails_res:
-                    primary_email = emails_res[0].get('email')
+                if not primary_email:
+                    for item in emails_res:
+                        if item.get('verified') and item.get('email'):
+                            primary_email = item.get('email')
+                            break
         except Exception as email_err:
-            logger.warning("Failed to fetch GitHub emails: %s", email_err)
-            
-        email = primary_email or user_profile.get('email')
+            logger.warning("Failed to fetch GitHub emails (%s)", type(email_err).__name__)
+
+        email = primary_email
         if not email:
             raise ValueError("No verified email associated with this GitHub account")
             
@@ -89,8 +92,8 @@ def verify_github_code(code):
             'name': user_profile.get('name') or user_profile.get('login') or 'GitHub User'
         }
     except Exception as e:
-        logger.error("GitHub verification error: %s", e)
-        raise ValueError(str(e))
+        logger.error("GitHub verification error (%s)", type(e).__name__)
+        raise ValueError("GitHub verification failed.")
 
 @csrf_exempt
 def recruiter_auth_github(request):

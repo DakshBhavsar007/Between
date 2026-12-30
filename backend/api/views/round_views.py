@@ -267,84 +267,15 @@ def _fallback_coding_problems(job_title):
 
 def auto_progress_candidate(candidate, session, round_score, attempt=None):
     """
-    Automatically updates candidate round progress based on score.
-    Passing threshold is read from SessionRound, defaulting to 50%.
-    Includes idempotency guards, application status sync, and notifications.
+    Phase 3G Hotfix: Score-based automatic progression, hiring, and rejection
+    are DISABLED. All recruitment stage decisions require explicit recruiter action.
     """
-    from api.models import SessionRound, ApplicantRoundAttempt, Notification, JobApplication
-    from django.utils import timezone
-    from datetime import timedelta
-    import secrets
-    import logging
-    logger = logging.getLogger(__name__)
-
-    rounds = session.rounds or []
-    max_round = len(rounds) if rounds else 1
-    
-    current_round_idx = candidate.current_round_index or 1
-    if attempt and candidate.current_round_index > attempt.round.round_number:
-        logger.info("Candidate %s already progressed past round %s", candidate.id, attempt.round.round_number)
-        return
-
-    current_sr = SessionRound.objects.filter(session=session, round_number=current_round_idx).first()
-    passing_threshold = current_sr.passing_score if current_sr else 50
-    
-    app = JobApplication.objects.filter(candidate=candidate).first()
-    company_name = session.company.name if session.company else "Between Partner"
-
-    if round_score >= passing_threshold:
-        if candidate.current_round_index < max_round:
-            candidate.current_round_index += 1
-            candidate.status = "forwarded"
-            candidate.save(update_fields=['current_round_index', 'status'])
-
-            if app:
-                app.status = "shortlisted"
-                app.save(update_fields=['status'])
-            
-            # Pre-generate next round attempt proactively
-            next_sr = SessionRound.objects.filter(session=session, round_number=candidate.current_round_index).first()
-            if next_sr:
-                token = secrets.token_urlsafe(32)
-                next_attempt, _ = ApplicantRoundAttempt.objects.get_or_create(
-                    candidate=candidate,
-                    round=next_sr,
-                    defaults={
-                        "access_token": token,
-                        "token_expires_at": timezone.now() + timedelta(days=7),
-                        "status": "pending"
-                    }
-                )
-
-                # Send in-app notification to seeker
-                if app and app.seeker:
-                    Notification.objects.create(
-                        seeker=app.seeker,
-                        type="shortlisted",
-                        title=f"Passed Round: {current_sr.name if current_sr else 'Assessment'}!",
-                        message=f"Congratulations! You scored {round_score}% and advanced to {next_sr.name} for {session.job_title} at {company_name}.",
-                        link=f"/jobs/applications?app_id={app.id}",
-                    )
-        else:
-            candidate.status = "forwarded"
-            candidate.save(update_fields=['status'])
-            if app:
-                app.status = "hired"
-                app.save(update_fields=['status'])
-                if app.seeker:
-                    Notification.objects.create(
-                        seeker=app.seeker,
-                        type="hired",
-                        title=f"All Assessment Rounds Completed!",
-                        message=f"Congratulations! You completed all rounds for {session.job_title} at {company_name}.",
-                        link=f"/jobs/applications?app_id={app.id}",
-                    )
-    else:
-        candidate.status = "rejected"
-        candidate.save(update_fields=['status'])
-        if app:
-            app.status = "rejected"
-            app.save(update_fields=['status'])
+    logger.info(
+        "auto_progress_candidate skipped (candidate=%s, session=%s): automated score decisions disabled.",
+        getattr(candidate, "id", ""),
+        getattr(session, "id", ""),
+    )
+    return
 
 
 @csrf_exempt
@@ -353,9 +284,15 @@ def create_session_rounds(request, session_id):
     """
     POST /api/v1/sessions/<session_id>/rounds
     Saves rounds configured by company and generates test attempt tokens.
+    Refuses destructive replacement (409) when attempts already exist.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
+
+    try:
+        uuid.UUID(str(session_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid session ID"), status=400)
 
     session = Session.objects.filter(id=session_id).first()
     if not session:
@@ -364,14 +301,18 @@ def create_session_rounds(request, session_id):
     if str(session.company_id) != str(request.company.id):
         return JsonResponse(error_response("Permission denied"), status=403)
 
+    if ApplicantRoundAttempt.objects.filter(round__session=session).exists():
+        return JsonResponse(
+            error_response("Cannot replace rounds while assessment attempts exist for this session."),
+            status=409,
+        )
+
     try:
         data = json.loads(request.body)
         rounds_list = data.get("rounds", [])
-    except Exception as e:
-        return JsonResponse(error_response(f"Invalid JSON: {str(e)}"), status=400)
+    except Exception:
+        return JsonResponse(error_response("Invalid JSON"), status=400)
 
-    # Clear old rounds and attempts for this session to rebuild config
-    # To be safe, we mark is_active=False or delete. Since it is a session setup phase:
     SessionRound.objects.filter(session=session).delete()
 
     created_rounds = []
@@ -605,9 +546,9 @@ def get_applicant_results(request, session_id):
                 "interview_summary": a.interview_summary,
                 "interview_recommendation": a.interview_recommendation,
                 "interview_hiring_likelihood": a.interview_hiring_likelihood,
+                "attempt_id": str(a.id),
                 "proctoring_flags": a.proctoring_flags,
                 "proctoring_score": a.proctoring_score,
-                "access_token": a.access_token
             })
 
         avg_score = round(overall_scores_sum / valid_scores_count, 2) if valid_scores_count > 0 else None
@@ -757,6 +698,14 @@ def get_mcq_questions(request):
     attempt = request.attempt
     sr = request.round
 
+    if sr.round_type != "mcq":
+        return JsonResponse(error_response("This endpoint is only valid for MCQ rounds."), status=403)
+    if attempt.status in ("submitted", "evaluated", "completed") or attempt.submitted_at is not None:
+        return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+    time_limit = int(getattr(sr, "time_limit_minutes", 0) or 0)
+    if attempt.started_at is not None and time_limit > 0 and timezone.now() > attempt.started_at + timedelta(minutes=time_limit):
+        return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
+
     if attempt.status == "pending":
         attempt.status = "in_progress"
         attempt.started_at = timezone.now()
@@ -811,48 +760,57 @@ def get_mcq_questions(request):
 def submit_mcq(request):
     """
     POST /api/v1/test/submit-mcq
-    Submits and auto-scores MCQ answers.
+    Submits and auto-scores MCQ answers server-side for recruiter review.
+    Never auto-advances/rejects/hires, never emails unreleased scores, and
+    never returns scores to candidates.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
+    sr = request.round
+    if sr.round_type != "mcq":
+        return JsonResponse(error_response("This endpoint is only valid for MCQ rounds."), status=403)
     try:
         data = json.loads(request.body)
-        answers = data.get("answers", {})  # e.g. {"uuid": "A"}
-    except Exception as e:
+        answers = data.get("answers", {})
+    except Exception:
         return JsonResponse(error_response("Invalid JSON"), status=400)
+    if not isinstance(data, dict) or not isinstance(answers, dict):
+        return JsonResponse(error_response("answers must be an object"), status=400)
 
-    served_uuids = attempt.mcq_questions_served
-    if not served_uuids:
-        return JsonResponse(error_response("No questions served yet for this attempt"), status=400)
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("candidate", "round", "round__session", "round__session__company").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        if locked.started_at is not None and time_limit > 0 and timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+            return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
 
-    questions = MCQQuestion.objects.filter(id__in=served_uuids)
-    correct_count = 0
-    total_count = len(served_uuids)
+        served_uuids = locked.mcq_questions_served
+        if not served_uuids:
+            return JsonResponse(error_response("No questions served yet for this attempt"), status=400)
 
-    for q in questions:
-        submitted_option = answers.get(str(q.id))
-        if submitted_option and submitted_option.strip().upper() == q.correct_option.strip().upper():
-            correct_count += 1
+        questions = MCQQuestion.objects.filter(id__in=served_uuids)
+        correct_count = 0
+        total_count = len(served_uuids)
+        for q in questions:
+            submitted_option = answers.get(str(q.id))
+            if submitted_option is not None and str(submitted_option).strip().upper() == q.correct_option.strip().upper():
+                correct_count += 1
 
-    score = round((correct_count / total_count) * 100, 2) if total_count > 0 else 0
+        score = round((correct_count / total_count) * 100, 2) if total_count > 0 else 0.0
+        locked.mcq_answers = answers
+        locked.mcq_score = score
+        locked.overall_score = score
+        locked.submitted_at = timezone.now()
+        locked.status = "submitted"
+        locked.save()
 
-    attempt.mcq_answers = answers
-    attempt.mcq_score = score
-    attempt.submitted_at = timezone.now()
-    attempt.status = "submitted"
-    # Auto evaluate MCQ since it is immediate
-    attempt.overall_score = score
-    attempt.save()
-
-    # Automatically evaluate candidate pipeline progression
-    auto_progress_candidate(attempt.candidate, attempt.round.session, score)
-
-    # R1: Notify recruiter that candidate submitted this round
+    # Notify recruiter only (never send unreleased score email to candidate)
     try:
-        cand = attempt.candidate
-        sess = attempt.round.session
+        cand = locked.candidate
+        sess = locked.round.session
         company = sess.company
         if company and company.email:
             send_round_completed_to_recruiter(
@@ -860,39 +818,18 @@ def submit_mcq(request):
                 company_name=company.name,
                 candidate_name=cand.name,
                 job_title=sess.job_title,
-                round_name=attempt.round.name,
-                round_type=attempt.round.round_type or 'mcq',
+                round_name=locked.round.name,
+                round_type=locked.round.round_type or "mcq",
                 score=score,
                 session_id=str(sess.id),
             )
     except Exception as r1_err:
-        logger.warning('R1 MCQ recruiter email failed: %s', r1_err)
-
-    # S2: Send score result email to seeker
-    try:
-        app = JobApplication.objects.filter(candidate=attempt.candidate).select_related('seeker').first()
-        if app and app.seeker and app.seeker.email:
-            seeker = app.seeker
-            sess = attempt.round.session
-            company_name = sess.company.name if sess.company else 'Between Partner'
-            send_round_score_to_seeker(
-                seeker_email=seeker.email,
-                seeker_name=seeker.full_name,
-                job_title=sess.job_title,
-                company_name=company_name,
-                round_name=attempt.round.name,
-                round_type='mcq',
-                score=score,
-                correct_count=correct_count,
-                total_count=total_count,
-            )
-    except Exception as s2_err:
-        logger.warning('S2 MCQ score email to seeker failed: %s', s2_err)
+        logger.warning("R1 MCQ recruiter email failed (%s)", type(r1_err).__name__)
 
     return JsonResponse(success_response({
-        "score": score,
-        "correct_count": correct_count,
-        "total_count": total_count
+        "submitted": True,
+        "status": "submitted",
+        "message": "Your answers have been submitted and are pending recruiter review.",
     }))
 
 
@@ -905,6 +842,14 @@ def get_coding_problems(request):
     """
     attempt = request.attempt
     sr = request.round
+
+    if sr.round_type != "coding":
+        return JsonResponse(error_response("This endpoint is only valid for coding rounds."), status=403)
+    if attempt.status in ("submitted", "evaluated", "completed") or attempt.submitted_at is not None:
+        return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+    time_limit = int(getattr(sr, "time_limit_minutes", 0) or 0)
+    if attempt.started_at is not None and time_limit > 0 and timezone.now() > attempt.started_at + timedelta(minutes=time_limit):
+        return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
 
     if attempt.status == "pending":
         attempt.status = "in_progress"
@@ -1024,41 +969,56 @@ def run_code(request):
 def submit_coding(request):
     """
     POST /api/v1/test/submit-coding
-    Final submission of coding answers.
+    Saves candidate coding submissions for manual recruiter review.
+    Never trusts client-supplied all_passed/score, never auto-grades or
+    assigns 0/fail when execution is disabled, never auto-advances/rejects,
+    and never emails unreleased scores to candidates.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
+    if attempt.round.round_type != "coding":
+        return JsonResponse(error_response("This endpoint is only valid for coding rounds."), status=403)
     try:
         data = json.loads(request.body)
-        submissions = data.get("submissions", [])  # [{"slug": "...", "code": "...", "language": "...", "results": [...]}]
-    except Exception as e:
+        submissions = data.get("submissions", [])
+    except Exception:
         return JsonResponse(error_response("Invalid JSON"), status=400)
+    if not isinstance(data, dict) or not isinstance(submissions, list):
+        return JsonResponse(error_response("submissions must be a list"), status=400)
 
-    passed_count = 0
+    sanitized_submissions = []
     for sub in submissions:
-        all_passed = sub.get("all_passed", False)
-        if all_passed:
-            passed_count += 1
+        if not isinstance(sub, dict):
+            continue
+        sanitized_submissions.append({
+            "slug": str(sub.get("slug") or "")[:128],
+            "language": str(sub.get("language") or "")[:32],
+            "code": str(sub.get("code") or ""),
+            "verification_status": "pending_verification",
+            "verified": False,
+        })
 
-    total_problems = len(submissions)
-    score = round((passed_count / total_problems) * 100, 2) if total_problems > 0 else 0
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("candidate", "round", "round__session", "round__session__company").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        if locked.started_at is not None and time_limit > 0 and timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+            return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
 
-    attempt.coding_submissions = submissions
-    attempt.coding_score = score
-    attempt.submitted_at = timezone.now()
-    attempt.status = "submitted"
-    attempt.overall_score = score
-    attempt.save()
+        locked.coding_submissions = sanitized_submissions
+        locked.coding_score = None
+        locked.overall_score = None
+        locked.submitted_at = timezone.now()
+        locked.status = "submitted"
+        locked.save()
 
-    # Automatically evaluate candidate pipeline progression
-    auto_progress_candidate(attempt.candidate, attempt.round.session, score)
-
-    # R1: Notify recruiter that candidate submitted coding round
+    # Notify recruiter that a coding submission awaits manual review (score=None)
     try:
-        cand = attempt.candidate
-        sess = attempt.round.session
+        cand = locked.candidate
+        sess = locked.round.session
         company = sess.company
         if company and company.email:
             send_round_completed_to_recruiter(
@@ -1066,39 +1026,19 @@ def submit_coding(request):
                 company_name=company.name,
                 candidate_name=cand.name,
                 job_title=sess.job_title,
-                round_name=attempt.round.name,
-                round_type=attempt.round.round_type or 'coding',
-                score=score,
+                round_name=locked.round.name,
+                round_type=locked.round.round_type or "coding",
+                score=None,
                 session_id=str(sess.id),
             )
     except Exception as r1_err:
-        logger.warning('R1 Coding recruiter email failed: %s', r1_err)
-
-    # S2: Send score result email to seeker
-    try:
-        app = JobApplication.objects.filter(candidate=attempt.candidate).select_related('seeker').first()
-        if app and app.seeker and app.seeker.email:
-            seeker = app.seeker
-            sess = attempt.round.session
-            company_name = sess.company.name if sess.company else 'Between Partner'
-            send_round_score_to_seeker(
-                seeker_email=seeker.email,
-                seeker_name=seeker.full_name,
-                job_title=sess.job_title,
-                company_name=company_name,
-                round_name=attempt.round.name,
-                round_type='coding',
-                score=score,
-                passed_count=passed_count,
-                total_problems=total_problems,
-            )
-    except Exception as s2_err:
-        logger.warning('S2 Coding score email to seeker failed: %s', s2_err)
+        logger.warning("R1 Coding recruiter email failed (%s)", type(r1_err).__name__)
 
     return JsonResponse(success_response({
-        "score": score,
-        "passed_count": passed_count,
-        "total_problems": total_problems
+        "submitted": True,
+        "status": "submitted",
+        "verification_status": "pending_verification",
+        "message": "Your coding submission has been saved for manual review.",
     }))
 
 
@@ -1111,6 +1051,14 @@ def get_interview_questions(request):
     """
     attempt = request.attempt
     sr = request.round
+
+    if sr.round_type != "interview":
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=403)
+    if attempt.status in ("submitted", "evaluated", "completed") or attempt.submitted_at is not None:
+        return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+    time_limit = int(getattr(sr, "time_limit_minutes", 0) or 0)
+    if attempt.started_at is not None and time_limit > 0 and timezone.now() > attempt.started_at + timedelta(minutes=time_limit):
+        return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
 
     if attempt.status == "pending":
         attempt.status = "in_progress"
@@ -1257,15 +1205,26 @@ def submit_interview_answer(request):
 def finalize_interview(request):
     """
     POST /api/v1/test/finalize-interview
-    Finalizes the interview, generating overall summary.
+    Finalizes the interview, storing evaluation data server-side for recruiters
+    while returning a neutral response to the candidate.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
     sr = request.round
+    if sr.round_type != "interview":
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=403)
 
-    transcript = attempt.interview_transcript or []
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("candidate", "round", "round__session", "round__session__company").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        if locked.started_at is not None and time_limit > 0 and timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+            return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
+        transcript = list(locked.interview_transcript or [])
+
     agent = InterviewAgent()
     summary = agent.generate_interview_summary(
         transcript=transcript,
@@ -1273,26 +1232,22 @@ def finalize_interview(request):
         candidate_name=attempt.candidate.name or "Candidate"
     )
 
-    attempt.interview_score = summary.get("overall_score", 0)
-    attempt.interview_summary = summary.get("detailed_summary", "")
-    attempt.interview_recommendation = summary.get("recommendation", "")
-    attempt.interview_hiring_likelihood = summary.get("hiring_likelihood", "")
-    attempt.submitted_at = timezone.now()
-    attempt.status = "submitted"
-    attempt.overall_score = summary.get("overall_score", 0)
-    attempt.save()
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("candidate", "round", "round__session", "round__session__company").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        locked.interview_score = summary.get("overall_score", 0)
+        locked.interview_summary = summary.get("detailed_summary", "")
+        locked.interview_recommendation = summary.get("recommendation", "")
+        locked.interview_hiring_likelihood = summary.get("hiring_likelihood", "")
+        locked.submitted_at = timezone.now()
+        locked.status = "submitted"
+        locked.overall_score = summary.get("overall_score", 0)
+        locked.save()
 
-    # Recruiter review decision required: skip auto progression for interview attempts.
-    cand = attempt.candidate
-    rec = summary.get("recommendation", "").lower()
-    score = summary.get("overall_score", 0)
-    if score == 0 and ("proceed" in rec or "hire" in rec):
-        score = 70.0
-    # auto_progress_candidate is skipped here to let recruiter decide manually
-
-    # R1: Notify recruiter that candidate submitted the interview round
     try:
-        sess = attempt.round.session
+        cand = locked.candidate
+        sess = locked.round.session
         company = sess.company
         if company and company.email:
             send_round_completed_to_recruiter(
@@ -1300,15 +1255,19 @@ def finalize_interview(request):
                 company_name=company.name,
                 candidate_name=cand.name,
                 job_title=sess.job_title,
-                round_name=attempt.round.name,
-                round_type=attempt.round.round_type or 'interview',
-                score=None,  # interview score requires manual review
+                round_name=locked.round.name,
+                round_type=locked.round.round_type or "interview",
+                score=None,
                 session_id=str(sess.id),
             )
     except Exception as r1_err:
-        logger.warning('R1 Interview recruiter email failed: %s', r1_err)
+        logger.warning("R1 Interview recruiter email failed (%s)", type(r1_err).__name__)
 
-    return JsonResponse(success_response(summary))
+    return JsonResponse(success_response({
+        "submitted": True,
+        "status": "submitted",
+        "message": "Your interview has been submitted and is pending recruiter review.",
+    }))
 
 
 @csrf_exempt
@@ -1321,34 +1280,39 @@ def transcribe_audio(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    attempt = request.attempt
+    sr = request.round
+    if sr.round_type != "interview":
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=403)
+    if attempt.status in ("submitted", "evaluated", "completed") or attempt.submitted_at is not None:
+        return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+    time_limit = int(getattr(sr, "time_limit_minutes", 0) or 0)
+    if attempt.started_at is not None and time_limit > 0 and timezone.now() > attempt.started_at + timedelta(minutes=time_limit):
+        return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
+
     audio_file = request.FILES.get("audio")
     if not audio_file:
         return JsonResponse(error_response("No audio file found"), status=400)
 
     groq_key = os.environ.get("GROQ_API_KEY")
     if not groq_key:
-        return JsonResponse(error_response("Groq API key not configured"), status=500)
+        return JsonResponse(error_response("Transcription service unavailable."), status=500)
 
     try:
         client = OpenAI(
             api_key=groq_key,
             base_url="https://api.groq.com/openai/v1"
         )
-        
-        # Read the file data
         file_bytes = audio_file.read()
         file_name = audio_file.name or "audio.webm"
-
-        # Call Groq Whisper API
         transcription = client.audio.transcriptions.create(
             file=(file_name, file_bytes, "audio/webm"),
             model="whisper-large-v3-turbo"
         )
-        
         return JsonResponse(success_response({"text": transcription.text}))
     except Exception as e:
-        logger.error("Audio transcription failed: %s", e)
-        return JsonResponse(error_response(f"Transcription failed: {str(e)}"), status=500)
+        logger.error("Audio transcription failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("Audio transcription failed. Please try again later."), status=500)
 
 
 @csrf_exempt
@@ -1362,6 +1326,8 @@ def save_proctoring_flag(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
+    if attempt.status in ("submitted", "evaluated", "completed") or attempt.submitted_at is not None:
+        return JsonResponse(error_response("This attempt has already been submitted."), status=409)
     try:
         data = json.loads(request.body)
         flag_type = data.get("type")
@@ -1477,94 +1443,43 @@ def upload_question_paper(request):
 def mock_submit(request):
     """
     POST /api/v1/test/mock-submit
-    Mock submit for testing purposes.
+    Ignores client-supplied scores, enforces row lock/deadline, never auto-progresses.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
-    try:
-        data = json.loads(request.body)
-        score = float(data.get("score", 85.0))
-    except Exception:
-        score = 85.0
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("round").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        if locked.started_at is not None and time_limit > 0 and timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+            return JsonResponse({"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."}, status=403)
+        locked.status = "submitted"
+        locked.overall_score = None
+        locked.mcq_score = None
+        locked.coding_score = None
+        locked.interview_score = None
+        locked.interview_recommendation = ""
+        locked.submitted_at = timezone.now()
+        locked.save()
 
-    attempt.status = "submitted"
-    attempt.overall_score = score
-    
-    if attempt.round.round_type == "mcq":
-        attempt.mcq_score = score
-    elif attempt.round.round_type == "coding":
-        attempt.coding_score = score
-    elif attempt.round.round_type == "interview":
-        attempt.interview_score = score
-        attempt.interview_recommendation = "Proceed" if score >= 50.0 else "Reject"
-        attempt.interview_summary = "Mock interview submission for testing."
-
-    attempt.submitted_at = timezone.now()
-    attempt.save()
-
-    # Run pipeline evaluation
-    auto_progress_candidate(attempt.candidate, attempt.round.session, score)
-
-    return JsonResponse(success_response({"message": "Mock submission successful", "score": score}))
+    return JsonResponse(success_response({
+        "submitted": True,
+        "status": "submitted",
+        "message": "Submission recorded for manual review.",
+    }))
 
 
 @csrf_exempt
 def mock_switch_round(request):
     """
     POST /api/v1/test/mock-switch-round
-    Forces a candidate to a specific round index for testing.
+    Disabled: unused by HEAD frontend and previously permitted unauthenticated
+    attempt/score resets.
     """
-    if request.method != "POST":
-        return JsonResponse(error_response("Method not allowed"), status=405)
-
-    try:
-        data = json.loads(request.body)
-        candidate_id = data.get("candidate_id")
-        target_round_number = int(data.get("round_number", 1))
-    except Exception as e:
-        return JsonResponse(error_response("Invalid JSON or parameters"), status=400)
-
-    from api.models import Candidate, SessionRound, ApplicantRoundAttempt
-    from django.utils import timezone
-    from datetime import timedelta
-    import secrets
-
-    candidate = Candidate.objects.filter(id=candidate_id).first()
-    if not candidate:
-        return JsonResponse(error_response("Candidate not found"), status=404)
-
-    # Force round index and reset status
-    candidate.current_round_index = target_round_number
-    candidate.status = "forwarded"  # Reset status so they are active in pipeline
-    candidate.save(update_fields=['current_round_index', 'status'])
-
-    # Find the corresponding SessionRound
-    sr = SessionRound.objects.filter(session=candidate.session, round_number=target_round_number).first()
-    if sr:
-        # Reset or create attempt for this round
-        attempt, created = ApplicantRoundAttempt.objects.get_or_create(
-            candidate=candidate,
-            round=sr,
-            defaults={
-                "access_token": secrets.token_urlsafe(32),
-                "token_expires_at": timezone.now() + timedelta(days=7),
-                "status": "pending"
-            }
-        )
-        # If it already existed, reset its status to pending so it can be retaken from scratch
-        if not created:
-            attempt.status = "pending"
-            attempt.mcq_score = None
-            attempt.coding_score = None
-            attempt.interview_score = None
-            attempt.overall_score = None
-            attempt.submitted_at = None
-            attempt.started_at = None
-            attempt.save()
-
-    return JsonResponse(success_response({"message": f"Successfully forced candidate to round {target_round_number}"}))
+    return JsonResponse(error_response("This endpoint is disabled."), status=403)
 
 
 def execute_problem_code(problem, code, language, custom_input_raw=None):

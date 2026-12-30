@@ -477,7 +477,8 @@ def process_resume_batch(self, job_id: str, file_paths: list, session_id: str, s
         os.makedirs(save_dir, exist_ok=True)
         file_paths = []
         for fd in file_data_list:
-            local_path = os.path.join(save_dir, fd['name'])
+            safe_name = os.path.basename(str(fd.get('name') or 'resume').replace('\\', '/'))
+            local_path = os.path.join(save_dir, safe_name)
             with open(local_path, 'wb') as f:
                 f.write(base64.b64decode(fd['content_b64']))
             file_paths.append(local_path)
@@ -646,9 +647,7 @@ def process_resume_batch(self, job_id: str, file_paths: list, session_id: str, s
                         "total_required": len(req_lower)
                     }
                     
-                    # Auto-reject if below min_match_score threshold
-                    if min_match_score > 0 and score < min_match_score:
-                        new_cand.status = "rejected"
+                    # Never auto-reject candidates based solely on automated match_score.
                 
                 # Single-pass AI insights (populated directly from single LLM call)
                 extracted_insights = raw_data.get("ai_insights")
@@ -839,7 +838,8 @@ def sync_gmail_resumes(session_id: str, job_id: str, from_date: str = "", to_dat
                         import base64
                         att = service.users().messages().attachments().get(userId='me', messageId=msg_id, id=att_id).execute()
                         file_data = base64.urlsafe_b64decode(att['data'].encode('UTF-8'))
-                        file_path = os.path.join(save_dir, f"{msg_id}_{filename}")
+                        safe_filename = os.path.basename(str(filename).replace('\\', '/'))
+                        file_path = os.path.join(save_dir, f"{msg_id}_{safe_filename}")
                         with open(file_path, 'wb') as f:
                             f.write(file_data)
                         downloaded.append(file_path)
@@ -884,7 +884,14 @@ def sync_gdrive_resumes(session_id: str, job_id: str):
 
         query = "mimeType='application/pdf' or mimeType='application/vnd.openxmlformats-officedocument.wordprocessingml.document' or mimeType='text/plain'"
         if session_row.gdrive_folder_id:
-            query = f"'{session_row.gdrive_folder_id}' in parents and ({query})"
+            import re as _re
+            fid = str(session_row.gdrive_folder_id).strip()
+            if not _re.match(r"^[a-zA-Z0-9_-]+$", fid):
+                job.status = "failed"
+                job.error_log = ["Invalid Google Drive folder ID"]
+                job.save()
+                return
+            query = f"'{fid}' in parents and ({query})"
 
         results = service.files().list(q=query, pageSize=100, fields="files(id, name)").execute()
         files = results.get('files', [])
@@ -895,7 +902,8 @@ def sync_gdrive_resumes(session_id: str, job_id: str):
                 import io
                 from googleapiclient.http import MediaIoBaseDownload
                 request = service.files().get_media(fileId=f['id'])
-                file_path = os.path.join(save_dir, f"{f['id']}_{f['name']}")
+                safe_drive_name = os.path.basename(str(f.get('name') or 'resume').replace('\\', '/'))
+                file_path = os.path.join(save_dir, f"{f['id']}_{safe_drive_name}")
                 fh = io.FileIO(file_path, 'wb')
                 downloader = MediaIoBaseDownload(fh, request)
                 done = False
@@ -1161,8 +1169,7 @@ def match_all_candidates(session_id: str, job_id: str):
             "missing_skills": missing_list,
             "matched_count": matched
         }
-        if min_match_score > 0 and score < min_match_score:
-            cand.status = "rejected"
+        # Never silently auto-reject candidates based on match_score.
         
         cand.save()
         processed_count += 1

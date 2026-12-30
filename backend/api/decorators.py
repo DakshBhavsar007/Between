@@ -50,7 +50,7 @@ def verify_api_key_helper(request):
             api_key_obj = APIKey.objects.filter(public_key=x_api_key, is_active=True).first()
         if api_key_obj:
             company = Company.objects.filter(id=api_key_obj.company_id, is_active=True).first()
-            if company:
+            if company and not getattr(company, "is_banned", False):
                 api_key_obj.last_used_at = timezone.now()
                 api_key_obj.save(update_fields=['last_used_at'])
                 company._api_key_obj = api_key_obj
@@ -63,18 +63,19 @@ def verify_api_key_helper(request):
             dev_key_obj = DeveloperAPIKey.objects.filter(public_key=x_api_key, is_active=True).first()
         if dev_key_obj:
             dev_acc = dev_key_obj.developer
-            company, created = Company.objects.get_or_create(
-                email=dev_acc.email,
-                defaults={
-                    "name": dev_acc.company_name,
-                    "password_hash": dev_acc.password_hash,
-                    "tier": dev_acc.tier,
-                    "is_active": True
-                }
-            )
-            if not created and company.tier != dev_acc.tier:
-                company.tier = dev_acc.tier
-                company.save(update_fields=['tier'])
+            if getattr(dev_acc, "is_banned", False):
+                return False
+            company = Company.objects.filter(email=dev_acc.email).first()
+            if not company:
+                company = Company.objects.create(
+                    email=dev_acc.email,
+                    name=dev_acc.company_name,
+                    password_hash=dev_acc.password_hash,
+                    tier=dev_acc.tier,
+                    is_active=True,
+                )
+            elif getattr(company, "is_banned", False):
+                return False
             dev_key_obj.last_used_at = timezone.now()
             dev_key_obj.save(update_fields=['last_used_at'])
             company._api_key_obj = dev_key_obj
@@ -102,7 +103,7 @@ def verify_api_key_helper(request):
             company_id = payload.get("company_id")
             if company_id:
                 company = Company.objects.filter(id=company_id, is_active=True).first()
-                if company:
+                if company and not getattr(company, "is_banned", False):
                     # Try to find default api key for rate-limit tracking
                     api_key_obj = APIKey.objects.filter(company_id=company.id, is_active=True).first()
                     company._api_key_obj = api_key_obj
@@ -110,21 +111,20 @@ def verify_api_key_helper(request):
                     return True
 
             developer_id = payload.get("developer_id")
-            if developer_id:
+            if developer_id and payload.get("scope") != "embed_widget":
                 dev_acc = DeveloperAccount.objects.filter(id=developer_id).first()
-                if dev_acc:
-                    company, created = Company.objects.get_or_create(
-                        email=dev_acc.email,
-                        defaults={
-                            "name": dev_acc.company_name,
-                            "password_hash": dev_acc.password_hash,
-                            "tier": dev_acc.tier,
-                            "is_active": True
-                        }
-                    )
-                    if not created and company.tier != dev_acc.tier:
-                        company.tier = dev_acc.tier
-                        company.save(update_fields=['tier'])
+                if dev_acc and not getattr(dev_acc, "is_banned", False):
+                    company = Company.objects.filter(email=dev_acc.email).first()
+                    if not company:
+                        company = Company.objects.create(
+                            email=dev_acc.email,
+                            name=dev_acc.company_name,
+                            password_hash=dev_acc.password_hash,
+                            tier=dev_acc.tier,
+                            is_active=True,
+                        )
+                    elif getattr(company, "is_banned", False):
+                        return False
                     
                     # Try to find an active developer key for rate-limit tracking (prioritize production)
                     dev_key_obj = DeveloperAPIKey.objects.filter(developer_id=dev_acc.id, environment="production", is_active=True).first()
@@ -150,6 +150,12 @@ def require_api_key(view_func):
                 "data": None,
                 "error": "Invalid or missing authentication"
             }, status=401)
+        if getattr(request.company, "is_banned", False):
+            return JsonResponse({
+                "success": False,
+                "data": None,
+                "error": "You are banned by admin. Please contact support."
+            }, status=403)
         return view_func(request, *args, **kwargs)
     return _wrapped_view
 
@@ -271,6 +277,12 @@ def require_developer_jwt(view_func):
 
             try:
                 payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+                if payload.get("scope") == "embed_widget":
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Scoped embed tokens cannot access developer management endpoints."
+                    }, status=403)
                 developer_id = payload.get("developer_id")
                 if not developer_id:
                     return JsonResponse({
@@ -518,6 +530,15 @@ def require_admin_jwt(view_func):
             }, status=401)
             
         try:
+            try:
+                if redis_client.exists(f"blacklist:{token}"):
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Token has been blacklisted (logged out)"
+                    }, status=401)
+            except Exception:
+                pass
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
             if not payload.get("is_admin"):
                 return JsonResponse({
