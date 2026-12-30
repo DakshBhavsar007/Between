@@ -63,10 +63,8 @@ class UsageLoggerMiddleware:
             # Close connection if it was already opened, to get a fresh one in the new thread
             connection.close()
             
-            # Find key record
+            # Find key record (secret_key ONLY; public_key never authenticates API calls)
             key_record = DeveloperAPIKey.objects.filter(secret_key=api_key, is_active=True).first()
-            if not key_record:
-                key_record = DeveloperAPIKey.objects.filter(public_key=api_key, is_active=True).first()
             if not key_record:
                 return
 

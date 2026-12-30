@@ -702,12 +702,11 @@ def cross_portal_login(request):
         if token and token.startswith("Bearer "):
             token = token.split(" ", 1)[1]
 
-        # Reject blacklisted, reset-purpose, or scoped embed tokens on cross-portal login
-        try:
-            if redis_client.exists(f"blacklist:{token}"):
-                return JsonResponse(error_response("Token has been revoked"), status=401)
-        except Exception:
-            pass
+        # Reject blacklisted, reset-purpose, or scoped embed tokens on cross-portal login (fail-closed)
+        from api.decorators import check_token_blacklist
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
             if payload.get("purpose") or payload.get("scope") == "embed_widget" or payload.get("is_admin"):

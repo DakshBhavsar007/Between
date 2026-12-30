@@ -32,6 +32,7 @@ from api.views import (
     admin_mail_studio,
     admin_pipeline,
     admin_reviews,
+    documents,
     reviews,
 )
 from api.views.developer import (
@@ -44,6 +45,9 @@ from api.views.developer import (
 )
 
 urlpatterns = [
+    # ── Private Document Serving (auth or short-lived HMAC signed URL) ────────
+    path('api/v1/documents/<str:doc_kind>/<str:record_id>', documents.serve_private_document, name='private-document-serve'),
+
     # ── Health Check ──────────────────────────────────────────────────────────
     path('health', recruiter_auth.health_check, name='health-check'),
     path('api/v1/dynamic-data', recruiter_auth.dynamic_data, name='dynamic-data'),

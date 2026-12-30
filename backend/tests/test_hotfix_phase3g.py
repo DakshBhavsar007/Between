@@ -413,21 +413,19 @@ class HotfixPhase3GTests(TestCase):
     # 10. Billing mock-order bypass closed on all 3 portals
     def test_10_billing_rejects_mock_order_bypass(self):
         payload = {"razorpay_payment_id": "pay_1", "razorpay_order_id": "order_mock_evil", "razorpay_signature": "fake", "plan": "enterprise"}
-        with patch.object(recruiter_billing, "RAZORPAY_KEY_SECRET", "real_secret"):
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "k", "RAZORPAY_KEY_SECRET": "real_secret"}, clear=False):
             r1 = recruiter_billing.verify_payment(
                 self.factory.post("/api/v1/billing/verify-payment", data=json.dumps(payload), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {self._rec_jwt()}")
             )
-        self.assertEqual(r1.status_code, 400)
-        with patch.object(seeker_billing, "RAZORPAY_KEY_SECRET", "real_secret"):
+            self.assertEqual(r1.status_code, 400)
             r2 = seeker_billing.verify_payment(
                 self.factory.post("/api/v1/seeker/billing/verify-payment", data=json.dumps({**payload, "plan": "premium"}), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {self._seek_jwt()}")
             )
-        self.assertEqual(r2.status_code, 400)
-        with patch.object(dev_billing, "RAZORPAY_KEY_SECRET", "real_secret"):
+            self.assertEqual(r2.status_code, 400)
             r3 = dev_billing.verify_payment(
                 self.factory.post("/api/developer/billing/verify-payment", data=json.dumps(payload), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {self._dev_jwt()}")
             )
-        self.assertEqual(r3.status_code, 400)
+            self.assertEqual(r3.status_code, 400)
 
     # 11. Embed token domain bypass & JWT escalation closed
     def test_11_embed_domain_and_scope_isolation(self):

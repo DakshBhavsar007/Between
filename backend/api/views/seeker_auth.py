@@ -44,11 +44,10 @@ def require_seeker_jwt(view_func):
         if not auth_header.startswith("Bearer "):
             return JsonResponse(error_response("Authentication required"), status=401)
         token = auth_header.split(" ", 1)[1]
-        try:
-            if redis_client.exists(f"blacklist:{token}"):
-                return JsonResponse(error_response("Token has been blacklisted (logged out)"), status=401)
-        except Exception:
-            pass
+        from api.decorators import check_token_blacklist
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
 
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
@@ -89,6 +88,11 @@ def require_seeker_jwt(view_func):
         return view_func(request, *args, **kwargs)
 
     return wrapper
+
+
+def _safe_seeker_resume_url(seeker: JobSeekerAccount):
+    from api.services.private_documents import build_signed_document_url
+    return build_signed_document_url("seeker_resume", seeker.id)
 
 
 def _seeker_dict(seeker: JobSeekerAccount) -> dict:
@@ -145,7 +149,9 @@ def _seeker_dict(seeker: JobSeekerAccount) -> dict:
         "phone_verified": seeker.phone_verified,
         "has_resume": bool(seeker.resume_file_path or seeker.resume_data),
         "skills": seeker.skills or [],
-        "resume_file_path": seeker.resume_file_path,
+        "resume_file_path": (
+            _safe_seeker_resume_url(seeker) if seeker.resume_file_path else None
+        ),
         "resume_file_name": resume_file_name,
         "resume_size": resume_size,
         "resume_updated_at": seeker.updated_at.isoformat() if seeker.updated_at else None,
@@ -258,7 +264,7 @@ def login(request):
 
 
 
-        seeker = JobSeekerAccount.objects.filter(email=email, is_active=True).first()
+        seeker = JobSeekerAccount.objects.filter(email__iexact=email, is_active=True).first()
         if not seeker or not pwd_context.verify(password[:72], seeker.password_hash):
             return JsonResponse(error_response("Invalid email or password"), status=401)
 

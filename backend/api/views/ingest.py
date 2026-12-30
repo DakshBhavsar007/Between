@@ -228,10 +228,6 @@ def upload_zip(request):
                 f"Currently you have {total_candidates} resumes. Please upgrade your plan."
             ), status=403)
 
-        session = Session.objects.filter(id=session_id).first()
-        if not session:
-            return JsonResponse(error_response("Session not found"), status=404)
-
         job = IngestJob.objects.create(
             session=session,
             type="upload",

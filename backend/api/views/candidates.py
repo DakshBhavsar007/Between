@@ -88,24 +88,9 @@ def _serialize_candidate_summary(c, session_min_score=None):
         if name and name.lower() not in matched_set and name.lower() not in missing_set:
             other_skills.append(name)
 
-    upload_root = os.getenv("UPLOAD_DIR", "uploads")
-    photo_root = os.getenv("PHOTO_DIR", "photos")
-    
-    photo_url = None
-    if c.resume_photo_path:
-        try:
-            rel = os.path.relpath(c.resume_photo_path, photo_root).replace("\\", "/")
-            photo_url = f"/photos/{rel}"
-        except:
-            photo_url = None
-        
-    resume_url = None
-    if c.resume_file_path:
-        try:
-            rel = os.path.relpath(c.resume_file_path, upload_root).replace("\\", "/")
-            resume_url = f"/uploads/{rel}"
-        except:
-            resume_url = None
+    from api.services.private_documents import build_signed_document_url
+    photo_url = build_signed_document_url("candidate_photo", c.id) if c.resume_photo_path else None
+    resume_url = build_signed_document_url("candidate_resume", c.id) if c.resume_file_path else None
 
     result = {
         "id": str(c.id),
@@ -255,30 +240,9 @@ def get_candidate(request, session_id, cand_id):
             parsed = candidate.raw_resume_data or {}
             inner_parsed = parsed.get("parsed", parsed)
             
-            upload_root = os.getenv("UPLOAD_DIR", "uploads")
-            photo_root = os.getenv("PHOTO_DIR", "photos")
-            
-            photo_url = None
-            if candidate.resume_photo_path:
-                try:
-                    if candidate.resume_photo_path.startswith("http") or candidate.resume_photo_path.startswith("/photos/"):
-                        photo_url = candidate.resume_photo_path
-                    else:
-                        rel = os.path.relpath(candidate.resume_photo_path, photo_root).replace("\\", "/")
-                        photo_url = f"/photos/{rel}"
-                except:
-                    photo_url = None
-                    
-            resume_url = None
-            if candidate.resume_file_path:
-                try:
-                    if candidate.resume_file_path.startswith("http") or candidate.resume_file_path.startswith("/uploads/"):
-                        resume_url = candidate.resume_file_path
-                    else:
-                        rel = os.path.relpath(candidate.resume_file_path, upload_root).replace("\\", "/")
-                        resume_url = f"/uploads/{rel}"
-                except:
-                    resume_url = None
+            from api.services.private_documents import build_signed_document_url
+            photo_url = build_signed_document_url("candidate_photo", candidate.id) if candidate.resume_photo_path else None
+            resume_url = build_signed_document_url("candidate_resume", candidate.id) if candidate.resume_file_path else None
 
             return JsonResponse(success_response({
                 "id": str(candidate.id),
@@ -294,7 +258,7 @@ def get_candidate(request, session_id, cand_id):
                 "total_experience_years": candidate.total_experience_years,
                 "normalized_skills": candidate.normalized_skills,
                 "raw_resume_data": inner_parsed,
-                "resume_file_path": candidate.resume_file_path,
+                "resume_file_path": resume_url,
                 "current_round_index": candidate.current_round_index,
                 "status": candidate.status,
                 "source": candidate.source,
@@ -839,30 +803,9 @@ def get_candidate_no_session(request, cand_id):
             parsed = candidate.raw_resume_data or {}
             inner_parsed = parsed.get("parsed", parsed)
             
-            upload_root = os.getenv("UPLOAD_DIR", "uploads")
-            photo_root = os.getenv("PHOTO_DIR", "photos")
-            
-            photo_url = None
-            if candidate.resume_photo_path:
-                try:
-                    if candidate.resume_photo_path.startswith("http") or candidate.resume_photo_path.startswith("/photos/"):
-                        photo_url = candidate.resume_photo_path
-                    else:
-                        rel = os.path.relpath(candidate.resume_photo_path, photo_root).replace("\\", "/")
-                        photo_url = f"/photos/{rel}"
-                except:
-                    photo_url = None
-                    
-            resume_url = None
-            if candidate.resume_file_path:
-                try:
-                    if candidate.resume_file_path.startswith("http") or candidate.resume_file_path.startswith("/uploads/"):
-                        resume_url = candidate.resume_file_path
-                    else:
-                        rel = os.path.relpath(candidate.resume_file_path, upload_root).replace("\\", "/")
-                        resume_url = f"/uploads/{rel}"
-                except:
-                    resume_url = None
+            from api.services.private_documents import build_signed_document_url
+            photo_url = build_signed_document_url("candidate_photo", candidate.id) if candidate.resume_photo_path else None
+            resume_url = build_signed_document_url("candidate_resume", candidate.id) if candidate.resume_file_path else None
 
             return JsonResponse(success_response({
                 "id": str(candidate.id),
@@ -878,7 +821,7 @@ def get_candidate_no_session(request, cand_id):
                 "total_experience_years": candidate.total_experience_years,
                 "normalized_skills": candidate.normalized_skills,
                 "raw_resume_data": inner_parsed,
-                "resume_file_path": candidate.resume_file_path,
+                "resume_file_path": resume_url,
                 "current_round_index": candidate.current_round_index,
                 "status": candidate.status,
                 "source": candidate.source,

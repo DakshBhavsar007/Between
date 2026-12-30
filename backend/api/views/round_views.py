@@ -666,7 +666,6 @@ def get_applicant_results(request, session_id):
                 "interview_summary": a.interview_summary,
                 "interview_recommendation": a.interview_recommendation,
                 "interview_hiring_likelihood": a.interview_hiring_likelihood,
-                "attempt_id": str(a.id),
                 "proctoring_flags": a.proctoring_flags,
                 "proctoring_score": a.proctoring_score,
                 "token_prefix": a.token_prefix or "",
@@ -1487,8 +1486,8 @@ def submit_interview_answer(request):
 
     with transaction.atomic():
         locked = ApplicantRoundAttempt.objects.select_for_update().select_related("round", "round__session").get(id=attempt.id)
-        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
-            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        if locked.locked_at is not None or locked.status in SUBMITTED_STATUSES or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
         time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
         if locked.started_at is not None and time_limit > 0:
             if timezone.now() > locked.started_at + timedelta(minutes=time_limit):

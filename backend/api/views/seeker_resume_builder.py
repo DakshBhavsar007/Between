@@ -211,6 +211,7 @@ def manage_drafts(request):
         try:
             drafts = ResumeDraft.objects.filter(seeker=request.seeker).order_by("-updated_at")
             data = []
+            from api.services.private_documents import build_signed_document_url
             for d in drafts:
                 data.append({
                     "id": str(d.id),
@@ -219,7 +220,7 @@ def manage_drafts(request):
                     "content": d.content,
                     "atsScore": d.ats_score,
                     "atsReport": d.ats_report,
-                    "exportedPdfPath": d.exported_pdf_path,
+                    "exportedPdfPath": build_signed_document_url("seeker_export", d.id) if d.exported_pdf_path else None,
                     "isActive": d.is_active,
                     "createdAt": d.created_at.isoformat(),
                     "updatedAt": d.updated_at.isoformat()
@@ -389,6 +390,7 @@ def draft_detail(request, draft_id):
         return JsonResponse(error_response("Resume draft not found"), status=404)
         
     if request.method == "GET":
+        from api.services.private_documents import build_signed_document_url
         return JsonResponse(success_response({
             "id": str(draft.id),
             "title": draft.title,
@@ -396,7 +398,7 @@ def draft_detail(request, draft_id):
             "content": draft.content,
             "atsScore": draft.ats_score,
             "atsReport": draft.ats_report,
-            "exportedPdfPath": draft.exported_pdf_path,
+            "exportedPdfPath": build_signed_document_url("seeker_export", draft.id) if draft.exported_pdf_path else None,
             "isActive": draft.is_active,
             "createdAt": draft.created_at.isoformat(),
             "updatedAt": draft.updated_at.isoformat()
@@ -416,9 +418,7 @@ def draft_detail(request, draft_id):
                 draft.template_id = body["templateId"]
             if "content" in body:
                 draft.content = body["content"]
-            if "exportedPdfPath" in body:
-                draft.exported_pdf_path = body["exportedPdfPath"]
-            
+            # Ignore client-supplied exportedPdfPath to prevent server path spoofing.
             draft.save()
             return JsonResponse(success_response({
                 "id": str(draft.id),
@@ -1003,10 +1003,11 @@ def export_draft_pdf(request, draft_id):
             draft.metadata["exported_pdf_path"] = output_path
             draft.save()
 
-        # Build download URL matching Django's uploads route settings
-        download_url = f"/uploads/seekers/{request.seeker.id}/exports/{draft.id}_export.pdf"
+        # Return short-lived HMAC-signed private download URL (never leak physical server path)
+        from api.services.private_documents import build_signed_document_url
+        download_url = build_signed_document_url("seeker_export", draft.id)
         return JsonResponse(success_response({
-            "exportedPdfPath": output_path,
+            "exportedPdfPath": download_url,
             "downloadUrl": download_url
         }))
     except Exception as e:

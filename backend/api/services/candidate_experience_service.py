@@ -263,16 +263,19 @@ def _is_date_passed(r_cfg: dict, now: datetime) -> bool:
         return False
 
 
-def _safe_offer_letter_url(offer_letter_path: Optional[str]) -> Optional[str]:
-    if not offer_letter_path:
+def _safe_offer_letter_url(offer_letter_path: Optional[str], app_id=None) -> Optional[str]:
+    if not offer_letter_path or not app_id:
         return None
     try:
-        upload_root = os.path.abspath(os.getenv("UPLOAD_DIR", "uploads"))
-        abs_path = os.path.abspath(offer_letter_path)
-        rel = os.path.relpath(abs_path, upload_root).replace("\\", "/")
-        if rel.startswith("..") or os.path.isabs(rel):
+        from api.services.private_documents import (
+            OFFER_LETTER_EXTENSIONS,
+            build_signed_document_url,
+            resolve_contained_path,
+        )
+        upload_root = os.getenv("UPLOAD_DIR", "uploads")
+        if not resolve_contained_path(offer_letter_path, upload_root, OFFER_LETTER_EXTENSIONS):
             return None
-        return f"/uploads/{rel}"
+        return build_signed_document_url("offer_letter", app_id)
     except Exception:
         return None
 
@@ -449,7 +452,7 @@ def serialize_candidate_application(
         "candidate_status": status_key,
         "candidate_status_label": status_label,
         "accepted_terms": app.accepted_terms,
-        "offer_letter_url": _safe_offer_letter_url(app.offer_letter_path),
+        "offer_letter_url": _safe_offer_letter_url(app.offer_letter_path, app_id=app.id),
         "cover_note": app.cover_note,
         "applied_at": app.applied_at.isoformat() if app.applied_at else None,
         "updated_at": app.updated_at.isoformat() if app.updated_at else None,

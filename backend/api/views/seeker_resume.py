@@ -47,12 +47,16 @@ def upload_resume(request):
         if file.size > 10 * 1024 * 1024:  # 10 MB
             return JsonResponse(error_response("File size must be under 10 MB"), status=400)
 
-        # Save file
+        # Save file safely inside seeker directory
+        from api.services.private_documents import DOC_EXTENSIONS, resolve_contained_path, safe_upload_filename
+        safe_name = safe_upload_filename(file.name, fallback="resume.pdf")
         seeker_dir = os.path.join(UPLOAD_DIR, "seekers", str(request.seeker.id))
         os.makedirs(seeker_dir, exist_ok=True)
 
-        fname = f"{uuid.uuid4()}_{file.name}"
-        file_path = os.path.join(seeker_dir, fname)
+        fname = f"{uuid.uuid4()}_{safe_name}"
+        file_path = resolve_contained_path(os.path.join(seeker_dir, fname), seeker_dir, DOC_EXTENSIONS)
+        if not file_path:
+            return JsonResponse(error_response("Invalid file format or filename"), status=400)
         with open(file_path, "wb+") as f:
             for chunk in file.chunks():
                 f.write(chunk)

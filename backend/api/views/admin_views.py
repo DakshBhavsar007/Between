@@ -1,6 +1,5 @@
 import hmac
 import os
-import hmac
 import json
 import uuid
 import logging

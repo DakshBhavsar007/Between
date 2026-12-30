@@ -914,25 +914,36 @@ def reply_to_review(request, review_id):
         auth_header = request.META.get("HTTP_AUTHORIZATION", "")
         if not auth_header.startswith("Bearer "):
             return JsonResponse(error_response("Authentication required"), status=401)
-        token = auth_header.split(" ", 1)[1]
+        token = auth_header.split(" ", 1)[1].strip()
+        from api.decorators import JWT_ALGORITHM, JWT_SECRET, check_token_blacklist
+        from jose import JWTError, jwt
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
 
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        except Exception:
+        except JWTError:
             return JsonResponse(error_response("Invalid or expired token"), status=401)
+
+        if payload.get("scope") == "embed_widget" or payload.get("purpose") or payload.get("token_type") == "portal_assessment_launch":
+            return JsonResponse(error_response("Token cannot submit official replies"), status=403)
 
         dev_id = payload.get("developer_id")
         comp_id = payload.get("company_id")
 
         authorized = False
         if dev_id and review.developer_id and str(review.developer_id) == str(dev_id):
-            authorized = True
+            dev = DeveloperAccount.objects.filter(id=dev_id, is_banned=False).first()
+            authorized = dev is not None
         elif comp_id and review.company_id and str(review.company_id) == str(comp_id):
-            authorized = True
+            comp = Company.objects.filter(id=comp_id, is_active=True, is_banned=False).first()
+            authorized = comp is not None
 
         if not authorized:
             return JsonResponse(error_response("Only the target developer or company owner can submit an official reply"), status=403)
 
+        from django.utils import timezone
         review.official_reply = reply_text
         review.official_reply_at = timezone.now()
         review.save()

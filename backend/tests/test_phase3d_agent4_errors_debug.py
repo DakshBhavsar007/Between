@@ -8,6 +8,7 @@ emails, zero external network traffic).
 
 import json
 import logging
+import os
 import sys
 import unittest
 import uuid
@@ -559,22 +560,17 @@ class Phase3DAgent4ErrorsDebugTests(unittest.TestCase):
         # billing payment gateway errors (recruiter, seeker, developer)
         fake_razorpay = MagicMock()
         fake_razorpay.Client.return_value.order.create.side_effect = RuntimeError(SECRET_ERR)
-        with patch.dict(sys.modules, {"razorpay": fake_razorpay}):
-            with patch.object(recruiter_billing, "RAZORPAY_KEY_ID", "k"), \
-                 patch.object(recruiter_billing, "RAZORPAY_KEY_SECRET", "s"):
-                rb = recruiter_billing.subscribe(self._post("/api/v1/billing/subscribe", {"plan": "business"}, token=self.rec_token))
+        with patch.dict(sys.modules, {"razorpay": fake_razorpay}), \
+             patch.dict(os.environ, {"RAZORPAY_KEY_ID": "k", "RAZORPAY_KEY_SECRET": "s"}, clear=False):
+            rb = recruiter_billing.subscribe(self._post("/api/v1/billing/subscribe", {"plan": "business"}, token=self.rec_token))
             self._assert_no_leak(rb, 400, "recruiter_billing.subscribe")
             self.assertEqual(self._json(rb)["error"], "Payment gateway error.")
 
-            with patch.object(seeker_billing, "RAZORPAY_KEY_ID", "k"), \
-                 patch.object(seeker_billing, "RAZORPAY_KEY_SECRET", "s"):
-                sb = seeker_billing.subscribe(self._post("/api/v1/seeker/billing/subscribe", {"plan": "premium"}, token=self.seeker_token))
+            sb = seeker_billing.subscribe(self._post("/api/v1/seeker/billing/subscribe", {"plan": "premium"}, token=self.seeker_token))
             self._assert_no_leak(sb, 400, "seeker_billing.subscribe")
             self.assertEqual(self._json(sb)["error"], "Payment gateway error.")
 
-            with patch.object(dev_billing, "RAZORPAY_KEY_ID", "k"), \
-                 patch.object(dev_billing, "RAZORPAY_KEY_SECRET", "s"):
-                db = dev_billing.subscribe(self._post("/api/developer/billing/subscribe", {"plan": "starter"}, token=self.dev_token))
+            db = dev_billing.subscribe(self._post("/api/developer/billing/subscribe", {"plan": "starter"}, token=self.dev_token))
             self._assert_no_leak(db, 400, "developer.billing.subscribe")
             self.assertEqual(self._json(db)["error"], "Payment gateway error.")
 

@@ -35,7 +35,7 @@ def clean_phone_for_2factor(phone: str) -> str:
 
 
 def _get_configured_api_key() -> str:
-    if isinstance(TWOFACTOR_API_KEY, str):
+    if isinstance(TWOFACTOR_API_KEY, str) and TWOFACTOR_API_KEY.strip():
         return TWOFACTOR_API_KEY.strip()
     return (os.getenv("TWOFACTOR_API_KEY") or "").strip()
 

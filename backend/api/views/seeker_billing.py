@@ -1,20 +1,16 @@
-import os
 import json
-import hmac
-import hashlib
 import logging
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
-from api.models import JobSeekerAccount, SeekerBillingSubscription
+from api.models import JobSeekerAccount, SeekerBillingSubscription, SubscriptionPlan
+from api.services.billing_security import create_bound_order, release_billing_reservation, verify_and_consume_order
 from api.views.seeker_auth import require_seeker_jwt
 from models.schemas import success_response, error_response
+from django.db import transaction
 
-from api.models import JobSeekerAccount, SeekerBillingSubscription, SubscriptionPlan
-
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
 logger = logging.getLogger(__name__)
 
 
@@ -90,6 +86,38 @@ def get_plans(request):
     plans_list = cache.get_or_set('seeker_billing_plans', load_seeker_plans, 300)
     return JsonResponse(success_response(plans_list))
 
+def _resolve_seeker_plan(plan_name: str):
+    if not isinstance(plan_name, str):
+        return None
+    plan_clean = plan_name.strip().lower().replace("seeker_", "")
+    if not plan_clean or plan_clean == "free":
+        return None
+    plan_id = f"seeker_{plan_clean}"
+    plan_db = SubscriptionPlan.objects.filter(id=plan_id, is_active=True).first()
+    if plan_db:
+        snapshot = {
+            "id": plan_db.id,
+            "name": plan_db.name,
+            "price": float(plan_db.price),
+            "currency": plan_db.currency,
+            "limits": plan_db.limits,
+            "features": plan_db.features,
+        }
+        return int((Decimal(str(plan_db.price)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)), str(plan_db.currency or "INR").upper(), snapshot
+    fb = FALLBACK_SEEKER_PLANS.get(plan_clean)
+    if not fb:
+        return None
+    snapshot = {
+        "id": f"seeker_{plan_clean}",
+        "name": fb["name"],
+        "price": float(fb["price"]),
+        "currency": fb["currency"],
+        "limits": fb["limits"],
+        "features": fb["features"],
+    }
+    return int((Decimal(str(fb["price"])) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)), str(fb.get("currency", "INR")).upper(), snapshot
+
+
 @csrf_exempt
 @require_seeker_jwt
 def subscribe(request):
@@ -100,72 +128,32 @@ def subscribe(request):
         data, err_resp = _parse_json_object(request)
         if err_resp is not None:
             return err_resp
-        plan = data.get("plan")
-        if not isinstance(plan, str) or not plan.strip():
+        raw_plan = data.get("plan")
+        if not isinstance(raw_plan, str) or not raw_plan.strip():
             return JsonResponse(error_response("Invalid plan. Choose premium"), status=400)
-        
-        plan_id = f"seeker_{plan.replace('seeker_', '')}"
-        plan_db = SubscriptionPlan.objects.filter(id=plan_id, is_active=True).first()
-        
-        price = None
-        if plan_db:
-            price = plan_db.price
-        elif plan in FALLBACK_SEEKER_PLANS:
-            price = FALLBACK_SEEKER_PLANS[plan]["price"]
-            
-        if price is None or plan == "free":
+        plan_clean = raw_plan.strip().lower().replace("seeker_", "")
+        resolved = _resolve_seeker_plan(plan_clean)
+        if not resolved:
             return JsonResponse(error_response("Invalid plan. Choose premium"), status=400)
 
-        amount = int(price) * 100  # paise
+        amount_paise, currency, _ = resolved
+        order_payload, _key_id, err_json = create_bound_order(
+            portal="seeker",
+            account_id=seeker.id,
+            plan_clean=plan_clean,
+            amount_paise=amount_paise,
+            currency=currency,
+            receipt_prefix="seek",
+            log_label="seeker",
+        )
+        if err_json is not None:
+            return err_json
 
-        # Fallback to mock order if Razorpay keys are not set
-        if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
-            import uuid
-            order = {
-                "id": f"order_mock_{uuid.uuid4().hex[:12]}",
-                "amount": amount,
-                "currency": "INR"
-            }
-        else:
-            try:
-                try:
-                    import pkg_resources
-                    if not hasattr(pkg_resources, 'require'):
-                        class MockReq:
-                            version = "1.4.1"
-                        pkg_resources.require = lambda name: [MockReq()]
-                except Exception:
-                    pass
-
-                import razorpay
-                client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-                order = client.order.create({
-                    "amount": amount,
-                    "currency": "INR",
-                    "receipt": f"seek_{str(seeker.id)[:8]}"
-                })
-            except Exception as e:
-                err_str = str(e).lower()
-                if "authentication failed" in err_str or "invalid" in err_str or "bad_request" in err_str or "pkg_resources" in err_str or "attributeerror" in err_str:
-                    import uuid
-                    order = {
-                        "id": f"order_mock_{uuid.uuid4().hex[:12]}",
-                        "amount": amount,
-                        "currency": "INR"
-                    }
-                else:
-                    logger.warning("seeker subscribe payment gateway error (%s)", type(e).__name__)
-                    return JsonResponse(error_response("Payment gateway error."), status=400)
-
-        return JsonResponse(success_response({
-            "order_id": order["id"] if isinstance(order, dict) else order.get("id"),
-            "amount": amount,
-            "currency": "INR",
-            "razorpay_key_id": RAZORPAY_KEY_ID
-        }))
+        return JsonResponse(success_response(order_payload))
     except Exception as e:
         logger.error("seeker subscribe failed (%s)", type(e).__name__)
         return JsonResponse(error_response("An internal error occurred."), status=500)
+
 
 @csrf_exempt
 @require_seeker_jwt
@@ -180,100 +168,63 @@ def verify_payment(request):
         razorpay_payment_id = data.get("razorpay_payment_id")
         razorpay_order_id = data.get("razorpay_order_id")
         razorpay_signature = data.get("razorpay_signature")
-        plan = data.get("plan")
+        client_plan = data.get("plan")
 
-        if not all([razorpay_payment_id, razorpay_order_id, razorpay_signature, plan]):
-            return JsonResponse(error_response("Missing required verification parameters"), status=400)
+        auth_plan, meta, verify_err = verify_and_consume_order(
+            portal="seeker",
+            account_id=seeker.id,
+            razorpay_order_id=razorpay_order_id,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_signature=razorpay_signature,
+            client_plan=client_plan,
+            resolve_plan_fn=_resolve_seeker_plan,
+            log_label="seeker",
+        )
+        if verify_err is not None:
+            return verify_err
 
-        plan_clean = str(plan).replace("seeker_", "").strip().lower()
-        if plan_clean not in FALLBACK_SEEKER_PLANS or plan_clean == "free":
-            return JsonResponse(error_response("Invalid subscription plan"), status=400)
+        payment_id = razorpay_payment_id.strip()
+        order_id = razorpay_order_id.strip()
+        snapshot = meta.get("snapshot") if isinstance(meta, dict) else None
+        prev_binding = meta.get("prev_binding") if isinstance(meta, dict) else None
 
-        if not RAZORPAY_KEY_SECRET:
-            return JsonResponse(error_response("Payment verification is temporarily unavailable."), status=503)
-
-        if str(razorpay_order_id).startswith("order_mock_"):
-            return JsonResponse(error_response("Invalid payment order"), status=400)
-
-        verified = False
-        try:
-            import razorpay
-            client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-            client.utility.verify_payment_signature({
-                'razorpay_order_id': razorpay_order_id,
-                'razorpay_payment_id': razorpay_payment_id,
-                'razorpay_signature': razorpay_signature
-            })
-            verified = True
-        except Exception:
-            try:
-                msg = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
-                expected = hmac.new(
-                    RAZORPAY_KEY_SECRET.encode(), msg, hashlib.sha256
-                ).hexdigest()
-                if hmac.compare_digest(expected, str(razorpay_signature)):
-                    verified = True
-            except Exception:
-                pass
-
-        if not verified:
-            return JsonResponse(error_response("Invalid payment signature"), status=400)
-
-        plan = plan_clean
-
-        # Resolve plan details for historical snapshot saving
-        plan_id = f"seeker_{plan.replace('seeker_', '')}"
-        plan_db = SubscriptionPlan.objects.filter(id=plan_id, is_active=True).first()
-        if plan_db:
-            snapshot = {
-                "id": plan_db.id,
-                "name": plan_db.name,
-                "price": float(plan_db.price),
-                "currency": plan_db.currency,
-                "limits": plan_db.limits,
-                "features": plan_db.features
-            }
-        else:
-            fb = FALLBACK_SEEKER_PLANS.get(plan, FALLBACK_SEEKER_PLANS["free"])
-            snapshot = {
-                "id": f"seeker_{plan}",
-                "name": fb["name"],
-                "price": float(fb["price"]),
-                "currency": fb["currency"],
-                "limits": fb["limits"],
-                "features": fb["features"]
-            }
-
-        seeker.tier = plan
-        seeker.save(update_fields=['tier'])
-
-        # Upsert billing subscription with 30-day validity
         from django.utils import timezone
         from datetime import timedelta
         now = timezone.now()
         period_end = now + timedelta(days=30)
 
-        sub = SeekerBillingSubscription.objects.filter(seeker_id=seeker.id).first()
-        if sub:
-            sub.plan = plan
-            sub.status = "active"
-            sub.payment_id = razorpay_payment_id
-            sub.plan_snapshot = snapshot
-            sub.current_period_start = now
-            sub.current_period_end = period_end
-            sub.save()
-        else:
-            SeekerBillingSubscription.objects.create(
-                seeker=seeker,
-                plan=plan,
-                status="active",
-                payment_id=razorpay_payment_id,
-                plan_snapshot=snapshot,
-                current_period_start=now,
-                current_period_end=period_end
-            )
+        try:
+            with transaction.atomic():
+                locked_seeker = JobSeekerAccount.objects.select_for_update().get(id=seeker.id)
+                if SeekerBillingSubscription.objects.filter(payment_id=payment_id).exists():
+                    return JsonResponse(error_response("This payment has already been processed."), status=409)
+                locked_seeker.tier = auth_plan
+                locked_seeker.save(update_fields=['tier'])
 
-        return JsonResponse(success_response({"new_tier": plan, "message": "Subscription activated"}))
+                sub = SeekerBillingSubscription.objects.select_for_update().filter(seeker_id=locked_seeker.id).first()
+                if sub:
+                    sub.plan = auth_plan
+                    sub.status = "active"
+                    sub.payment_id = payment_id
+                    sub.plan_snapshot = snapshot
+                    sub.current_period_start = now
+                    sub.current_period_end = period_end
+                    sub.save()
+                else:
+                    SeekerBillingSubscription.objects.create(
+                        seeker=locked_seeker,
+                        plan=auth_plan,
+                        status="active",
+                        payment_id=payment_id,
+                        plan_snapshot=snapshot,
+                        current_period_start=now,
+                        current_period_end=period_end
+                    )
+        except Exception:
+            release_billing_reservation(order_id, payment_id, prev_binding)
+            raise
+
+        return JsonResponse(success_response({"new_tier": auth_plan, "message": "Subscription activated"}))
     except Exception as e:
         logger.error("seeker verify_payment failed (%s)", type(e).__name__)
         return JsonResponse(error_response("An internal error occurred."), status=500)

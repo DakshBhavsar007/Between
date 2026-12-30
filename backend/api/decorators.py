@@ -45,23 +45,45 @@ if redis_url.startswith("rediss://") and "ssl_cert_reqs" not in redis_url:
 
 redis_client = redis.from_url(redis_url)
 
+def check_token_blacklist(token: str):
+    """Fail-closed JWT revocation check.
+
+    Returns `(True, JsonResponse)` when revoked (401) or Redis is unavailable (503).
+    Returns `(False, None)` when Redis is healthy and token is not blacklisted.
+    """
+    try:
+        if redis_client.exists(f"blacklist:{token}"):
+            return True, JsonResponse({
+                "success": False,
+                "data": None,
+                "error": "Token has been blacklisted (logged out)"
+            }, status=401)
+        return False, None
+    except Exception as exc:
+        logger.error("JWT revocation store unavailable (%s)", type(exc).__name__)
+        return True, JsonResponse({
+            "success": False,
+            "data": None,
+            "error": "Authentication service temporarily unavailable."
+        }, status=503)
+
+
 def verify_api_key_helper(request, allow_embed_widget=False):
     """
-    Authenticates via X-API-Key header, query param, or Bearer JWT token.
+    Authenticates via X-API-Key header, query param (secret_key only — never public_key),
+    or Bearer JWT token.
     Stashes the validated company on request.company.
     Stashes the resolved api_key object on request.company._api_key_obj for rate limits.
     Embed widget JWTs are rejected everywhere except when allow_embed_widget=True
     (strictly POST /api/v1/parse with an active EmbedToken carrying 'upload').
     """
-    # 1. API Key from header or query param
+    # 1. API Key from header or query param (secret_key ONLY; public_key never grants API access)
     x_api_key = request.headers.get("X-API-Key", "")
     if not x_api_key:
         x_api_key = request.GET.get("x_api_key", "")
     if x_api_key:
-        # Check standard recruiter keys
+        # Check standard recruiter secret keys
         api_key_obj = APIKey.objects.filter(secret_key=x_api_key, is_active=True).first()
-        if not api_key_obj:
-            api_key_obj = APIKey.objects.filter(public_key=x_api_key, is_active=True).first()
         if api_key_obj:
             company = Company.objects.filter(id=api_key_obj.company_id, is_active=True).first()
             if company and not getattr(company, "is_banned", False):
@@ -71,10 +93,8 @@ def verify_api_key_helper(request, allow_embed_widget=False):
                 request.company = company
                 return True
 
-        # Check developer keys
+        # Check developer secret keys
         dev_key_obj = DeveloperAPIKey.objects.filter(secret_key=x_api_key, is_active=True).first()
-        if not dev_key_obj:
-            dev_key_obj = DeveloperAPIKey.objects.filter(public_key=x_api_key, is_active=True).first()
         if dev_key_obj:
             dev_acc = dev_key_obj.developer
             if getattr(dev_acc, "is_banned", False):
@@ -107,11 +127,11 @@ def verify_api_key_helper(request, allow_embed_widget=False):
             token = request.GET.get("jwt", "")
             
     if token and token != "undefined" and token != "null":
-        try:
-            if redis_client.exists(f"blacklist:{token}"):
-                return False
-        except Exception:
-            pass
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            if bl_resp.status_code == 503:
+                request._auth_unavailable_response = bl_resp
+            return False
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
             company_id = payload.get("company_id")
@@ -206,6 +226,9 @@ def require_api_key(view_func):
     @wraps(view_func)
     def _wrapped_view(request, *args, **kwargs):
         if not verify_api_key_helper(request):
+            unavailable = getattr(request, "_auth_unavailable_response", None)
+            if unavailable is not None:
+                return unavailable
             return JsonResponse({
                 "success": False,
                 "data": None,
@@ -226,6 +249,9 @@ def require_embed_or_api_key(view_func):
     @wraps(view_func)
     def _wrapped_view(request, *args, **kwargs):
         if not verify_api_key_helper(request, allow_embed_widget=True):
+            unavailable = getattr(request, "_auth_unavailable_response", None)
+            if unavailable is not None:
+                return unavailable
             denied = getattr(request, "_embed_denied_error", None)
             if denied:
                 return JsonResponse({
@@ -268,15 +294,9 @@ def require_recruiter_jwt(view_func):
                 "error": "Invalid token format"
             }, status=401)
             
-        try:
-            if redis_client.exists(f"blacklist:{token}"):
-                return JsonResponse({
-                    "success": False,
-                    "data": None,
-                    "error": "Token has been blacklisted (logged out)"
-                }, status=401)
-        except Exception:
-            pass
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
 
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
@@ -353,15 +373,9 @@ def require_developer_jwt(view_func):
                 }, status=401)
                 
             token = auth_header.split(" ")[1]
-            try:
-                if redis_client.exists(f"blacklist:{token}"):
-                    return JsonResponse({
-                        "success": False,
-                        "data": None,
-                        "error": "Token has been blacklisted (logged out)"
-                    }, status=401)
-            except Exception:
-                pass
+            blocked, bl_resp = check_token_blacklist(token)
+            if blocked:
+                return bl_resp
 
             try:
                 payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
@@ -447,6 +461,9 @@ def check_rate_limit(action: str):
             # Assumes require_api_key decorator has run or we verify it now
             if not hasattr(request, 'company'):
                 if not verify_api_key_helper(request):
+                    unavailable = getattr(request, "_auth_unavailable_response", None)
+                    if unavailable is not None:
+                        return unavailable
                     return JsonResponse({
                         "success": False,
                         "data": None,
@@ -533,12 +550,19 @@ def require_tier(minimum_tier: str):
                 if not auth_header or not auth_header.startswith("Bearer "):
                     return JsonResponse({"success": False, "error": "Invalid token format"}, status=401)
                 token = auth_header.split(" ")[1]
+                blocked, bl_resp = check_token_blacklist(token)
+                if blocked:
+                    return bl_resp
                 try:
                     payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+                    if payload.get("scope") == "embed_widget" or payload.get("purpose"):
+                        return JsonResponse({"success": False, "error": "Insufficient token scope"}, status=403)
                     developer_id = payload.get("developer_id")
                     developer = DeveloperAccount.objects.filter(id=developer_id).first()
                     if not developer:
                         return JsonResponse({"success": False, "error": "Developer not found"}, status=401)
+                    if getattr(developer, "is_banned", False):
+                        return JsonResponse({"success": False, "error": "You are banned by admin. Please contact support."}, status=403)
                     request.developer = developer
                 except JWTError:
                     return JsonResponse({"success": False, "error": "Invalid or expired token"}, status=401)
@@ -617,16 +641,11 @@ def require_admin_jwt(view_func):
                 "error": "Authentication required"
             }, status=401)
             
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
+
         try:
-            try:
-                if redis_client.exists(f"blacklist:{token}"):
-                    return JsonResponse({
-                        "success": False,
-                        "data": None,
-                        "error": "Token has been blacklisted (logged out)"
-                    }, status=401)
-            except Exception:
-                pass
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
             if not payload.get("is_admin"):
                 return JsonResponse({
