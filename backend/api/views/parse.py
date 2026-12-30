@@ -7,7 +7,7 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from asgiref.sync import async_to_sync
 
-from api.decorators import require_api_key, check_rate_limit
+from api.decorators import require_api_key, require_embed_or_api_key, check_rate_limit
 from api.models import Session, Candidate
 from agents.parsing_agent import ResumeParsingAgent
 from agents.normalization_agent import SkillNormalizationAgent
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
 
 @csrf_exempt
-@require_api_key
+@require_embed_or_api_key
 @check_rate_limit("parse")
 def parse_resume(request):
     """
@@ -62,7 +62,8 @@ def parse_resume(request):
         temp_dir = os.path.join(UPLOAD_DIR, "temp_parse")
         os.makedirs(temp_dir, exist_ok=True)
 
-        fname = f"{uuid.uuid4()}_{file.name}"
+        safe_name = os.path.basename((file.name or "resume").replace("\\", "/")) or "resume"
+        fname = f"{uuid.uuid4()}_{safe_name}"
         file_path = os.path.join(temp_dir, fname)
         with open(file_path, "wb+") as f:
             for chunk in file.chunks():
@@ -146,7 +147,8 @@ def public_parse_resume(request):
         temp_dir = os.path.join(UPLOAD_DIR, "temp_parse")
         os.makedirs(temp_dir, exist_ok=True)
 
-        fname = f"{uuid.uuid4()}_{file.name}"
+        safe_name = os.path.basename((file.name or "resume").replace("\\", "/")) or "resume"
+        fname = f"{uuid.uuid4()}_{safe_name}"
         file_path = os.path.join(temp_dir, fname)
         with open(file_path, "wb+") as f:
             for chunk in file.chunks():

@@ -3,6 +3,7 @@ import secrets
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from jose import jwt
 
@@ -148,9 +149,13 @@ def validate_embed_token(request):
         if not embed_token:
             return JsonResponse(error_response("Missing X-Embed-Token header or token parameter"), status=400)
 
-        token = EmbedToken.objects.filter(token=embed_token, is_active=True).first()
+        token = EmbedToken.objects.select_related("developer").filter(token=embed_token, is_active=True).first()
         if not token:
             return JsonResponse(error_response("Invalid or revoked embed token"), status=401)
+        if token.expires_at and token.expires_at <= timezone.now():
+            return JsonResponse(error_response("Embed token has expired"), status=401)
+        if getattr(token.developer, "is_banned", False):
+            return JsonResponse(error_response("Account is banned"), status=403)
 
         # Extract domain from origin/referer
         if origin:

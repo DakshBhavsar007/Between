@@ -171,9 +171,13 @@ def register(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
-        email = (data.get("email") or "").strip().lower()
+        email_raw = data.get("email")
         password = data.get("password", "")
-        full_name = (data.get("full_name") or data.get("name") or "").strip()
+        full_name_raw = data.get("full_name") or data.get("name") or ""
+        if not isinstance(email_raw, str) or not isinstance(password, str) or not isinstance(full_name_raw, str):
+            return JsonResponse(error_response("full_name, email, and password are required"), status=400)
+        email = email_raw.strip().lower()
+        full_name = full_name_raw.strip()
 
         if not email or not password or not full_name:
             return JsonResponse(error_response("full_name, email, and password are required"), status=400)
@@ -181,7 +185,7 @@ def register(request):
         if len(password) < 8:
             return JsonResponse(error_response("Password must be at least 8 characters"), status=400)
 
-        if JobSeekerAccount.objects.filter(email=email).exists():
+        if JobSeekerAccount.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("An account with this email already exists"), status=400)
 
         skills = data.get("skills", [])
@@ -190,6 +194,13 @@ def register(request):
 
         resume_file_path = None
         resume_data = data.get("resume_data") or {}
+
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "seeker",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         seeker = JobSeekerAccount.objects.create(
             full_name=full_name,
@@ -203,7 +214,7 @@ def register(request):
             resume_data=resume_data,
             tier="free",
             phone_verified=False,
-            email_verified=False,
+            email_verified=verified_email,
         )
 
         token = _make_seeker_token(seeker)

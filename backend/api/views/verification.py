@@ -1,23 +1,90 @@
 import hmac
 import json
-import random
+import secrets
 import logging
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.core.cache import cache
 from api.models import Company, JobSeekerAccount, DeveloperAccount
 from api.services.email_service import send_email
+from api import decorators as _decorators
 from api.decorators import rate_limit_ip
 
 logger = logging.getLogger(__name__)
 
+_VALID_ROLES = ("seeker", "recruiter", "developer")
+_EMAIL_PROOF_TTL_SECONDS = 900  # 15 minutes
+
+
+def _decode_redis_val(val):
+    if val is None:
+        return None
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8")
+    return str(val)
+
+
+def _email_store_set(key, value, ttl_seconds):
+    _decorators.redis_client.setex(key, ttl_seconds, value)
+
+
+def _email_store_get(key):
+    return _decode_redis_val(_decorators.redis_client.get(key))
+
+
+def _email_store_delete(key):
+    _decorators.redis_client.delete(key)
+
+
+def _email_store_pop(key):
+    rc = _decorators.redis_client
+    if hasattr(rc, "getdel"):
+        return _decode_redis_val(rc.getdel(key))
+    val = _decode_redis_val(rc.get(key))
+    if val is not None:
+        rc.delete(key)
+    return val
+
+
+def _normalize_role_and_email(role, email):
+    if not isinstance(role, str) or not isinstance(email, str):
+        return "", ""
+    return role.strip().lower(), email.strip().lower()
+
+
+def consume_email_verification_proof(role, email, proof):
+    """Validate and consume a single-use Redis-backed email verification proof."""
+    norm_role, norm_email = _normalize_role_and_email(role, email)
+    if norm_role not in _VALID_ROLES or not norm_email or not isinstance(proof, str):
+        return False
+    submitted = proof.strip()
+    if not submitted:
+        return False
+    proof_key = f"email_verified_proof:{norm_role}:{norm_email}"
+    try:
+        expected = _email_store_get(proof_key)
+        if not expected:
+            return False
+        if not hmac.compare_digest(expected.encode("utf-8"), submitted.encode("utf-8")):
+            return False
+        # Atomic pop when Redis supports GETDEL; re-check matched value to avoid consuming a newer proof.
+        popped = _email_store_pop(proof_key)
+        return bool(popped and hmac.compare_digest(popped.encode("utf-8"), submitted.encode("utf-8")))
+    except Exception as exc:
+        logger.error("Email verification proof store unavailable (%s)", type(exc).__name__)
+        return False
+
+
 def get_user_by_role_and_email(role, email):
-    if role == 'seeker':
-        return JobSeekerAccount.objects.filter(email=email).first()
-    elif role == 'recruiter':
-        return Company.objects.filter(email=email).first()
-    elif role == 'developer':
-        return DeveloperAccount.objects.filter(email=email).first()
+    norm_role, norm_email = _normalize_role_and_email(role, email)
+    if not norm_email:
+        return None
+    if norm_role == 'seeker':
+        return JobSeekerAccount.objects.filter(email__iexact=norm_email).first()
+    elif norm_role == 'recruiter':
+        return Company.objects.filter(email__iexact=norm_email).first()
+    elif norm_role == 'developer':
+        return DeveloperAccount.objects.filter(email__iexact=norm_email).first()
     return None
 
 def get_user_by_role_and_phone(role, phone):
@@ -61,22 +128,29 @@ def send_email_otp(request):
     
     try:
         body = json.loads(request.body)
-        email = body.get('email')
-        role = body.get('role')  # 'seeker', 'recruiter', 'developer'
+        email_raw = body.get('email')
+        role_raw = body.get('role')  # 'seeker', 'recruiter', 'developer'
         is_signup = body.get('is_signup', False)
+        role, email = _normalize_role_and_email(role_raw, email_raw)
         
         if not email or not role:
             return JsonResponse({'success': False, 'error': 'Email and role are required'}, status=400)
+        if role not in _VALID_ROLES:
+            return JsonResponse({'success': False, 'error': 'Invalid role'}, status=400)
         
         # If signup, ensure email is not already registered
         user = get_user_by_role_and_email(role, email)
         if is_signup and user:
             return JsonResponse({'success': False, 'error': 'An account with this email already exists'}, status=400)
         
-        # Generate 6-digit OTP
-        otp = str(random.randint(100000, 999999))
+        # Generate 6-digit OTP using CSPRNG and store in shared Redis (multi-worker safe)
+        otp = str(secrets.randbelow(900000) + 100000)
         cache_key = f"otp:{role}:{email}"
-        cache.set(cache_key, otp, timeout=300)  # 5 minutes expiration
+        try:
+            _email_store_set(cache_key, otp, 300)  # 5 minutes expiration
+        except Exception as exc:
+            logger.error("Email OTP store unavailable (%s)", type(exc).__name__)
+            return JsonResponse({'success': False, 'error': 'Verification service temporarily unavailable.'}, status=503)
         
         # Send Email
         subject = "Your Verification Code — Between AI"
@@ -101,41 +175,61 @@ def verify_email_otp(request):
     
     try:
         body = json.loads(request.body)
-        email = body.get('email')
-        role = body.get('role')
+        email_raw = body.get('email')
+        role_raw = body.get('role')
         otp_submitted = body.get('otp')
+        role, email = _normalize_role_and_email(role_raw, email_raw)
         
-        if not email or not role or not otp_submitted:
+        if not email or not role or not otp_submitted or not isinstance(otp_submitted, str):
             return JsonResponse({'success': False, 'error': 'Email, role, and OTP are required'}, status=400)
+        if role not in _VALID_ROLES:
+            return JsonResponse({'success': False, 'error': 'Invalid role'}, status=400)
         
         cache_key = f"otp:{role}:{email}"
-        saved_otp = cache.get(cache_key)
+        try:
+            saved_otp = _email_store_get(cache_key)
+        except Exception as exc:
+            logger.error("Email OTP store unavailable (%s)", type(exc).__name__)
+            return JsonResponse({'success': False, 'error': 'Verification service temporarily unavailable.'}, status=503)
         
         if not saved_otp:
             return JsonResponse({'success': False, 'error': 'Verification code has expired. Please request a new one.'}, status=400)
 
-        if not saved_otp or not hmac.compare_digest(
-            str(saved_otp).encode("utf-8"), str(otp_submitted).strip().encode("utf-8")
+        if not hmac.compare_digest(
+            str(saved_otp).encode("utf-8"), otp_submitted.strip().encode("utf-8")
         ):
             return JsonResponse({'success': False, 'error': 'Invalid verification code.'}, status=400)
 
-        # Mark verified if user exists
+        # Mark verified if user exists; otherwise issue a single-use Redis-backed signup proof.
         user = get_user_by_role_and_email(role, email)
-        if user:
-            if role in ('seeker', 'recruiter'):
-                user.email_verified = True
-            elif role == 'developer':
-                user.is_verified = True  # Developer uses is_verified for email
-            user.save()
-        
-        cache.delete(cache_key)
+        response_data = {
+            'message': 'Email verified successfully',
+            'email_verified': True,
+        }
+        try:
+            if user:
+                if role in ('seeker', 'recruiter'):
+                    user.email_verified = True
+                    user.save(update_fields=['email_verified'])
+                elif role == 'developer':
+                    user.is_verified = True  # Developer uses is_verified for email
+                    user.save(update_fields=['is_verified'])
+            else:
+                proof = secrets.token_urlsafe(32)
+                _email_store_set(
+                    f"email_verified_proof:{role}:{email}",
+                    proof,
+                    _EMAIL_PROOF_TTL_SECONDS,
+                )
+                response_data['verification_proof'] = proof
+            _email_store_delete(cache_key)
+        except Exception as exc:
+            logger.error("Email verification proof save failed (%s)", type(exc).__name__)
+            return JsonResponse({'success': False, 'error': 'Verification service temporarily unavailable.'}, status=503)
         
         return JsonResponse({
             'success': True, 
-            'data': {
-                'message': 'Email verified successfully',
-                'email_verified': True
-            }
+            'data': response_data,
         })
         
     except Exception as e:

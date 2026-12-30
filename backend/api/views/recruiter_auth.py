@@ -24,12 +24,15 @@ def register(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
-        email = data.get("email")
+        email_raw = data.get("email")
         password = data.get("password")
+        if not isinstance(email_raw, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = email_raw.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
-        if Company.objects.filter(email=email).exists():
+        if Company.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("Email already registered"), status=400)
 
         company_name = data.get("name") or data.get("company_name") or "Unnamed Company"
@@ -49,13 +52,12 @@ def register(request):
             except (ValueError, TypeError):
                 pass
 
-        is_email_verified = data.get("email_verified", True)
-        if isinstance(is_email_verified, str):
-            is_email_verified = is_email_verified.lower() in ("true", "1", "yes")
-
-        is_phone_verified = data.get("phone_verified", False)
-        if isinstance(is_phone_verified, str):
-            is_phone_verified = is_phone_verified.lower() in ("true", "1", "yes")
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "recruiter",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         new_company = Company.objects.create(
             name=company_name,
@@ -68,7 +70,7 @@ def register(request):
             founded_year=parsed_founded,
             website_url=website_url,
             about=about,
-            email_verified=False,
+            email_verified=verified_email,
             phone_verified=False
         )
 
@@ -138,14 +140,17 @@ def login(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
-        email = data.get("email")
+        email_raw = data.get("email")
         password = data.get("password")
+        if not isinstance(email_raw, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = email_raw.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
 
 
-        company = Company.objects.filter(email=email).first()
+        company = Company.objects.filter(email__iexact=email).first()
         if not company:
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
