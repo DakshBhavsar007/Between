@@ -269,7 +269,7 @@ def delete_account(request):
 def upload_avatar(request):
     """
     POST /api/developer/auth/upload-avatar or /api/v1/developer/auth/upload-avatar
-    Upload a developer profile photo/avatar. Size limit: 5MB.
+    Upload a developer profile photo/avatar. Size limit: 2MB.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -277,21 +277,29 @@ def upload_avatar(request):
         import os
         import uuid
         import base64
+        from api.services.private_documents import (
+            MAX_BRANDING_IMAGE_BYTES,
+            validate_branding_image_bytes,
+        )
         dev = request.developer
         file = request.FILES.get("file") or request.FILES.get("avatar")
         if not file:
             return JsonResponse(error_response("No file provided"), status=400)
 
-        if file.size > 5 * 1024 * 1024:
-            return JsonResponse(error_response("File size must be under 5 MB"), status=400)
+        if file.size > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
 
         allowed_ext = (".png", ".jpg", ".jpeg", ".webp")
         ext = os.path.splitext(file.name.lower())[1]
         if ext not in allowed_ext:
             return JsonResponse(error_response("Only PNG, JPG, JPEG, or WEBP images are allowed"), status=400)
 
-        file_content = file.read()
-        mime_type = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
+        file_content = file.read(MAX_BRANDING_IMAGE_BYTES + 1)
+        if len(file_content) > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
+        mime_type = validate_branding_image_bytes(file_content, ext)
+        if not mime_type:
+            return JsonResponse(error_response("Invalid image file content or size"), status=400)
         base64_encoded = base64.b64encode(file_content).decode("utf-8")
         avatar_url_path = f"data:{mime_type};base64,{base64_encoded}"
 

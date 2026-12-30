@@ -292,7 +292,7 @@ class Phase3JSecurityClosureTests(unittest.TestCase):
 
             comp_dir = os.path.join(tmp_dir, "companies", str(self.company_a.id))
             os.makedirs(comp_dir, exist_ok=True)
-            logo_rel = f"companies/{self.company_a.id}/logo_abcdef123456.png"
+            logo_rel = f"companies/{self.company_a.id}/logo_{'a' * 32}.png"
             with open(os.path.join(tmp_dir, logo_rel), "wb") as f:
                 f.write(b"\x89PNG\r\n\x1a\n")
 

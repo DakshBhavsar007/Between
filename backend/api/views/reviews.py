@@ -46,7 +46,7 @@ def _sanitize_avatar(url_or_path):
 
 
 def _extract_user_identity(request):
-    from api.decorators import JWT_SECRET, JWT_ALGORITHM
+    from api.decorators import JWT_SECRET, JWT_ALGORITHM, check_token_blacklist
     from jose import jwt, JWTError
 
     active_identities = set()
@@ -56,29 +56,38 @@ def _extract_user_identity(request):
     tokens = []
     auth_header = request.headers.get("Authorization") or request.META.get("HTTP_AUTHORIZATION") or ""
     if auth_header and auth_header.startswith("Bearer "):
-        tokens.append(auth_header.split(" ")[1])
+        tokens.append(auth_header.split(" ", 1)[1].strip())
     
     seeker_header = request.headers.get("X-Seeker-Token") or request.META.get("HTTP_X_SEEKER_TOKEN") or ""
     if seeker_header:
-        tokens.append(seeker_header)
+        tokens.append(seeker_header.strip())
 
     recruiter_header = request.headers.get("X-Recruiter-Token") or request.META.get("HTTP_X_RECRUITER_TOKEN") or ""
     if recruiter_header:
-        tokens.append(recruiter_header)
+        tokens.append(recruiter_header.strip())
 
     dev_header = request.headers.get("X-Developer-Token") or request.META.get("HTTP_X_DEVELOPER_TOKEN") or ""
     if dev_header:
-        tokens.append(dev_header)
+        tokens.append(dev_header.strip())
     
     query_token = request.GET.get("token") or request.GET.get("jwt") or ""
     if query_token:
-        tokens.append(query_token)
+        tokens.append(query_token.strip())
 
     for t in tokens:
         if not t or t in ["undefined", "null"]:
             continue
         try:
             payload = jwt.decode(t, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+            if payload.get("scope") == "embed_widget" or payload.get("purpose") or payload.get("token_type") == "portal_assessment_launch":
+                continue
+            # Consistent revocation policy: verify signature first (prevents
+            # unauthenticated Redis EXISTS amplification on junk strings), then
+            # fail closed on revoked tokens or Redis outages while keeping public
+            # read-only review endpoints available as anonymous.
+            blocked, _bl_resp = check_token_blacklist(t)
+            if blocked:
+                continue
             if payload.get("seeker_id"):
                 sid = str(payload["seeker_id"])
                 active_identities.add(sid)

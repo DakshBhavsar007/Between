@@ -13,12 +13,102 @@ Migration-free local-disk protection layer:
   private object storage (e.g. Cloudflare R2 / S3) with presigned URLs.
 """
 
+import base64
+import binascii
 import hashlib
 import hmac
 import os
 import time
 import uuid
 from typing import Optional, Set
+
+MAX_BRANDING_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MiB decoded cap
+
+_BRANDING_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+_ALLOWED_BRANDING_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+
+
+def detect_branding_image_mime(raw_bytes: Optional[bytes]) -> Optional[str]:
+    """Detect PNG, JPEG, or WEBP strictly from file magic bytes (never trusts extension)."""
+    if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)):
+        return None
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def validate_branding_image_bytes(
+    raw_bytes: Optional[bytes],
+    claimed_ext: str,
+    max_bytes: int = MAX_BRANDING_IMAGE_BYTES,
+) -> Optional[str]:
+    """Validate size cap and ensure detected magic bytes match claimed image extension."""
+    if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)):
+        return None
+    if len(raw_bytes) > max_bytes:
+        return None
+    expected_mime = _BRANDING_EXT_TO_MIME.get((claimed_ext or "").lower())
+    if not expected_mime:
+        return None
+    detected = detect_branding_image_mime(raw_bytes)
+    if detected != expected_mime:
+        return None
+    return detected
+
+
+def decode_and_validate_base64_image(
+    data_uri: Optional[str],
+    max_bytes: int = MAX_BRANDING_IMAGE_BYTES,
+) -> Optional[tuple[bytes, str]]:
+    """Strictly decode & verify a data:image/*;base64,... branding image URI.
+
+    Enforces:
+    - Allowed MIME header (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`).
+    - Pre-decode raw size cap and post-decode byte cap (`max_bytes`).
+    - Strict base64 decoding (`validate=True`).
+    - Magic-byte file signature matching the declared MIME type.
+    """
+    if not data_uri or not isinstance(data_uri, str):
+        return None
+    # Pre-split/pre-strip cap prevents allocating oversized copies for crafted payloads
+    max_b64_len = ((max_bytes + 2) // 3) * 4 + 4
+    if len(data_uri) > max_b64_len + 64:
+        return None
+    if ";base64," not in data_uri or not data_uri.lower().startswith("data:image/"):
+        return None
+
+    header, b64_data = data_uri.split(";base64,", 1)
+    claimed_mime = header[5:].strip().lower()
+    if claimed_mime == "image/jpg":
+        claimed_mime = "image/jpeg"
+    if claimed_mime not in _ALLOWED_BRANDING_MIMES:
+        return None
+
+    b64_compact = b64_data.strip()
+    if not b64_compact or len(b64_compact) > max_b64_len:
+        return None
+
+    try:
+        raw_bytes = base64.b64decode(b64_compact, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+    if not raw_bytes or len(raw_bytes) > max_bytes:
+        return None
+    detected_mime = detect_branding_image_mime(raw_bytes)
+    if detected_mime != claimed_mime:
+        return None
+    return raw_bytes, detected_mime
 
 ALLOWED_DOC_KINDS = frozenset({
     "offer_letter",

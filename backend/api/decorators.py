@@ -489,23 +489,46 @@ def check_rate_limit(action: str):
             now = datetime.now()
             year_month = now.strftime("%Y-%m")
             redis_key = f"rl:{api_key.secret_key}:{year_month}:{action}"
-            
-            used = redis_client.incr(redis_key)
-            
+
+            try:
+                used = redis_client.incr(redis_key)
+            except Exception as exc:
+                logger.error("Rate limit store unavailable on INCR (%s)", type(exc).__name__)
+                return JsonResponse({
+                    "success": False,
+                    "data": None,
+                    "error": "Rate limiting service temporarily unavailable.",
+                }, status=503)
+
             if used == 1:
                 last_day = calendar.monthrange(now.year, now.month)[1]
                 end_of_month = datetime(now.year, now.month, last_day, 23, 59, 59)
-                ttl = int((end_of_month - now).total_seconds())
-                redis_client.expire(redis_key, ttl)
-                
+                ttl = max(1, int((end_of_month - now).total_seconds()))
+                try:
+                    redis_client.expire(redis_key, ttl)
+                except Exception as exc:
+                    logger.error("Rate limit store unavailable on EXPIRE (%s)", type(exc).__name__)
+                    try:
+                        redis_client.delete(redis_key)
+                    except Exception as cleanup_exc:
+                        logger.warning("Rate limit cleanup DELETE failed (%s)", type(cleanup_exc).__name__)
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Rate limiting service temporarily unavailable.",
+                    }, status=503)
+
             if used > action_limit:
-                redis_client.decr(redis_key)
+                try:
+                    redis_client.decr(redis_key)
+                except Exception as exc:
+                    logger.warning("Rate limit counter rollback DECR failed (%s)", type(exc).__name__)
                 return JsonResponse({
                     "success": False,
                     "error": f"Monthly {action} limit reached",
                     "data": {
                         "limit": action_limit,
-                        "used": used - 1,
+                        "used": min(used - 1, action_limit),
                         "tier": tier,
                         "resets_on": "first of next month",
                         "upgrade_url": "/developer/portal/billing"
@@ -531,8 +554,7 @@ def check_rate_limit(action: str):
                                 resets_on=resets_on,
                             )
                     except Exception as r4_err:
-                        import logging as _log
-                        _log.getLogger(__name__).warning("R4 quota warning email failed: %s", r4_err)
+                        logger.warning("R4 quota warning email failed (%s)", type(r4_err).__name__)
 
             return view_func(request, *args, **kwargs)
         return _wrapped_view
