@@ -1,5 +1,7 @@
 import io
 import json as json_stdlib
+import uuid
+import logging
 import pandas as pd
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -8,12 +10,24 @@ from api.models import Session, Candidate
 from api.decorators import require_api_key
 from models.schemas import error_response, success_response
 
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
 @csrf_exempt
 @require_api_key
 def export_candidates(request, session_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         status = request.GET.get("status", "all")
         export_format = request.GET.get("format", "csv").lower()
         
@@ -89,7 +103,8 @@ def export_candidates(request, session_id):
             df.to_csv(path_or_buf=response, index=False)
             return response
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("export_candidates failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -97,6 +112,8 @@ def export_report(request, session_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
@@ -156,4 +173,5 @@ def export_report(request, session_id):
         response.write(content)
         return response
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("export_report failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

@@ -35,12 +35,17 @@ export default function CodingRound() {
       return;
     }
 
-    Promise.all([
-      testAPI.validateToken(token),
-      testAPI.getCodingProblems()
-    ])
-      .then(([ctxRes, pRes]) => {
+    testAPI.validateToken(token)
+      .then((ctxRes) => {
+        if (ctxRes?.prerequisites_satisfied === false) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return null;
+        }
         setContext(ctxRes);
+        return testAPI.getCodingProblems();
+      })
+      .then((pRes) => {
+        if (!pRes) return;
         setProblems(pRes);
         
         // Initialize starter code
@@ -52,6 +57,10 @@ export default function CodingRound() {
         setLoading(false);
       })
       .catch((err) => {
+        if (String(err?.message || "").toLowerCase().includes("proctoring")) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return;
+        }
         setError(err.message || "Failed to load coding round.");
         setLoading(false);
       });
@@ -179,18 +188,11 @@ export default function CodingRound() {
       });
 
       await testAPI.submitCoding(submissions);
-      toast.success("Coding round submitted successfully!");
-
-      const currentRoundNum = context.round_number;
-      const nextRound = context.sibling_rounds?.find((r) => r.round_number === currentRoundNum + 1 || (r.status === "pending" && r.round_type !== "coding" && r.round_type !== "mcq"));
-      if (nextRound && nextRound.token) {
-        navigate(`/test/${nextRound.round_type}?token=${nextRound.token}`);
+      toast.success("Submission received and pending human review.");
+      if (context?.application_id) {
+        navigate(`/jobs/applications?app_id=${encodeURIComponent(context.application_id)}`);
       } else {
-        if (context?.application_id) {
-          navigate(`/jobs/applications?app_id=${context.application_id}`);
-        } else {
-          navigate("/jobs/applications");
-        }
+        navigate("/jobs/applications");
       }
     } catch (err) {
       toast.error(err.message || "Failed to submit code.");

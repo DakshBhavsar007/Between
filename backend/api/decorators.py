@@ -21,7 +21,18 @@ TIER_LIMITS = {
 
 TIER_ORDER = {"free": 0, "starter": 1, "business": 2, "enterprise": 3}
 
-JWT_SECRET = os.getenv("JWT_SECRET", "supersecret")
+def _get_required_jwt_secret() -> str:
+    """Fail closed if JWT_SECRET is missing, empty, or whitespace-only (no fallback)."""
+    secret = os.getenv("JWT_SECRET")
+    if not secret or not secret.strip():
+        raise RuntimeError(
+            "JWT_SECRET environment variable is missing, empty, or whitespace-only. "
+            "Configure JWT_SECRET before using authentication decorators."
+        )
+    return secret
+
+
+JWT_SECRET = _get_required_jwt_secret()
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 
 redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
@@ -330,11 +341,11 @@ def require_developer_jwt(view_func):
             request.developer = developer
             return view_func(request, *args, **kwargs)
         except Exception as err:
-            logger.error(f"Error in require_developer_jwt: {err}", exc_info=True)
+            logger.error("Error in require_developer_jwt (%s)", type(err).__name__)
             return JsonResponse({
                 "success": False,
                 "data": None,
-                "error": f"Authentication error: {str(err)}"
+                "error": "Invalid or expired token"
             }, status=401)
     return _wrapped_view
 

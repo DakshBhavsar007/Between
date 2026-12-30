@@ -82,7 +82,7 @@ def parse_resume(request):
             if os.path.exists(file_path):
                 os.remove(file_path)
         except Exception as e:
-            logger.warning("Failed to remove temporary parse file: %s", e)
+            logger.warning("Failed to remove temporary parse file (%s)", type(e).__name__)
 
         # Format skills as a list of strings if they are objects
         raw_skills = parsed.get("skills", [])
@@ -103,7 +103,7 @@ def parse_resume(request):
             normalized_skills = async_to_sync(norm_agent.normalize)(raw_skills_flat)
             normalized_skills = [flatten_skill(s) for s in normalized_skills if s]
         except Exception as norm_err:
-            logger.warning("Skill normalization failed in parse view: %s", norm_err)
+            logger.warning("Skill normalization failed in parse view (%s)", type(norm_err).__name__)
             normalized_skills = raw_skills_flat
 
         response_data = {
@@ -117,9 +117,8 @@ def parse_resume(request):
         return JsonResponse(success_response(response_data))
 
     except Exception as e:
-        import traceback
-        logger.error("Error in parse_resume view:\n%s", traceback.format_exc())
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("parse_resume failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -182,7 +181,7 @@ def public_parse_resume(request):
             normalized_skills = async_to_sync(norm_agent.normalize)(raw_skills_flat)
             normalized_skills = [flatten_skill(s) for s in normalized_skills if s]
         except Exception as norm_err:
-            logger.warning("Skill normalization failed in public parse view: %s", norm_err)
+            logger.warning("Skill normalization failed in public parse view (%s)", type(norm_err).__name__)
             normalized_skills = raw_skills_flat
 
         # Keep temp file in temp_resumes directory so it can be assigned to the user profile upon signup
@@ -209,8 +208,8 @@ def public_parse_resume(request):
         return JsonResponse(success_response(response_data))
 
     except Exception as e:
-        logger.error("Public parse resume error: %s", e)
-        return JsonResponse(error_response(f"Parsing error: {str(e)}"), status=500)
+        logger.error("public_parse_resume failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -225,14 +224,21 @@ def global_match(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     try:
-        try:
-            data = json.loads(request.body)
-        except Exception:
-            data = {}
+        data = {}
+        if request.body:
+            try:
+                data = json.loads(request.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(data, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
             
         job_title = data.get("job_title", "")
         job_description = data.get("job_description", "")
-        top_k = int(data.get("top_k", 5))
+        try:
+            top_k = int(data.get("top_k", 5))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid top_k parameter"), status=400)
 
         if not job_title or not job_description:
             return JsonResponse(error_response("job_title and job_description are required"), status=400)
@@ -313,8 +319,8 @@ def global_match(request):
         return JsonResponse(success_response({"matches": matches}))
 
     except Exception as e:
-        logger.error("Error in global_match view: %s", str(e))
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("global_match failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -329,10 +335,14 @@ def global_chat(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     try:
-        try:
-            data = json.loads(request.body)
-        except Exception:
-            data = {}
+        data = {}
+        if request.body:
+            try:
+                data = json.loads(request.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(data, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
             
         message = data.get("message", "")
         session_id = data.get("session_id", "")
@@ -374,7 +384,7 @@ def global_chat(request):
                     "tokens_used": 150
                 }))
             except Exception as agent_err:
-                logger.warning("RecruiterChatbotAgent failed: %s, falling back to mock response", agent_err)
+                logger.warning("RecruiterChatbotAgent failed (%s); falling back to mock response", type(agent_err).__name__)
 
         # Fallback response for sandbox / empty pool / exceptions
         response_data = {
@@ -387,5 +397,5 @@ def global_chat(request):
         return JsonResponse(success_response(response_data))
 
     except Exception as e:
-        logger.error("Error in global_chat view: %s", str(e))
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("global_chat failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

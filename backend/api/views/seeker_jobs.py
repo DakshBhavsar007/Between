@@ -12,16 +12,34 @@ Handles:
 import os
 import json
 import logging
+import uuid
+from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.utils import timezone
 
-from api.models import Session, Candidate, JobApplication, Notification, JobSeekerAccount, SavedJob, ApplicantRoundAttempt, SessionRound
+from api.models import (
+    Session,
+    Candidate,
+    CandidateStageEvent,
+    JobApplication,
+    Notification,
+    JobSeekerAccount,
+    SavedJob,
+    ApplicantRoundAttempt,
+    SessionRound,
+)
 from api.views.seeker_auth import require_seeker_jwt
+from api.services.assessment_invitation_service import SUBMITTED_STATUSES
+from api.services.candidate_experience_service import (
+    build_candidate_timeline,
+    mint_portal_launch_token,
+    serialize_candidate_application,
+)
+from api.services.candidate_pipeline_service import normalize_email, normalize_phone
 from api.services.email_service import (
     send_application_received_to_company,
     send_application_confirmation_to_seeker,
-    send_status_update_to_seeker,
     send_high_match_alert_to_recruiter,
 )
 from models.schemas import success_response, error_response
@@ -357,8 +375,8 @@ def list_jobs(request):
             "total_pages": (total_jobs + per_page - 1) // per_page if per_page else 1
         }))
     except Exception as e:
-        logger.error("list_jobs error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("list_jobs error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -368,15 +386,14 @@ def job_detail(request, session_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
-    import uuid
     try:
-        uuid.UUID(str(session_id))
-    except ValueError:
+        session_uuid = uuid.UUID(str(session_id))
+    except (ValueError, TypeError, AttributeError):
         return JsonResponse(error_response("Invalid job ID format"), status=400)
 
     try:
         seeker = request.seeker
-        session = Session.objects.filter(id=session_id, status="active").first()
+        session = Session.objects.filter(id=session_uuid, status="active").first()
         if not session:
             return JsonResponse(error_response("Job not found"), status=404)
 
@@ -400,8 +417,8 @@ def job_detail(request, session_id):
         }
         return JsonResponse(success_response(job))
     except Exception as e:
-        logger.error("job_detail error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("job_detail error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -436,7 +453,6 @@ def apply_job(request, session_id):
 
         # Enforce free plan limits
         if seeker.tier != "premium":
-            from django.utils import timezone
             from datetime import timedelta
             thirty_days_ago = timezone.now() - timedelta(days=30)
             app_count = JobApplication.objects.filter(seeker=seeker, applied_at__gte=thirty_days_ago).count()
@@ -454,7 +470,9 @@ def apply_job(request, session_id):
         body = {}
         if request.body:
             try:
-                body = json.loads(request.body)
+                parsed_body = json.loads(request.body)
+                if isinstance(parsed_body, dict):
+                    body = parsed_body
             except Exception:
                 pass
         cover_note = body.get("cover_note", "")
@@ -471,88 +489,91 @@ def apply_job(request, session_id):
         except (ValueError, TypeError):
             total_exp = 0.0
 
-        # Create Candidate in the ATS session
-        candidate = Candidate.objects.create(
-            session=session,
-            name=seeker.full_name,
-            email=seeker.email,
-            phone=seeker.phone or resume.get("phone"),
-            location=seeker.location or resume.get("location"),
-            resume_file_path=seeker.resume_file_path,
-            raw_resume_data=resume,
-            normalized_skills=seeker.skills,
-            total_experience_years=total_exp,
-            status="new",
-            source="platform_apply",
-            current_round_index=session.rounds[0]["order"] if session.rounds else 0,
-        )
-
-        # Calculate match details using jobs module helper
-        from api.views.jobs import _calculate_match_score
-        _calculate_match_score(candidate, session)
-
-        match_val = _compute_match_score(seeker.skills if seeker.skills else [], [], str(session.id), seeker, session)
-        match_score_str = f"{match_val}%" if (match_val is not None and match_val > 0) else "N/A"
+        now = timezone.now()
+        raw_phone = seeker.phone or resume.get("phone")
+        norm_email = normalize_email(seeker.email)
+        norm_phone = normalize_phone(raw_phone)
         company_name = session.company.name if (session.company and session.company.name) else "Between Partner"
-        min_score = session.criteria.get("min_match_score", 60) if isinstance(session.criteria, dict) else 60
-
-        initial_app_status = "applied"
-        if match_val is not None and match_val < min_score:
-            candidate.status = "rejected"
-            candidate.save(update_fields=["status"])
-            initial_app_status = "rejected"
-
-        # Create JobApplication record
-        application = JobApplication.objects.create(
-            seeker=seeker,
-            session=session,
-            candidate=candidate,
-            cover_note=cover_note,
-            status=initial_app_status,
+        first_round_order = (
+            session.rounds[0].get("order", 0)
+            if (session.rounds and isinstance(session.rounds[0], dict))
+            else 0
         )
 
-        # Notification for seeker
-        Notification.objects.create(
-            seeker=seeker,
-            type="general",
-            title=f"Application Submitted: {session.job_title} at {company_name}",
-            message=f"Your application for {session.job_title} at {company_name} [{match_score_str} Match Score] has been submitted successfully.",
-            link=f"/jobs/applications?app_id={application.id}",
-        )
-
-        if match_val is not None and match_val >= min_score:
-            Notification.objects.create(
+        # Phase 3C (G4): atomically persist linked Candidate + JobApplication + initial CandidateStageEvent.
+        with transaction.atomic():
+            candidate = Candidate.objects.create(
+                session=session,
                 seeker=seeker,
-                type="shortlisted",
-                title=f"Application Shortlisted",
-                message=f"Congratulations! Your profile matched for {session.job_title} at {company_name} ({match_score_str} Match). Your application is currently under screening.",
-                link=f"/jobs/applications?app_id={application.id}",
+                name=seeker.full_name,
+                email=seeker.email,
+                normalized_email=norm_email[:255] if norm_email else None,
+                phone=str(raw_phone)[:50] if raw_phone else None,
+                normalized_phone=norm_phone[:32] if norm_phone else None,
+                location=seeker.location or resume.get("location"),
+                resume_file_path=seeker.resume_file_path,
+                raw_resume_data=resume,
+                normalized_skills=seeker.skills,
+                total_experience_years=total_exp,
+                status="new",
+                pipeline_stage="applied",
+                applied_at=now,
+                source="platform_apply",
+                current_round_index=first_round_order,
             )
-        else:
+
+            # Calculate match details using jobs module helper (advisory only)
+            from api.views.jobs import _calculate_match_score
+            _calculate_match_score(candidate, session)
+
+            match_val = _compute_match_score(seeker.skills if seeker.skills else [], [], str(session.id), seeker, session)
+            match_score_str = f"{match_val}%" if (match_val is not None and match_val > 0) else "N/A"
+
+            # Phase 3A human-control policy: never auto-reject on resume match_score.
+            application = JobApplication.objects.create(
+                seeker=seeker,
+                session=session,
+                candidate=candidate,
+                cover_note=cover_note,
+                status="applied",
+                applied_at=now,
+            )
+
+            CandidateStageEvent.objects.create(
+                candidate=candidate,
+                from_stage="",
+                to_stage="applied",
+                changed_by="candidate",
+                actor_type="candidate",
+                reason="Candidate submitted application via job portal",
+                created_at=now,
+            )
+
+            # Phase 3C (G2): emit ONLY a single neutral submission notification to the seeker.
             Notification.objects.create(
                 seeker=seeker,
                 type="general",
-                title=f"Application Archived",
-                message=f"Your application match score ({match_score_str}) is below the required threshold ({min_score}%).",
+                title=f"Application Submitted: {session.job_title} at {company_name}",
+                message=f"Your application for {session.job_title} at {company_name} has been submitted successfully and is awaiting initial review.",
                 link=f"/jobs/applications?app_id={application.id}",
             )
 
-        # Notification for company
-        if session.company:
-            comp_notif_settings = getattr(session.company, 'notification_settings', {}) or {}
-            if comp_notif_settings.get("new_candidate_applied", True):
-                Notification.objects.create(
-                    company=session.company,
-                    type="application_received",
-                    title=f"New Candidate Application: {session.job_title}",
-                    message=f"{seeker.full_name} ({match_score_str} Match Score) applied for {session.job_title}.",
-                    link=f"/dashboard/sessions/{session_id}",
-                )
+            # Notification for company
+            if session.company:
+                comp_notif_settings = getattr(session.company, 'notification_settings', {}) or {}
+                if comp_notif_settings.get("new_candidate_applied", True):
+                    Notification.objects.create(
+                        company=session.company,
+                        type="application_received",
+                        title=f"New Candidate Application: {session.job_title}",
+                        message=f"{seeker.full_name} ({match_score_str} Match Score) applied for {session.job_title}.",
+                        link=f"/dashboard/sessions/{session_id}",
+                    )
 
-        # Send emails with full details
+        # Send emails with full details (isolated so one failure never suppresses another)
         loc_str = session.criteria.get("location") if (isinstance(session.criteria, dict) and session.criteria.get("location")) else "Remote"
-        try:
-            if session.company and session.company.email:
+        if session.company and session.company.email:
+            try:
                 send_application_received_to_company(
                     company_email=session.company.email,
                     company_name=company_name,
@@ -561,31 +582,45 @@ def apply_job(request, session_id):
                     session_id=session_id,
                     match_score=match_val,
                 )
-                # R2: High-match alert if candidate scores 80%+
-                if match_val is not None and match_val >= 80:
-                    try:
-                        send_high_match_alert_to_recruiter(
-                            recruiter_email=session.company.email,
-                            company_name=company_name,
-                            seeker_name=seeker.full_name,
-                            job_title=session.job_title,
-                            match_score=match_val,
-                            session_id=str(session_id),
-                            seeker_skills=seeker.skills if seeker.skills else [],
-                        )
-                    except Exception as r2_err:
-                        logger.warning("R2 high-match alert email failed: %s", r2_err)
-            if seeker.email:
+            except Exception as comp_mail_err:
+                logger.warning(
+                    "Failed to send company application email (app=%s): %s",
+                    application.id,
+                    type(comp_mail_err).__name__,
+                )
+            # R2: High-match alert if candidate scores 80%+
+            if match_val is not None and match_val >= 80:
+                try:
+                    send_high_match_alert_to_recruiter(
+                        recruiter_email=session.company.email,
+                        company_name=company_name,
+                        seeker_name=seeker.full_name,
+                        job_title=session.job_title,
+                        match_score=match_val,
+                        session_id=str(session_id),
+                        seeker_skills=seeker.skills if seeker.skills else [],
+                    )
+                except Exception as r2_err:
+                    logger.warning(
+                        "R2 high-match alert email failed (app=%s): %s",
+                        application.id,
+                        type(r2_err).__name__,
+                    )
+        if seeker.email:
+            try:
                 send_application_confirmation_to_seeker(
                     seeker_email=seeker.email,
                     seeker_name=seeker.full_name,
                     job_title=session.job_title,
                     company_name=company_name,
-                    match_score=match_val,
                     location=loc_str,
                 )
-        except Exception as mail_err:
-            logger.warning("Failed to send application emails: %s", mail_err)
+            except Exception as seeker_mail_err:
+                logger.warning(
+                    "Failed to send seeker confirmation email (app=%s): %s",
+                    application.id,
+                    type(seeker_mail_err).__name__,
+                )
 
         return JsonResponse(success_response({
             "application_id": str(application.id),
@@ -594,125 +629,18 @@ def apply_job(request, session_id):
         }), status=201)
 
     except Exception as e:
-        logger.error("apply_job error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("apply_job error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 def release_due_results_for_seeker(seeker):
-    from django.utils import timezone
-    from django.utils.dateparse import parse_datetime
-    from django.utils.timezone import is_aware, make_aware
-    from api.models import JobApplication, Notification
-    from api.services.email_service import send_status_update_to_seeker
-    import logging
-    logger = logging.getLogger(__name__)
+    """
+    Phase 3C (G1): Safe no-op. GET endpoints must NEVER mutate JobApplication rows,
+    create Notification records, or dispatch emails. Result releases happen exclusively
+    through explicit recruiter approval (Phase 3B).
+    """
+    return 0
 
-    apps = JobApplication.objects.filter(seeker=seeker).select_related('session', 'candidate')
-    now = timezone.now()
-
-    for app in apps:
-        candidate = app.candidate
-        if not candidate:
-            continue
-        
-        session = app.session
-        rounds = session.rounds or []
-        
-        # Recruiter status and current round
-        cand_status = candidate.status  # new, forwarded, hired, rejected
-        cand_round = candidate.current_round_index
-        
-        # Seeker status currently saved in app
-        current_app_status = app.status  # applied, shortlisted, hired, rejected
-        
-        # Determine target seeker status based on candidate action
-        status_map = {
-            'hired': 'hired',
-            'rejected': 'rejected',
-            'forwarded': 'shortlisted',
-            'new': 'applied',
-        }
-        target_app_status = status_map.get(cand_status, 'applied')
-        
-        # If the app status doesn't match target status, check if the completed round's result date has passed
-        if current_app_status != target_app_status:
-            # The recruiter did an action. Let's find what round they completed.
-            completed_round_order = cand_round
-            if cand_status == 'forwarded':
-                completed_round_order = max(cand_round - 1, 1)
-            
-            # Find the announcement date of completed_round_order
-            announcement_time = None
-            for r in rounds:
-                try:
-                    if int(r.get("order")) == int(completed_round_order):
-                        ann_date = r.get("result_announcement_date")
-                        if ann_date:
-                            dt = parse_datetime(ann_date)
-                            if dt:
-                                if not is_aware(dt):
-                                    dt = make_aware(dt)
-                                announcement_time = dt
-                        break
-                except (ValueError, TypeError):
-                    continue
-
-            # If announcement time is in the past (or not set), release it!
-            if not announcement_time or now >= announcement_time:
-                # Update JobApplication
-                app.status = target_app_status
-                app.save(update_fields=['status'])
-                
-                # Compute rich details for pending notification & email release
-                match_val = _compute_match_score(seeker.skills if seeker and seeker.skills else [], [], str(session.id), seeker, session)
-                match_score_str = f"{match_val}%" if (match_val is not None and match_val > 0) else "N/A"
-                company_name = session.company.name if session.company else "Between Partner"
-
-                current_sr = SessionRound.objects.filter(session=session, round_number=candidate.current_round_index).first() if candidate else None
-                current_round_name = current_sr.name if current_sr else None
-
-                test_link = None
-                if candidate:
-                    active_attempt = ApplicantRoundAttempt.objects.filter(
-                        candidate=candidate,
-                        round__round_number=candidate.current_round_index
-                    ).first()
-                    if active_attempt and active_attempt.access_token:
-                        test_link = f"/test/entry?token={active_attempt.access_token}"
-
-                notif_link = test_link if test_link else f"/jobs/applications?app_id={app.id}"
-                round_note = f" ({current_round_name})" if current_round_name else ""
-
-                # Create in-app notification if it doesn't exist yet
-                notif_exists = Notification.objects.filter(
-                    seeker=seeker,
-                    type='status_updated',
-                    title=f'{target_app_status.title()}: {session.job_title} at {company_name}',
-                    message__contains=target_app_status.title()
-                ).exists()
-                
-                if not notif_exists:
-                    Notification.objects.create(
-                        seeker=seeker,
-                        type='status_updated',
-                        title=f'{target_app_status.title()}: {session.job_title} at {company_name}',
-                        message=f'Your application for {session.job_title} at {company_name} [{match_score_str} Match] has been updated to {target_app_status.title()}{round_note}. Click to view details.',
-                        link=notif_link,
-                    )
-                    
-                    # Send rich email with full details
-                    send_status_update_to_seeker(
-                        seeker_email=seeker.email,
-                        seeker_name=seeker.full_name,
-                        job_title=session.job_title,
-                        company_name=company_name,
-                        new_status=target_app_status,
-                        match_score=match_val,
-                        current_round_name=current_round_name,
-                        location=(session.criteria.get("location") if (isinstance(session.criteria, dict) and session.criteria.get("location")) else None),
-                        test_link=test_link,
-                    )
-                    logger.info(f"Released pending result on-the-fly: {target_app_status} for app {app.id}")
 
 @csrf_exempt
 @require_seeker_jwt
@@ -722,213 +650,48 @@ def my_applications(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         seeker = request.seeker
-        # Release any results that have become due
-        release_due_results_for_seeker(seeker)
-
-        apps = JobApplication.objects.filter(seeker=seeker).select_related("session", "candidate").order_by("-applied_at")
+        apps = list(
+            JobApplication.objects.filter(seeker=seeker)
+            .select_related("session", "session__company", "candidate")
+            .order_by("-applied_at")
+        )
         now = timezone.now()
+
+        session_ids = [app.session_id for app in apps if app.session_id]
+        candidate_ids = [app.candidate_id for app in apps if app.candidate_id]
+
+        sr_by_session = {}
+        if session_ids:
+            for sr in SessionRound.objects.filter(session_id__in=session_ids):
+                sr_by_session.setdefault(sr.session_id, {})[sr.round_number] = sr
+
+        attempts_by_candidate = {}
+        if candidate_ids:
+            for att in ApplicantRoundAttempt.objects.filter(candidate_id__in=candidate_ids).select_related("round"):
+                attempts_by_candidate.setdefault(att.candidate_id, []).append(att)
 
         result = []
         for app in apps:
             session = app.session
             candidate = app.candidate
-            
             rounds = session.rounds or []
-            # Sort rounds
-            sorted_rounds = sorted(rounds, key=lambda r: int(r.get("order", 1)))
-            
-            # Find max declared order
-            max_declared_order = 0
-            from django.utils.dateparse import parse_datetime
-            from django.utils.timezone import is_aware, make_aware
-            for r in sorted_rounds:
-                ann_date = r.get("result_announcement_date")
-                if ann_date:
-                    try:
-                        dt = parse_datetime(ann_date)
-                        if dt:
-                            if not is_aware(dt):
-                                dt = make_aware(dt)
-                            if now >= dt:
-                                max_declared_order = int(r.get("order", 1))
-                    except Exception:
-                        pass
-                else:
-                    max_declared_order = int(r.get("order", 1))
-
-            # Candidate status and round
-            cand_round = candidate.current_round_index if candidate else 1
-            cand_status = candidate.status if candidate else "new"
-
-            # Dynamic visible index & status for seeker display
-            visible_round_index = 1
-            seeker_status = "applied"
-
-            if cand_status == "rejected":
-                if cand_round <= max_declared_order:
-                    seeker_status = "rejected"
-                    visible_round_index = cand_round
-                else:
-                    visible_round_index = min(max_declared_order + 1, len(sorted_rounds))
-                    seeker_status = "shortlisted" if visible_round_index > 1 else "applied"
-            elif cand_status == "hired":
-                final_round_order = sorted_rounds[-1].get("order", 1) if sorted_rounds else 1
-                if final_round_order <= max_declared_order:
-                    seeker_status = "hired"
-                    visible_round_index = final_round_order
-                else:
-                    visible_round_index = final_round_order
-                    seeker_status = "shortlisted" if visible_round_index > 1 else "applied"
-            else:
-                highest_cleared_declared = min(max(cand_round - 1, 0), max_declared_order)
-                if cand_round > (len(sorted_rounds) if sorted_rounds else 0):
-                    visible_round_index = cand_round
-                else:
-                    visible_round_index = min(highest_cleared_declared + 1, len(sorted_rounds) if sorted_rounds else 1)
-                seeker_status = "shortlisted" if visible_round_index > 1 else "applied"
-
-            # Match score fallback
-            match_score = candidate.match_score if candidate else None
-            if match_score is None:
-                match_score = _compute_match_score(seeker.skills, session.inferred_skills, session_id=str(session.id), seeker=seeker, session=session)
-
-            # Format rounds with candidate score & attempt status
-            ui_rounds = []
-            for r in sorted_rounds:
-                r_order = int(r.get("order", 1))
-                r_score = None
-                r_status = None
-                r_passing_score = 50
-                if candidate:
-                    sr_obj = SessionRound.objects.filter(session=session, round_number=r_order).first()
-                    if sr_obj:
-                        r_passing_score = sr_obj.passing_score
-                        att = ApplicantRoundAttempt.objects.filter(candidate=candidate, round=sr_obj).first()
-                        if att:
-                            r_score = att.overall_score if att.overall_score is not None else (att.mcq_score or att.coding_score or att.interview_score)
-                            r_status = att.status
-                else:
-                    sr_obj = SessionRound.objects.filter(session=session, round_number=r_order).first()
-                    if sr_obj:
-                        r_passing_score = sr_obj.passing_score
-                ui_rounds.append({
-                    "name": r.get("name"),
-                    "interviewer": r.get("interviewer"),
-                    "order": r.get("order"),
-                    "result_announcement_date": r.get("result_announcement_date"),
-                    "score": r_score,
-                    "attempt_status": r_status,
-                    "passing_score": r_passing_score,
-                })
-
-            # Compute offer letter URL relative path if present
-            offer_letter_url = None
-            if app.offer_letter_path:
-                try:
-                    upload_root = os.getenv("UPLOAD_DIR", "uploads")
-                    rel = os.path.relpath(app.offer_letter_path, upload_root).replace("\\", "/")
-                    offer_letter_url = f"/uploads/{rel}"
-                except Exception:
-                    offer_letter_url = None
-
-            # Check for active proctored rounds for visible_round_index
-            test_link = None
-            test_round_name = None
-
-            # Determine if visible_round_index is currently in an active result announcement countdown timer
-            visible_round_obj = None
-            for r in sorted_rounds:
-                if int(r.get("order", 1)) == visible_round_index:
-                    visible_round_obj = r
-                    break
-
-            is_awaiting_results = False
-            if visible_round_obj and visible_round_obj.get("result_announcement_date"):
-                try:
-                    dt = parse_datetime(visible_round_obj.get("result_announcement_date"))
-                    if dt:
-                        if not is_aware(dt):
-                            dt = make_aware(dt)
-                        if now < dt:
-                            is_awaiting_results = True
-                except Exception:
-                    pass
-
-            if candidate and seeker_status not in ["rejected", "hired"]:
-                active_attempt = ApplicantRoundAttempt.objects.filter(
-                    candidate=candidate,
-                    round__round_number=visible_round_index,
-                    status__in=["pending", "in_progress"]
-                ).select_related("round").first()
-                
-                if not active_attempt:
-                    sr = SessionRound.objects.filter(
-                        session=session,
-                        round_number=visible_round_index
-                    ).first()
-                    if sr and sr.round_type in ["mcq", "coding", "interview"]:
-                        import secrets
-                        from datetime import timedelta
-                        token = secrets.token_urlsafe(32)
-                        active_attempt, created = ApplicantRoundAttempt.objects.get_or_create(
-                            candidate=candidate,
-                            round=sr,
-                            defaults={
-                                "access_token": token,
-                                "token_expires_at": timezone.now() + timedelta(days=7),
-                                "status": "pending"
-                            }
-                        )
-                
-                if active_attempt and active_attempt.status in ["pending", "in_progress"]:
-                    test_link = f"/test/entry?token={active_attempt.access_token}"
-                    test_round_name = active_attempt.round.name
-
-            # Calculate rejection reason if rejected
-            rejection_reason = None
-            if seeker_status == "rejected" and candidate:
-                failed_sr = SessionRound.objects.filter(session=session, round_number=candidate.current_round_index).first()
-                if failed_sr:
-                    attempt = ApplicantRoundAttempt.objects.filter(candidate=candidate, round=failed_sr).first()
-                    if attempt:
-                        passing_threshold = failed_sr.passing_score
-                        if failed_sr.round_type == "mcq" and attempt.mcq_score is not None:
-                            rejection_reason = f"Scored {attempt.mcq_score}% (Passing score: {passing_threshold}%)"
-                        elif failed_sr.round_type == "coding" and attempt.coding_score is not None:
-                            rejection_reason = f"Scored {attempt.coding_score}% (Passing score: {passing_threshold}%)"
-                        elif failed_sr.round_type == "interview" and attempt.interview_score is not None:
-                            rejection_reason = f"Interview Score: {attempt.interview_score}%"
-                            if attempt.interview_recommendation:
-                                rejection_reason += f" - {attempt.interview_recommendation}"
-                if not rejection_reason:
-                    rejection_reason = f"Resume match score ({match_score}%) did not meet recruiter criteria."
-
-            min_match_score = session.criteria.get("min_match_score", 60) if isinstance(session.criteria, dict) else 60
-            is_below_min_score = bool(match_score is not None and match_score < min_match_score)
-
-            result.append({
-                "id": str(app.id),
-                "job_id": str(session.id),
-                "job_title": session.job_title,
-                "company_name": session.company.name if session.company else "Between Partner",
-                "company_logo_path": None,
-                "status": seeker_status,
-                "accepted_terms": app.accepted_terms,
-                "offer_letter_url": offer_letter_url,
-                "cover_note": app.cover_note,
-                "applied_at": app.applied_at.isoformat(),
-                "updated_at": app.updated_at.isoformat(),
-                "rounds": ui_rounds,
-                "visible_round_index": visible_round_index,
-                "agent_processing_status": "success",
-                "match_score": match_score,
-                "min_match_score": min_match_score,
-                "is_below_min_score": is_below_min_score,
-                "test_link": test_link,
-                "test_round_name": test_round_name,
-                "rejection_reason": rejection_reason,
-                "candidate_id": str(candidate.id) if candidate else None,
-            })
+            sorted_rounds = sorted(
+                [r for r in rounds if isinstance(r, dict)],
+                key=lambda r: int(r.get("order", 1)),
+            )
+            attempts = attempts_by_candidate.get(candidate.id, []) if candidate else []
+            sr_map = sr_by_session.get(session.id, {})
+            result.append(
+                serialize_candidate_application(
+                    app,
+                    session,
+                    candidate,
+                    attempts,
+                    sorted_rounds,
+                    now,
+                    session_rounds_by_number=sr_map,
+                )
+            )
 
         return JsonResponse(success_response({
             "applications": result,
@@ -936,32 +699,220 @@ def my_applications(request):
             "server_time": timezone.now().isoformat(),
         }))
     except Exception as e:
-        logger.error("my_applications error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("my_applications error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
+
+
+@csrf_exempt
+@require_seeker_jwt
+def application_detail(request, app_id):
+    """GET /api/v1/seeker/applications/<app_id> — single seeker-scoped application detail."""
+    if request.method != "GET":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+
+    try:
+        app_uuid = uuid.UUID(str(app_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid application ID format"), status=400)
+
+    try:
+        app = (
+            JobApplication.objects.select_related("session", "session__company", "candidate")
+            .filter(id=app_uuid, seeker=request.seeker)
+            .first()
+        )
+        if not app:
+            return JsonResponse(error_response("Application not found"), status=404)
+
+        session = app.session
+        candidate = app.candidate
+        rounds = session.rounds or []
+        sorted_rounds = sorted(
+            [r for r in rounds if isinstance(r, dict)],
+            key=lambda r: int(r.get("order", 1)),
+        )
+        sr_map = {sr.round_number: sr for sr in SessionRound.objects.filter(session=session)}
+        attempts = (
+            list(ApplicantRoundAttempt.objects.filter(candidate=candidate).select_related("round"))
+            if candidate
+            else []
+        )
+        data = serialize_candidate_application(
+            app,
+            session,
+            candidate,
+            attempts,
+            sorted_rounds,
+            timezone.now(),
+            session_rounds_by_number=sr_map,
+        )
+        return JsonResponse(success_response(data))
+    except Exception as e:
+        logger.error("application_detail error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
+
+
+@csrf_exempt
+@require_seeker_jwt
+def application_timeline(request, app_id):
+    """GET /api/v1/seeker/applications/<app_id>/timeline — candidate-safe chronological timeline."""
+    if request.method != "GET":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+
+    try:
+        app_uuid = uuid.UUID(str(app_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid application ID format"), status=400)
+
+    try:
+        app = (
+            JobApplication.objects.select_related("session", "candidate")
+            .filter(id=app_uuid, seeker=request.seeker)
+            .first()
+        )
+        if not app:
+            return JsonResponse(error_response("Application not found"), status=404)
+
+        attempts = (
+            list(ApplicantRoundAttempt.objects.select_related("round").filter(candidate=app.candidate))
+            if app.candidate is not None
+            else []
+        )
+        items = build_candidate_timeline(app, app.candidate, attempts, now=timezone.now())
+        return JsonResponse(success_response({
+            "application_id": str(app.id),
+            "items": items,
+        }))
+    except Exception as e:
+        logger.error("application_timeline error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
+
 
 @csrf_exempt
 @require_seeker_jwt
 def accept_offer(request, app_id):
     if request.method not in ["POST", "PATCH"]:
         return JsonResponse(error_response("Method not allowed"), status=405)
+
     try:
-        app = JobApplication.objects.filter(id=app_id, seeker=request.seeker).first()
-        if not app:
-            return JsonResponse(error_response("Application not found"), status=404)
-        if app.status != "hired":
-            return JsonResponse(error_response("You can only accept offers for hired status"), status=400)
-        
-        app.accepted_terms = True
-        app.save(update_fields=["accepted_terms"])
+        app_uuid = uuid.UUID(str(app_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid application ID format"), status=400)
 
-        # Automatically mark the session as completed
-        session = app.session
-        session.status = "completed"
-        session.save(update_fields=["status"])
+    try:
+        with transaction.atomic():
+            # Lock only job_applications row to avoid PostgreSQL outer-join FOR UPDATE restrictions.
+            app = (
+                JobApplication.objects.select_for_update()
+                .filter(id=app_uuid, seeker=request.seeker)
+                .first()
+            )
+            if not app:
+                return JsonResponse(error_response("Application not found"), status=404)
 
-        return JsonResponse(success_response({"accepted": True, "company_name": app.session.company.name if app.session.company else "Between Partner"}))
+            candidate = app.candidate
+            is_eligible = (
+                app.status == "hired"
+                or (candidate is not None and candidate.pipeline_stage in ("offer", "hired"))
+            )
+            if not is_eligible:
+                return JsonResponse(error_response("You can only accept offers that have been extended"), status=400)
+
+            already_accepted = bool(app.accepted_terms)
+            if not already_accepted:
+                app.accepted_terms = True
+                app.save(update_fields=["accepted_terms"])
+
+            # Phase 3C (G3): NEVER mutate session.status globally on a single candidate's acceptance.
+            company_name = app.session.company.name if (app.session and app.session.company) else "Between Partner"
+
+        return JsonResponse(success_response({
+            "accepted": True,
+            "already_accepted": already_accepted,
+            "company_name": company_name,
+        }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("accept_offer error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
+
+
+@csrf_exempt
+@require_seeker_jwt
+def launch_assessment(request, app_id, round_id):
+    """
+    POST /api/v1/seeker/applications/<app_id>/rounds/<round_id>/launch
+    Mints a short-lived (15 min) portal launch JWT for an active invitation
+    without exposing or mutating the stored invitation token hash/sentinel.
+    """
+    if request.method != "POST":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+
+    try:
+        app_uuid = uuid.UUID(str(app_id))
+        round_uuid = uuid.UUID(str(round_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid application or round ID format"), status=400)
+
+    try:
+        app = (
+            JobApplication.objects.select_related("session", "candidate")
+            .filter(id=app_uuid, seeker=request.seeker)
+            .first()
+        )
+        if not app or app.candidate is None:
+            return JsonResponse(error_response("Application not found"), status=404)
+
+        attempt = (
+            ApplicantRoundAttempt.objects.select_related("candidate", "round", "round__session")
+            .filter(
+                candidate=app.candidate,
+                round_id=round_uuid,
+                round__session_id=app.session_id,
+            )
+            .first()
+        )
+        if not attempt:
+            return JsonResponse(error_response("Assessment invitation not found"), status=404)
+
+        if attempt.token_revoked_at is not None:
+            return JsonResponse(
+                {
+                    **error_response("This assessment invitation has been revoked."),
+                    "code": "invitation_revoked",
+                },
+                status=403,
+            )
+
+        if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
+            return JsonResponse(
+                {
+                    **error_response("This assessment has already been submitted."),
+                    "code": "already_submitted",
+                },
+                status=409,
+            )
+
+        if attempt.token_expires_at is None or attempt.token_expires_at <= timezone.now():
+            return JsonResponse(
+                {
+                    **error_response("This assessment invitation has expired."),
+                    "code": "invitation_expired",
+                },
+                status=410,
+            )
+
+        launch_tok, expires_iso = mint_portal_launch_token(attempt, request.seeker)
+        return JsonResponse(success_response({
+            "token": launch_tok,
+            "launch_url": f"/test/entry?token={launch_tok}",
+            "round_id": str(attempt.round_id),
+            "round_type": attempt.round.round_type,
+            "round_name": attempt.round.name,
+            "expires_at": expires_iso,
+        }))
+    except Exception as e:
+        logger.error("launch_assessment failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 # ── Notifications ──────────────────────────────────────────────────────────────
 
@@ -972,7 +923,6 @@ def get_notifications(request):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        release_due_results_for_seeker(request.seeker)
         notifs = Notification.objects.filter(seeker=request.seeker).order_by("-created_at")[:50]
         data = [{
             "id": str(n.id),
@@ -986,7 +936,8 @@ def get_notifications(request):
         unread_count = Notification.objects.filter(seeker=request.seeker, is_read=False).count()
         return JsonResponse(success_response({"notifications": data, "unread_count": unread_count}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("get_notifications error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -995,15 +946,22 @@ def mark_notification_read(request, notif_id):
     """PATCH /api/v1/seeker/notifications/<id>/read"""
     if request.method not in ["PATCH", "POST", "PUT"]:
         return JsonResponse(error_response("Method not allowed"), status=405)
+
     try:
-        notif = Notification.objects.filter(id=notif_id, seeker=request.seeker).first()
+        notif_uuid = uuid.UUID(str(notif_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid notification ID format"), status=400)
+
+    try:
+        notif = Notification.objects.filter(id=notif_uuid, seeker=request.seeker).first()
         if not notif:
             return JsonResponse(error_response("Notification not found"), status=404)
         notif.is_read = True
         notif.save(update_fields=["is_read"])
         return JsonResponse(success_response({"marked_read": True}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("mark_notification_read error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -1016,7 +974,8 @@ def mark_all_notifications_read(request):
         Notification.objects.filter(seeker=request.seeker, is_read=False).update(is_read=True)
         return JsonResponse(success_response({"message": "All notifications marked as read"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("mark_all_notifications_read error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 # ── Company notifications (for recruiter ATS view) ─────────────────────────────
@@ -1045,20 +1004,21 @@ def save_job(request, session_id):
     if request.method not in ["POST", "DELETE"]:
         return JsonResponse(error_response("Method not allowed"), status=405)
         
-    import uuid
     try:
-        uuid.UUID(str(session_id))
-    except ValueError:
+        session_uuid = uuid.UUID(str(session_id))
+    except (ValueError, TypeError, AttributeError):
         return JsonResponse(error_response("Invalid job ID format"), status=400)
 
     try:
         seeker = request.seeker
         try:
-            session = Session.objects.get(id=session_id)
+            session = Session.objects.get(id=session_uuid)
         except Session.DoesNotExist:
             return JsonResponse(error_response("Job session not found"), status=404)
             
         if request.method == "POST":
+            if session.status != "active":
+                return JsonResponse(error_response("Job session not found"), status=404)
             saved_job, created = SavedJob.objects.get_or_create(seeker=seeker, session=session)
             return JsonResponse(success_response({"saved": True, "created": created}))
             
@@ -1067,8 +1027,8 @@ def save_job(request, session_id):
             return JsonResponse(success_response({"saved": False}))
             
     except Exception as e:
-        logger.error(f"Error in save_job view: {str(e)}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("save_job error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -1095,8 +1055,8 @@ def get_saved_jobs(request):
             
         return JsonResponse(success_response({"jobs": jobs}))
     except Exception as e:
-        logger.error(f"Error in get_saved_jobs: {str(e)}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_saved_jobs error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -1106,13 +1066,33 @@ def generate_cover_letter(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
-        job_title = data.get("job_title")
-        job_description = data.get("job_description", "")
-        company_name = data.get("company_name", "the hiring company")
-        
-        if not job_title:
+        try:
+            data = json.loads(request.body or b"")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+
+        raw_title = data.get("job_title")
+        if not isinstance(raw_title, str) or not raw_title.strip():
             return JsonResponse(error_response("job_title is required"), status=400)
+        job_title = raw_title.strip()
+
+        raw_description = data.get("job_description", "")
+        if raw_description is None:
+            job_description = ""
+        elif isinstance(raw_description, str):
+            job_description = raw_description
+        else:
+            return JsonResponse(error_response("job_description must be a string"), status=400)
+
+        raw_company = data.get("company_name")
+        if raw_company is None or (isinstance(raw_company, str) and not raw_company.strip()):
+            company_name = "the hiring company"
+        elif isinstance(raw_company, str):
+            company_name = raw_company.strip()
+        else:
+            return JsonResponse(error_response("company_name must be a string"), status=400)
             
         seeker = request.seeker
         from agents.cover_letter_agent import CoverLetterGeneratorAgent
@@ -1120,7 +1100,8 @@ def generate_cover_letter(request):
         
         # Pull candidate details
         seeker_skills = _get_flat_skills(seeker.skills or [])
-        seeker_experience = seeker.resume_data.get("experience") or seeker.resume_data.get("work_experience") or []
+        resume_data = seeker.resume_data if isinstance(seeker.resume_data, dict) else {}
+        seeker_experience = resume_data.get("experience") or resume_data.get("work_experience") or []
         
         letter = agent.generate_cover_letter(
             seeker_name=seeker.full_name,
@@ -1133,5 +1114,6 @@ def generate_cover_letter(request):
         
         return JsonResponse(success_response({"cover_letter": letter}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("generate_cover_letter error (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

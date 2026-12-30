@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { Header, Footer } from "../../components/user/site-chrome";
 import { CompanyLogo } from "../../components/user/company-logo";
 import { seekerAPI } from "../../lib/api";
-import { Bookmark, Briefcase, CheckCircle2, Clock, TrendingUp, Sparkles, AlertCircle, Edit, Plus, Check, FileText, Zap } from "lucide-react";
+import { Bookmark, Briefcase, CheckCircle2, Clock, TrendingUp, Sparkles, AlertCircle, Edit, Plus, Check, FileText, Zap, ArrowRight, ClipboardCheck, Hourglass } from "lucide-react";
 import toast from "react-hot-toast";
 import LoadingSkeleton from "../../components/LoadingSkeleton";
 import AlertBanner from "../../components/AlertBanner";
@@ -16,6 +16,46 @@ const statusColor = {
   Offer: "var(--google-green)",
   Saved: "var(--google-red)",
 };
+
+const ACTION_REQUIRED_STATUSES = new Set([
+  "assessment_invited",
+  "assessment_in_progress",
+]);
+
+const PENDING_REVIEW_STATUSES = new Set([
+  "under_initial_review",
+  "assessment_submitted",
+  "pending_evaluation",
+  "pending_recruiter_review",
+  "interview_stage",
+  "final_decision",
+  "on_hold",
+]);
+
+function getCandidateStatusKey(app) {
+  return String(app?.candidate_status || "").toLowerCase();
+}
+
+function isActionRequiredApp(app) {
+  const cs = getCandidateStatusKey(app);
+  return ACTION_REQUIRED_STATUSES.has(cs) || (cs === "offer" && !app?.accepted_terms);
+}
+
+function isPendingReviewApp(app) {
+  return PENDING_REVIEW_STATUSES.has(getCandidateStatusKey(app));
+}
+
+function isOfferApp(app) {
+  return getCandidateStatusKey(app) === "offer" || app?.status === "hired";
+}
+
+function getPendingActionLabel(app) {
+  const cs = getCandidateStatusKey(app);
+  if (cs === "assessment_in_progress") return "Continue Assessment";
+  if (cs === "assessment_invited") return "Start Assessment";
+  if (cs === "offer" && !app?.accepted_terms) return "Review Offer";
+  return "View Application";
+}
 
 export default function UserDashboard() {
   const [seeker, setSeeker] = useState(null);
@@ -65,7 +105,7 @@ export default function UserDashboard() {
     // Map applications status choices
     return applications
       .filter((app) => {
-        const s = app.status.toLowerCase();
+        const s = (app.status || "").toLowerCase();
         if (status === "Applied") return s === "applied" || (s === "rejected" && app.visible_round_index === 1);
         if (status === "Interview") return s === "interview" || s === "shortlisted" || (s === "rejected" && app.visible_round_index > 1);
         if (status === "Offer") return s === "hired" || s === "offer" || s === "accepted";
@@ -78,7 +118,7 @@ export default function UserDashboard() {
         company: app.company_name,
         date: app.applied_at ? new Date(app.applied_at).toLocaleDateString() : "Recently",
         logoPath: app.company_logo_path,
-        status: app.status.toLowerCase(),
+        status: (app.status || "").toLowerCase(),
       }));
   };
 
@@ -94,6 +134,15 @@ export default function UserDashboard() {
     Offers: applications.filter(a => a.status === "hired" || a.status === "accepted").length,
     Saved: savedJobs.length
   };
+
+  const recruitmentSnapshot = {
+    applications: applications.length,
+    actionRequired: applications.filter(isActionRequiredApp).length,
+    pendingReview: applications.filter(isPendingReviewApp).length,
+    offers: applications.filter(isOfferApp).length,
+  };
+
+  const pendingActions = applications.filter(isActionRequiredApp).slice(0, 3);
 
   const overallScore = activeDraft?.atsScore || 0;
   const atsReport = activeDraft?.atsReport || {};
@@ -248,6 +297,97 @@ export default function UserDashboard() {
               <div className="font-display text-3xl font-semibold">{s.v}</div>
             </div>
           ))}
+        </div>
+      </section>
+
+      <section className="mx-auto max-w-7xl px-6 pt-6" aria-label="Recruitment Snapshot">
+        <div className="rounded-3xl border border-border bg-card p-5 md:p-6 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-border">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-[var(--google-blue)]">Recruitment Snapshot</div>
+              <h2 className="mt-0.5 font-display text-lg font-semibold tracking-tight">Live Application Status</h2>
+            </div>
+            <Link
+              to="/jobs/applications"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--google-blue)] hover:underline underline-offset-2 w-fit"
+            >
+              Manage all applications <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              { label: "Applications", value: recruitmentSnapshot.applications, icon: Briefcase, color: "var(--google-blue)" },
+              { label: "Action Required", value: recruitmentSnapshot.actionRequired, icon: ClipboardCheck, color: "var(--google-red)" },
+              { label: "Pending Review", value: recruitmentSnapshot.pendingReview, icon: Hourglass, color: "var(--google-yellow)" },
+              { label: "Offers", value: recruitmentSnapshot.offers, icon: CheckCircle2, color: "var(--google-green)" },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-2xl border border-border bg-background/70 px-4 py-3 flex items-center gap-3"
+              >
+                <div
+                  className="grid h-9 w-9 shrink-0 place-items-center rounded-xl"
+                  style={{ background: `color-mix(in oklab, ${item.color} 14%, transparent)` }}
+                >
+                  <item.icon className="h-4 w-4" style={{ color: item.color }} />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-muted-foreground truncate">{item.label}</div>
+                  <div className="font-display text-2xl font-semibold leading-tight">{item.value}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-5 pt-4 border-t border-border">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Pending Actions</h3>
+              {recruitmentSnapshot.actionRequired > 3 && (
+                <Link
+                  to="/jobs/applications"
+                  className="text-[11px] font-medium text-[var(--google-blue)] hover:underline"
+                >
+                  View all {recruitmentSnapshot.actionRequired} actions
+                </Link>
+              )}
+            </div>
+
+            {pendingActions.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-border bg-background/50 px-4 py-3 text-xs text-muted-foreground flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>No pending actions right now. We&apos;ll highlight invitations and offers here.</span>
+                <Link to="/jobs/applications" className="text-[var(--google-blue)] font-semibold hover:underline shrink-0">
+                  View applications
+                </Link>
+              </div>
+            ) : (
+              <div className="grid gap-2.5 md:grid-cols-3">
+                {pendingActions.map((app) => (
+                  <Link
+                    key={app.id}
+                    to={`/jobs/applications?app_id=${encodeURIComponent(app.id)}`}
+                    className="group rounded-2xl border border-border bg-background p-3.5 transition hover:border-[var(--google-blue)]/40 hover:bg-muted/40 flex flex-col justify-between gap-2.5"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <CompanyLogo name={app.company_name} logoPath={app.company_logo_path} color="#2563eb" size={32} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-semibold">{app.job_title}</div>
+                        <div className="truncate text-xs text-muted-foreground">{app.company_name}</div>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground truncate">
+                        {app.candidate_status_label || (getCandidateStatusKey(app) === "offer" ? "Offer" : "Action Required")}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--google-blue)] shrink-0">
+                        {getPendingActionLabel(app)} <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                      </span>
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 

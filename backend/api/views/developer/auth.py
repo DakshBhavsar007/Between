@@ -16,13 +16,25 @@ logger = logging.getLogger(__name__)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
+
 @csrf_exempt
 @rate_limit_ip(5, 60, "developer_register")
 def register(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         company_name = data.get("company_name")
         email = data.get("email")
         password = data.get("password")
@@ -111,7 +123,8 @@ def register(request):
 
         return resp
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer register failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "developer_login")
@@ -120,7 +133,9 @@ def login(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     email = None
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         email = data.get("email")
         password = data.get("password")
         if not email or not password:
@@ -160,7 +175,8 @@ def login(request):
             "phone_verified": getattr(dev, "phone_verified", True),
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -183,8 +199,8 @@ def get_me(request):
             "created_at": dev.created_at.isoformat() if getattr(dev, "created_at", None) else None
         }))
     except Exception as e:
-        logger.error(f"Error in developer get_me: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer get_me failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -192,7 +208,9 @@ def patch_me(request):
     if request.method != "PATCH":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         dev = request.developer
         
         if "full_name" in data and data["full_name"] is not None:
@@ -217,7 +235,8 @@ def patch_me(request):
             "allowed_domains": dev.allowed_domains
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer patch_me failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -230,7 +249,8 @@ def delete_account(request):
         dev.delete()
         return JsonResponse(success_response({"message": "Developer account deleted successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer delete_account failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -283,6 +303,6 @@ def upload_avatar(request):
             "avatar_path": dev.avatar_path
         }))
     except Exception as e:
-        logger.error(f"Error uploading developer avatar: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer upload_avatar failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

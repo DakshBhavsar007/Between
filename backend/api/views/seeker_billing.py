@@ -2,6 +2,7 @@ import os
 import json
 import hmac
 import hashlib
+import logging
 from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -14,6 +15,17 @@ from api.models import JobSeekerAccount, SeekerBillingSubscription, Subscription
 
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
+logger = logging.getLogger(__name__)
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 FALLBACK_SEEKER_PLANS = {
     "free": {
@@ -85,8 +97,12 @@ def subscribe(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     seeker = request.seeker
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         plan = data.get("plan")
+        if not isinstance(plan, str) or not plan.strip():
+            return JsonResponse(error_response("Invalid plan. Choose premium"), status=400)
         
         plan_id = f"seeker_{plan.replace('seeker_', '')}"
         plan_db = SubscriptionPlan.objects.filter(id=plan_id, is_active=True).first()
@@ -138,7 +154,8 @@ def subscribe(request):
                         "currency": "INR"
                     }
                 else:
-                    return JsonResponse(error_response(f"Payment gateway error: {str(e)}"), status=400)
+                    logger.warning("seeker subscribe payment gateway error (%s)", type(e).__name__)
+                    return JsonResponse(error_response("Payment gateway error."), status=400)
 
         return JsonResponse(success_response({
             "order_id": order["id"] if isinstance(order, dict) else order.get("id"),
@@ -147,7 +164,8 @@ def subscribe(request):
             "razorpay_key_id": RAZORPAY_KEY_ID
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker subscribe failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_seeker_jwt
@@ -156,7 +174,9 @@ def verify_payment(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     seeker = request.seeker
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         razorpay_payment_id = data.get("razorpay_payment_id")
         razorpay_order_id = data.get("razorpay_order_id")
         razorpay_signature = data.get("razorpay_signature")
@@ -182,7 +202,7 @@ def verify_payment(request):
                 verified = True
                 print("[Razorpay] Signature verified successfully using SDK", flush=True)
             except Exception as sdk_err:
-                print(f"[Razorpay] SDK verification failed: {sdk_err}. Retrying manually...", flush=True)
+                logger.warning("Seeker Razorpay SDK verification failed (%s); trying manual HMAC", type(sdk_err).__name__)
                 # Fallback to manual verification
                 try:
                     msg = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
@@ -191,11 +211,10 @@ def verify_payment(request):
                     ).hexdigest()
                     if expected == razorpay_signature:
                         verified = True
-                        print("[Razorpay] Signature verified successfully manually", flush=True)
                     else:
-                        print(f"[Razorpay] Manual verification mismatch. Expected: {expected}, Got: {razorpay_signature}", flush=True)
+                        logger.warning("Seeker Razorpay manual signature verification mismatch")
                 except Exception as manual_err:
-                    print(f"[Razorpay] Manual verification failed: {manual_err}", flush=True)
+                    logger.warning("Seeker Razorpay manual verification failed (%s)", type(manual_err).__name__)
 
             if not verified:
                 return JsonResponse(error_response("Invalid payment signature"), status=400)
@@ -254,7 +273,8 @@ def verify_payment(request):
 
         return JsonResponse(success_response({"new_tier": plan, "message": "Subscription activated"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker verify_payment failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_seeker_jwt
@@ -311,7 +331,8 @@ def current_subscription(request):
             "created_at": sub.created_at.isoformat() if sub.created_at else None
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker current_subscription failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_seeker_jwt
@@ -331,4 +352,5 @@ def cancel_subscription(request):
             
         return JsonResponse(success_response({"message": "Subscription cancelled successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker cancel_subscription failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

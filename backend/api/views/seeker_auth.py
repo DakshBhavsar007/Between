@@ -56,7 +56,7 @@ def require_seeker_jwt(view_func):
             return JsonResponse(error_response("Invalid or expired token"), status=401)
 
         seeker_id = payload.get("seeker_id")
-        if not seeker_id:
+        if not seeker_id or payload.get("token_type") == "portal_assessment_launch":
             return JsonResponse(error_response("Invalid token type"), status=401)
 
         # Check Redis Cache for ban status
@@ -171,6 +171,8 @@ def register(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         email = (data.get("email") or "").strip().lower()
         password = data.get("password", "")
         full_name = (data.get("full_name") or data.get("name") or "").strip()
@@ -221,11 +223,11 @@ def register(request):
 
         return resp
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, TypeError):
         return JsonResponse(error_response("Invalid JSON body"), status=400)
     except Exception as e:
-        logger.error("Seeker register error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker register failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -235,6 +237,8 @@ def login(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         email = (data.get("email") or "").strip().lower()
         password = data.get("password", "")
 
@@ -256,11 +260,11 @@ def login(request):
             "seeker": _seeker_dict(seeker),
         }))
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, TypeError):
         return JsonResponse(error_response("Invalid JSON body"), status=400)
     except Exception as e:
-        logger.error("Seeker login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -278,6 +282,8 @@ def update_profile(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         seeker = request.seeker
         fields_changed = []
 
@@ -323,8 +329,11 @@ def update_profile(request):
             seeker.save(update_fields=fields_changed)
 
         return JsonResponse(success_response(_seeker_dict(seeker)))
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return JsonResponse(error_response("Invalid JSON body"), status=400)
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker update_profile failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -376,7 +385,8 @@ def upload_avatar(request):
 
         return JsonResponse(success_response(_seeker_dict(seeker)))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker upload_avatar failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -389,5 +399,6 @@ def delete_account(request):
         seeker.delete()
         return JsonResponse(success_response({"message": "Seeker account deleted successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker delete_account failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

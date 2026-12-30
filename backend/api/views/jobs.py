@@ -1,6 +1,7 @@
 import os
 import uuid
 import json
+import logging
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.utils import timezone
@@ -12,6 +13,8 @@ from models.schemas import success_response, error_response
 from api.views.seeker_jobs import _parse_job_description_meta, _get_salary_range
 
 from api.services.matching_service import calculate_unified_match_score
+
+logger = logging.getLogger(__name__)
 
 
 def _calculate_match_score(candidate, session):
@@ -33,10 +36,7 @@ def _calculate_match_score(candidate, session):
     candidate.recommendation = "Strong" if score >= 75 else ("Moderate" if score >= 50 else "Weak")
     candidate.match_details = details
     candidate.save(update_fields=["match_score", "recommendation", "match_details"])
-    
-    min_match_score = session.criteria.get("min_match_score", 0)
-    if min_match_score > 0 and score < min_match_score:
-        candidate.status = "rejected"
+    # Phase 3A human-control policy: match_score is advisory only — never auto-reject.
     return candidate.match_details
 
 @csrf_exempt
@@ -136,7 +136,8 @@ def list_public_jobs(request):
         
         return JsonResponse(success_response(response_data))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("list_public_jobs failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def get_public_job(request, session_id):
@@ -150,7 +151,7 @@ def get_public_job(request, session_id):
     try:
         try:
             uuid.UUID(session_id)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return JsonResponse(error_response("Invalid job ID format"), status=400)
             
         s = Session.objects.filter(id=session_id, status="active").first()
@@ -177,7 +178,8 @@ def get_public_job(request, session_id):
             "workplace_type": criteria.get("workplace_type") or None
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_public_job failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def apply_public_job(request, session_id):
@@ -197,7 +199,7 @@ def apply_public_job(request, session_id):
         if not is_parse_only:
             try:
                 uuid.UUID(session_id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 return JsonResponse(error_response("Invalid job ID format"), status=400)
                 
             session = Session.objects.filter(id=session_id, status="active").first()
@@ -293,7 +295,6 @@ def apply_public_job(request, session_id):
             
         return JsonResponse(success_response(response_data))
     except Exception as e:
-        import traceback
-        print(traceback.format_exc())
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("apply_public_job failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

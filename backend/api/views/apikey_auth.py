@@ -6,6 +6,8 @@ POST /auth/verify           → verify a short-lived JWT
 """
 import os
 import json
+import uuid
+import logging
 from datetime import datetime, timezone
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -21,17 +23,34 @@ from jose import JWTError
 from models.schemas import success_response, error_response
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+logger = logging.getLogger(__name__)
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 @csrf_exempt
 def generate_key_endpoint(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         user_id = data.get("user_id")
         label = data.get("label", "Default Key")
         if not user_id:
             return JsonResponse(error_response("user_id is required"), status=400)
+        try:
+            uuid.UUID(str(user_id))
+        except (ValueError, TypeError, AttributeError):
+            return JsonResponse(error_response("Invalid user_id format"), status=400)
 
         user = Company.objects.filter(id=user_id).first()
         if not user:
@@ -54,7 +73,8 @@ def generate_key_endpoint(request):
             "message": "Save this key securely — it will NOT be shown again.",
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("generate_key_endpoint failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -62,7 +82,9 @@ def token_from_key(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         api_key_raw = data.get("api_key")
         if not api_key_raw:
             return JsonResponse(error_response("api_key is required"), status=400)
@@ -96,7 +118,8 @@ def token_from_key(request):
 
         return JsonResponse(error_response("Invalid API key"), status=401)
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("token_from_key failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -104,15 +127,17 @@ def verify_token(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         token = data.get("token")
         if not token:
             return JsonResponse(error_response("token is required"), status=400)
 
         try:
             payload = decode_jwt(token)
-        except JWTError as e:
-            return JsonResponse(error_response(f"Invalid or expired token: {e}"), status=401)
+        except JWTError:
+            return JsonResponse(error_response("Invalid or expired token"), status=401)
 
         if payload.get("purpose") != "dashboard_login":
             return JsonResponse(error_response("Token was not issued for dashboard login"), status=403)
@@ -125,4 +150,5 @@ def verify_token(request):
             "expires_at": payload.get("exp"),
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("verify_token failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

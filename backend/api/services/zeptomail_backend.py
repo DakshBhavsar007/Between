@@ -19,6 +19,7 @@ from email.utils import parseaddr
 import logging
 import os
 import re
+import threading
 from typing import Iterable, List, Optional, Tuple
 
 from django.conf import settings
@@ -34,11 +35,20 @@ AUTH_PREFIX = "Zoho-enczapikey"
 _AUTH_TOKEN_RE = re.compile(
     r"(?i)(zoho-enczapikey\s+|bearer\s+|api[-_]?key\s*[:=]\s*)\S+"
 )
+_TOKEN_QUERY_RE = re.compile(
+    r"(?i)([?&](?:token|access_token|jwt|secret)=)[^&\s\"'<>]+"
+)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 class ZohoCPaaSError(RuntimeError):
     """Raised when Zoho CPaaS email delivery fails and fail_silently is False."""
+
+    def __init__(self, message: str, outcome: str = "failed", provider_request_id: str = ""):
+        super().__init__(message)
+        self.outcome = outcome if outcome in ("failed", "unknown") else "failed"
+        self.provider_request_id = provider_request_id or ""
 
 
 def mask_email(address: str) -> str:
@@ -52,11 +62,13 @@ def mask_email(address: str) -> str:
 
 
 def sanitize_error_text(text: str, api_key: str = "") -> str:
-    """Redact credentials, authorization tokens, and email local parts from error text."""
+    """Redact credentials, authorization tokens, query tokens, control chars, and email local parts."""
     sanitized = str(text or "")
+    sanitized = _CONTROL_CHAR_RE.sub(" ", sanitized)
     if api_key:
         sanitized = sanitized.replace(api_key, "[REDACTED]")
     sanitized = _AUTH_TOKEN_RE.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", sanitized)
     sanitized = _EMAIL_RE.sub(r"***@\1", sanitized)
     sanitized = " ".join(sanitized.split())
     if len(sanitized) > 200:
@@ -113,16 +125,27 @@ def _extract_bodies(message) -> Tuple[str, str]:
     return text_body, html_body
 
 
-def _extract_error_summary(response: httpx.Response, api_key: str) -> str:
-    """Extract sanitized error metadata from a Zoho CPaaS error response."""
+def _extract_request_id(data: object, api_key: str) -> str:
+    """Extract and sanitize Zoho's request_id without leaking secrets or emails."""
+    if not isinstance(data, dict):
+        return ""
+    raw_id = data.get("request_id")
+    if raw_id is None or isinstance(raw_id, (dict, list, bool)):
+        return ""
+    return sanitize_error_text(str(raw_id), api_key)[:128]
+
+
+def _extract_error_summary(response: httpx.Response, api_key: str) -> Tuple[str, str]:
+    """Extract (sanitized_error_summary, sanitized_request_id) from a Zoho CPaaS error response."""
     try:
         data = response.json()
     except ValueError:
-        return "Non-JSON error response"
+        return "Non-JSON error response", ""
 
     if not isinstance(data, dict):
-        return "Unexpected error response format"
+        return "Unexpected error response format", ""
 
+    request_id = _extract_request_id(data, api_key)
     err = data.get("error")
     if isinstance(err, dict):
         parts = []
@@ -133,13 +156,13 @@ def _extract_error_summary(response: httpx.Response, api_key: str) -> str:
         if msg:
             parts.append(sanitize_error_text(str(msg), api_key))
         if parts:
-            return "; ".join(parts)
+            return "; ".join(parts), request_id
 
     msg = data.get("message")
     if msg:
-        return sanitize_error_text(str(msg), api_key)
+        return sanitize_error_text(str(msg), api_key), request_id
 
-    return "Request rejected by API"
+    return "Request rejected by API", request_id
 
 
 class ZohoCPaaSEmailBackend(BaseEmailBackend):
@@ -178,6 +201,17 @@ class ZohoCPaaSEmailBackend(BaseEmailBackend):
         if parsed_timeout <= 0:
             raise ValueError("ZOHO_CPAAS_TIMEOUT must be greater than zero.")
         self.timeout = parsed_timeout
+        self._local = threading.local()
+        self._local.last_results = []
+
+    @property
+    def last_results(self) -> List[dict]:
+        """Thread-local structured delivery outcomes from the most recent send_messages() call."""
+        return list(getattr(self._local, "last_results", []))
+
+    @last_results.setter
+    def last_results(self, value: List[dict]) -> None:
+        self._local.last_results = list(value)
 
     def _build_payload(self, message) -> Optional[dict]:
         from_raw = getattr(message, "from_email", None) or getattr(settings, "DEFAULT_FROM_EMAIL", "")
@@ -228,18 +262,40 @@ class ZohoCPaaSEmailBackend(BaseEmailBackend):
 
         return payload
 
-    def _handle_failure(self, err_msg: str) -> None:
+    def _handle_failure(
+        self,
+        err_msg: str,
+        outcome: str = "failed",
+        provider_request_id: str = "",
+    ) -> None:
         safe_msg = sanitize_error_text(err_msg, self.api_key)
         logger.error("%s", safe_msg)
         if not self.fail_silently:
-            raise ZohoCPaaSError(safe_msg) from None
+            raise ZohoCPaaSError(
+                safe_msg,
+                outcome=outcome,
+                provider_request_id=provider_request_id,
+            ) from None
 
     def send_messages(self, email_messages) -> int:
+        results: List[dict] = []
+        self._local.last_results = results
+
         if not email_messages:
             return 0
 
         if not self.api_key:
-            self._handle_failure("Zoho CPaaS email aborted: ZOHO_CPAAS_API_KEY is not configured.")
+            err_msg = sanitize_error_text(
+                "Zoho CPaaS email aborted: ZOHO_CPAAS_API_KEY is not configured.",
+                self.api_key,
+            )
+            results.append({
+                "accepted": False,
+                "outcome": "failed",
+                "provider_request_id": "",
+                "error": err_msg,
+            })
+            self._handle_failure(err_msg, outcome="failed")
             return 0
 
         headers = {
@@ -254,11 +310,27 @@ class ZohoCPaaSEmailBackend(BaseEmailBackend):
                 try:
                     payload = self._build_payload(message)
                 except ValueError as exc:
-                    self._handle_failure(f"Zoho CPaaS invalid email message: {exc}")
+                    err_msg = sanitize_error_text(
+                        f"Zoho CPaaS invalid email message: {exc}",
+                        self.api_key,
+                    )
+                    results.append({
+                        "accepted": False,
+                        "outcome": "failed",
+                        "provider_request_id": "",
+                        "error": err_msg,
+                    })
+                    self._handle_failure(err_msg, outcome="failed")
                     continue
 
                 if payload is None:
                     logger.warning("Zoho CPaaS skipped message with no valid recipients.")
+                    results.append({
+                        "accepted": False,
+                        "outcome": "failed",
+                        "provider_request_id": "",
+                        "error": "No valid recipients",
+                    })
                     continue
 
                 recipient_count = (
@@ -270,15 +342,44 @@ class ZohoCPaaSEmailBackend(BaseEmailBackend):
 
                 try:
                     response = client.post(self.api_url, headers=headers, json=payload)
-                except httpx.TimeoutException:
-                    self._handle_failure(
-                        f"Zoho CPaaS request timed out after {self.timeout}s (to={recipient_hint})."
+                except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                    err_msg = sanitize_error_text(
+                        f"Zoho CPaaS connection timed out before dispatch ({type(exc).__name__}) (to={recipient_hint}).",
+                        self.api_key,
                     )
+                    results.append({
+                        "accepted": False,
+                        "outcome": "failed",
+                        "provider_request_id": "",
+                        "error": err_msg,
+                    })
+                    self._handle_failure(err_msg, outcome="failed")
+                    continue
+                except httpx.TimeoutException as exc:
+                    err_msg = sanitize_error_text(
+                        f"Zoho CPaaS request timed out after {self.timeout}s ({type(exc).__name__}) (to={recipient_hint}).",
+                        self.api_key,
+                    )
+                    results.append({
+                        "accepted": False,
+                        "outcome": "unknown",
+                        "provider_request_id": "",
+                        "error": err_msg,
+                    })
+                    self._handle_failure(err_msg, outcome="unknown")
                     continue
                 except httpx.RequestError as exc:
-                    self._handle_failure(
-                        f"Zoho CPaaS network error ({type(exc).__name__}) (to={recipient_hint})."
+                    err_msg = sanitize_error_text(
+                        f"Zoho CPaaS network error ({type(exc).__name__}) (to={recipient_hint}).",
+                        self.api_key,
                     )
+                    results.append({
+                        "accepted": False,
+                        "outcome": "failed",
+                        "provider_request_id": "",
+                        "error": err_msg,
+                    })
+                    self._handle_failure(err_msg, outcome="failed")
                     continue
 
                 status_code = response.status_code
@@ -287,10 +388,15 @@ class ZohoCPaaSEmailBackend(BaseEmailBackend):
                     request_id = ""
                     try:
                         body_json = response.json()
-                        if isinstance(body_json, dict) and body_json.get("request_id"):
-                            request_id = sanitize_error_text(str(body_json["request_id"]), self.api_key)
+                        request_id = _extract_request_id(body_json, self.api_key)
                     except ValueError:
                         request_id = ""
+                    results.append({
+                        "accepted": True,
+                        "outcome": "sent",
+                        "provider_request_id": request_id,
+                        "error": "",
+                    })
                     logger.info(
                         "Zoho CPaaS email accepted (status=%s, recipients=%d, to=%s, request_id=%s)",
                         status_code,
@@ -299,14 +405,38 @@ class ZohoCPaaSEmailBackend(BaseEmailBackend):
                         request_id or "n/a",
                     )
                 elif status_code in (401, 403):
-                    summary = _extract_error_summary(response, self.api_key)
+                    summary, request_id = _extract_error_summary(response, self.api_key)
+                    err_msg = sanitize_error_text(
+                        f"Zoho CPaaS authentication failed (HTTP {status_code}): {summary}",
+                        self.api_key,
+                    )
+                    results.append({
+                        "accepted": False,
+                        "outcome": "failed",
+                        "provider_request_id": request_id,
+                        "error": err_msg,
+                    })
                     self._handle_failure(
-                        f"Zoho CPaaS authentication failed (HTTP {status_code}): {summary}"
+                        err_msg,
+                        outcome="failed",
+                        provider_request_id=request_id,
                     )
                 else:
-                    summary = _extract_error_summary(response, self.api_key)
+                    summary, request_id = _extract_error_summary(response, self.api_key)
+                    err_msg = sanitize_error_text(
+                        f"Zoho CPaaS API error (HTTP {status_code}, to={recipient_hint}): {summary}",
+                        self.api_key,
+                    )
+                    results.append({
+                        "accepted": False,
+                        "outcome": "failed",
+                        "provider_request_id": request_id,
+                        "error": err_msg,
+                    })
                     self._handle_failure(
-                        f"Zoho CPaaS API error (HTTP {status_code}, to={recipient_hint}): {summary}"
+                        err_msg,
+                        outcome="failed",
+                        provider_request_id=request_id,
                     )
 
         return sent_count

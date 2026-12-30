@@ -1,16 +1,52 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { seekerAPI } from '../../lib/api';
-import { Bell, CheckCheck, BriefcaseBusiness, Sparkles } from 'lucide-react';
+import {
+  Award,
+  Bell,
+  BriefcaseBusiness,
+  CheckCheck,
+  ClipboardCheck,
+  MailOpen,
+  Send,
+  Sparkles,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 import { Header, Footer } from '../../components/user/site-chrome';
 
 const TYPE_ICONS = {
-  application_received: { icon: BriefcaseBusiness, color: '#2563eb', bg: '#eff6ff' },
-  status_updated:       { icon: CheckCheck, color: '#22c55e', bg: '#f0fdf4' },
-  new_match:            { icon: Sparkles,   color: '#8b5cf6', bg: '#f5f3ff' },
-  general:              { icon: Bell,        color: '#f59e0b', bg: '#fffbeb' },
+  application_received: { label: 'Application Received', icon: BriefcaseBusiness, color: '#2563eb', bg: '#eff6ff', border: '#bfdbfe' },
+  status_updated:       { label: 'Status Update',        icon: CheckCheck,        color: '#0f766e', bg: '#f0fdfa', border: '#99f6e4' },
+  new_match:            { label: 'New Match',            icon: Sparkles,          color: '#7c3aed', bg: '#f5f3ff', border: '#ddd6fe' },
+  general:              { label: 'Update',               icon: Bell,              color: '#b45309', bg: '#fffbeb', border: '#fde68a' },
 };
+
+function isSafeInternalLink(link) {
+  return typeof link === 'string' && link.startsWith('/') && !link.startsWith('//');
+}
+
+function getNotificationCategory(notif) {
+  const title = String(notif?.title || '').toLowerCase();
+  if (title.includes('result released')) {
+    return { label: 'Result Released', icon: ClipboardCheck, color: '#15803d', bg: '#f0fdf4', border: '#bbf7d0' };
+  }
+  if (title.includes('assessment submitted')) {
+    return { label: 'Assessment Submitted', icon: Send, color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' };
+  }
+  if (title.includes('assessment invited') || title.includes('assessment invitation')) {
+    return { label: 'Assessment Invited', icon: MailOpen, color: '#6d28d9', bg: '#f5f3ff', border: '#ddd6fe' };
+  }
+  if (title.includes('application submitted')) {
+    return { label: 'Application Submitted', icon: BriefcaseBusiness, color: '#2563eb', bg: '#eff6ff', border: '#bfdbfe' };
+  }
+  if (title.includes('offer')) {
+    return { label: 'Offer', icon: Award, color: '#b45309', bg: '#fffbeb', border: '#fde68a' };
+  }
+  if (notif?.type === 'status_updated') {
+    return TYPE_ICONS.status_updated;
+  }
+  return TYPE_ICONS[notif?.type] || TYPE_ICONS.general;
+}
 
 export default function NotificationsPage() {
   const navigate = useNavigate();
@@ -76,24 +112,41 @@ export default function NotificationsPage() {
       ) : (
         <div style={styles.list}>
           {notifs.map(n => {
-            const cfg = TYPE_ICONS[n.type] || TYPE_ICONS.general;
+            const cfg = getNotificationCategory(n);
             const Icon = cfg.icon;
+            const hasSafeLink = isSafeInternalLink(n.link);
             return (
               <div
                 key={n.id}
-                style={{ ...styles.card, ...(n.is_read ? {} : styles.cardUnread) }}
+                style={{
+                  ...styles.card,
+                  ...(n.is_read ? {} : styles.cardUnread),
+                  cursor: hasSafeLink || !n.is_read ? 'pointer' : 'default',
+                }}
                 onClick={async () => {
                   if (!n.is_read) await markOne(n.id);
-                  if (n.link) navigate(n.link);
+                  if (hasSafeLink) navigate(n.link);
                 }}
               >
                 <div style={{ ...styles.iconBox, background: cfg.bg }}>
                   <Icon size={18} color={cfg.color} />
                 </div>
                 <div style={styles.content}>
+                  <div style={styles.titleRow}>
+                    <span
+                      style={{
+                        ...styles.categoryBadge,
+                        color: cfg.color,
+                        background: cfg.bg,
+                        borderColor: cfg.border,
+                      }}
+                    >
+                      {cfg.label}
+                    </span>
+                    <span style={styles.notifTime}>{timeAgo(n.created_at)}</span>
+                  </div>
                   <div style={styles.notifTitle}>{n.title}</div>
                   <div style={styles.notifMsg}>{n.message}</div>
-                  <div style={styles.notifTime}>{timeAgo(n.created_at)}</div>
                 </div>
                 {!n.is_read && <div style={styles.unreadDot} />}
               </div>
@@ -118,7 +171,7 @@ function timeAgo(iso) {
 }
 
 const styles = {
-  page: { maxWidth: '720px' },
+  page: { width: '100%', maxWidth: '720px' },
   header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '24px' },
   title: { fontSize: '24px', fontWeight: 700, color: '#111827', margin: '0 0 4px' },
   subtitle: { fontSize: '14px', color: '#6b7280', margin: 0 },
@@ -136,9 +189,14 @@ const styles = {
   },
   cardUnread: { background: '#f8faff', borderColor: '#bfdbfe' },
   iconBox: { width: '40px', height: '40px', borderRadius: '11px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-  content: { flex: 1 },
+  content: { flex: 1, minWidth: 0 },
+  titleRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '6px' },
+  categoryBadge: {
+    display: 'inline-flex', alignItems: 'center', fontSize: '11px', fontWeight: 600,
+    padding: '2px 8px', borderRadius: '999px', border: '1px solid', lineHeight: 1.4,
+  },
   notifTitle: { fontSize: '14px', fontWeight: 600, color: '#111827', marginBottom: '3px' },
-  notifMsg: { fontSize: '13px', color: '#6b7280', lineHeight: 1.5, marginBottom: '5px' },
-  notifTime: { fontSize: '11px', color: '#9ca3af' },
+  notifMsg: { fontSize: '13px', color: '#6b7280', lineHeight: 1.5 },
+  notifTime: { fontSize: '11px', color: '#9ca3af', flexShrink: 0 },
   unreadDot: { width: '8px', height: '8px', borderRadius: '50%', background: '#2563eb', flexShrink: 0, marginTop: '4px' },
 };

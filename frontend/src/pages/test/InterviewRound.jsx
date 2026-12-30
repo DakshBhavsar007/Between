@@ -10,7 +10,6 @@ export default function InterviewRound() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const token = searchParams.get("token") || "";
-  const isMockTest = searchParams.get("is_mock_test") === "true";
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -69,16 +68,25 @@ export default function InterviewRound() {
       return;
     }
 
-    Promise.all([
-      testAPI.validateToken(token),
-      testAPI.getInterviewQuestions()
-    ])
-      .then(([ctxRes, qRes]) => {
+    testAPI.validateToken(token)
+      .then((ctxRes) => {
+        if (ctxRes?.prerequisites_satisfied === false) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return null;
+        }
         setContext(ctxRes);
+        return testAPI.getInterviewQuestions();
+      })
+      .then((qRes) => {
+        if (!qRes) return;
         setQuestions(qRes);
         setLoading(false);
       })
       .catch((err) => {
+        if (String(err?.message || "").toLowerCase().includes("proctoring")) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return;
+        }
         setError(err.message || "Failed to load voice interview.");
         setLoading(false);
       });
@@ -337,19 +345,11 @@ export default function InterviewRound() {
       }
       
       await testAPI.finalizeInterview();
-      toast.success("Interview completed! Your answers are submitted.");
-      
-      const currentRoundNum = context.round_number;
-      const nextRound = context.sibling_rounds?.find((r) => r.round_number === currentRoundNum + 1 || (r.status === "pending" && r.round_type !== "interview"));
-      
-      if (nextRound && nextRound.token) {
-        navigate(`/test/${nextRound.round_type}?token=${nextRound.token}`);
+      toast.success("Submission received and pending human review.");
+      if (context?.application_id) {
+        navigate(`/jobs/applications?app_id=${encodeURIComponent(context.application_id)}`);
       } else {
-        if (context?.application_id) {
-          navigate(`/jobs/applications?app_id=${context.application_id}`);
-        } else {
-          navigate("/jobs/applications");
-        }
+        navigate("/jobs/applications");
       }
     } catch (err) {
       toast.error(err.message || "Failed to finalize interview.");

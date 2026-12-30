@@ -1,5 +1,7 @@
 import json
 import secrets
+import uuid
+import logging
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from django.http import JsonResponse
@@ -9,6 +11,16 @@ from jose import jwt
 from api.models import DeveloperAccount, EmbedToken
 from api.decorators import require_developer_jwt, JWT_SECRET, JWT_ALGORITHM
 from models.schemas import success_response, error_response
+
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 @csrf_exempt
 @require_developer_jwt
@@ -32,11 +44,17 @@ def tokens_root(request):
             ]
             return JsonResponse(success_response(result))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("embed tokens GET failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     elif request.method == "POST":
         try:
-            data = json.loads(request.body)
+            try:
+                data = json.loads(request.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(data, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
             allowed_domain = data.get("allowed_domain")
             if not allowed_domain:
                 return JsonResponse(error_response("allowed_domain is required"), status=400)
@@ -75,7 +93,8 @@ Between.init({{
                 "html_snippet": html_snippet
             }))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("embed tokens POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
     else:
         return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -86,6 +105,8 @@ def revoke_embed_token(request, token_id):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
+        if not _is_valid_uuid(token_id):
+            return JsonResponse(error_response("Invalid token ID format"), status=400)
         token = EmbedToken.objects.filter(id=token_id, developer_id=dev.id).first()
         if not token:
             return JsonResponse(error_response("Embed token not found"), status=404)
@@ -95,7 +116,8 @@ def revoke_embed_token(request, token_id):
 
         return JsonResponse(success_response({"message": "Embed token revoked"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("revoke_embed_token failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def serve_embed_js(request):
@@ -182,4 +204,5 @@ def validate_embed_token(request):
             "expires_in": 3600
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("validate_embed_token failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

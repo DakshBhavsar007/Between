@@ -43,8 +43,7 @@ def verify_github_code(code):
             access_token = token_res.get('access_token')
             
         if not access_token:
-            error_msg = token_res.get('error_description') or token_res.get('error') or "Failed to exchange authorization code"
-            raise ValueError(error_msg)
+            raise ValueError("Failed to exchange authorization code")
             
         # Step 2: Fetch user profile
         profile_req = urllib.request.Request(
@@ -78,7 +77,7 @@ def verify_github_code(code):
                 if not primary_email and emails_res:
                     primary_email = emails_res[0].get('email')
         except Exception as email_err:
-            logger.warning("Failed to fetch GitHub emails: %s", email_err)
+            logger.warning("Failed to fetch GitHub emails (%s)", type(email_err).__name__)
             
         email = primary_email or user_profile.get('email')
         if not email:
@@ -88,16 +87,42 @@ def verify_github_code(code):
             'email': email.strip().lower(),
             'name': user_profile.get('name') or user_profile.get('login') or 'GitHub User'
         }
+    except ValueError:
+        raise
     except Exception as e:
-        logger.error("GitHub verification error: %s", e)
-        raise ValueError(str(e))
+        logger.error("GitHub verification failed (%s)", type(e).__name__)
+        raise ValueError("GitHub authentication failed")
+
+_SAFE_GITHUB_ERRORS = {
+    "GitHub client credentials not configured on backend",
+    "Failed to exchange authorization code",
+    "No verified email associated with this GitHub account",
+    "GitHub authentication failed",
+}
+
+
+def _safe_github_error_msg(exc):
+    msg = str(exc)
+    return msg if msg in _SAFE_GITHUB_ERRORS else "GitHub authentication failed"
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 @csrf_exempt
 def recruiter_auth_github(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         code = data.get("code")
         if not code:
             return JsonResponse(error_response("code is required"), status=400)
@@ -158,17 +183,19 @@ def recruiter_auth_github(request):
             "requires_profile_completion": is_new or not bool(company.industry or company.hq_location)
         }))
     except ValueError as e:
-        return JsonResponse(error_response(str(e)), status=400)
+        return JsonResponse(error_response(_safe_github_error_msg(e)), status=400)
     except Exception as e:
-        logger.error("Recruiter GitHub login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter_auth_github failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def seeker_auth_github(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         code = data.get("code")
         if not code:
             return JsonResponse(error_response("code is required"), status=400)
@@ -225,17 +252,19 @@ def seeker_auth_github(request):
             "seeker": seeker_dict
         }))
     except ValueError as e:
-        return JsonResponse(error_response(str(e)), status=400)
+        return JsonResponse(error_response(_safe_github_error_msg(e)), status=400)
     except Exception as e:
-        logger.error("Seeker GitHub login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker_auth_github failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def developer_auth_github(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         code = data.get("code")
         if not code:
             return JsonResponse(error_response("code is required"), status=400)
@@ -323,7 +352,7 @@ def developer_auth_github(request):
 
         return JsonResponse(success_response(resp))
     except ValueError as e:
-        return JsonResponse(error_response(str(e)), status=400)
+        return JsonResponse(error_response(_safe_github_error_msg(e)), status=400)
     except Exception as e:
-        logger.error("Developer GitHub login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer_auth_github failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

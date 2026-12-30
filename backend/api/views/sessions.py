@@ -1,4 +1,6 @@
 import json
+import uuid
+import logging
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Count
@@ -10,6 +12,26 @@ from api.decorators import require_api_key, check_rate_limit
 from models.schemas import success_response, error_response
 from agents.inference_agent import SkillInferenceAgent
 from workers.celery_worker import match_all_candidates
+
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 def _verify_session_ownership(session, company):
     if str(session.company_id) != str(company.id):
@@ -50,7 +72,9 @@ def session_root(request):
     """Handles GET /api/v1/sessions/ (list) and POST /api/v1/sessions/ (create)"""
     if request.method == "POST":
         try:
-            data = json.loads(request.body)
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
             name = data.get("name")
             job_title = data.get("job_title")
             job_description = data.get("job_description")
@@ -99,7 +123,7 @@ def session_root(request):
                     from api.services.notification_service import notify_followers_of_new_job
                     notify_followers_of_new_job(new_session)
                 except Exception as notify_err:
-                    print(f"Failed to notify followers of new job: {notify_err}", flush=True)
+                    logger.warning("Failed to notify followers of new job (%s)", type(notify_err).__name__)
 
             return JsonResponse(success_response({
                 "id": str(new_session.id),
@@ -111,13 +135,17 @@ def session_root(request):
                 "created_at": new_session.created_at.isoformat() if new_session.created_at else None
             }))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("session_root POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     elif request.method == "GET":
         try:
             status = request.GET.get("status")
-            page = int(request.GET.get("page", 1))
-            per_page = int(request.GET.get("per_page", 20))
+            try:
+                page = int(request.GET.get("page", 1))
+                per_page = int(request.GET.get("per_page", 20))
+            except (ValueError, TypeError):
+                return JsonResponse(error_response("Invalid pagination parameters"), status=400)
 
             qs = Session.objects.filter(company_id=request.company.id)
             if status:
@@ -166,7 +194,8 @@ def session_root(request):
 
             return JsonResponse(success_response(result))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("session_root GET failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
     else:
         return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -175,6 +204,8 @@ def session_root(request):
 def session_detail(request, session_id):
     """Handles GET, PATCH, DELETE /api/v1/sessions/{session_id}"""
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
@@ -223,7 +254,9 @@ def session_detail(request, session_id):
             }))
 
         elif request.method == "PATCH":
-            data = json.loads(request.body)
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
             if "name" in data and data["name"] is not None:
                 session.name = data["name"]
             if "job_title" in data and data["job_title"] is not None:
@@ -249,67 +282,93 @@ def session_detail(request, session_id):
                         "interview_mode": r.get("interview_mode"),
                         "passing_score": r.get("passing_score", 50)
                     })
-                session.rounds = rounds_data
 
-                # Synchronize SessionRound database table to match updated rounds
-                from api.models import SessionRound, ApplicantRoundAttempt
-                import secrets
-                from datetime import timedelta
+                from django.db import transaction
+                from api.models import SessionRound
+                from api.services.assessment_invitation_service import session_has_dependent_round_records
 
-                # Delete existing rounds
-                SessionRound.objects.filter(session=session).delete()
-
-                # Recreate rounds matching the updated JSONField payload
-                created_rounds = []
-                for idx, r in enumerate(rounds_data):
-                    name = r.get("name")
-                    name_lower = name.lower()
-                    
-                    rtype = r.get("round_type")
+                def _infer_round_type(r_cfg):
+                    rtype = r_cfg.get("round_type")
                     if not rtype:
+                        name_lower = (r_cfg.get("name") or "").lower()
                         if "aptitude" in name_lower or "mcq" in name_lower:
                             rtype = "mcq"
                         elif "coding" in name_lower or "programming" in name_lower:
                             rtype = "coding"
                         else:
                             rtype = "interview"
-                    
-                    time_limit = 20 if rtype == "mcq" else (45 if rtype == "coding" else 25)
-                    coding_problems = []
-                    if rtype == "coding":
-                        coding_problems = [
-                            { "slug": "two-sum", "difficulty": "easy" },
-                            { "slug": "valid-parentheses", "difficulty": "easy" }
-                        ]
-                    
-                    round_num = int(r.get("order")) if r.get("order") is not None else (idx + 1)
-                    
-                    sr = SessionRound.objects.create(
-                        session=session,
-                        round_type=rtype,
-                        round_number=round_num,
-                        name=name,
-                        time_limit_minutes=time_limit,
-                        mcq_question_count=20 if rtype == "mcq" else 0,
-                        coding_problems=coding_problems,
-                        passing_score=50
-                    )
-                    created_rounds.append(sr)
-                
-                # Regenerate attempts for existing candidates of this session
-                candidates = Candidate.objects.filter(session=session, deleted_at__isnull=True)
-                for candidate in candidates:
-                    for sr in created_rounds:
-                        token = secrets.token_urlsafe(32)
-                        ApplicantRoundAttempt.objects.get_or_create(
-                            candidate=candidate,
-                            round=sr,
-                            defaults={
-                                "access_token": token,
-                                "token_expires_at": timezone.now() + timedelta(days=7),
-                                "status": "pending"
-                            }
-                        )
+                    return rtype
+
+                with transaction.atomic():
+                    locked_session = Session.objects.select_for_update().get(id=session.id)
+                    existing_rounds = list(SessionRound.objects.filter(session=locked_session).order_by("round_number"))
+                    dep_counts = session_has_dependent_round_records(locked_session)
+
+                    incoming_specs = []
+                    for idx, r in enumerate(rounds_data):
+                        round_num = int(r.get("order")) if r.get("order") is not None else (idx + 1)
+                        incoming_specs.append((round_num, _infer_round_type(r), r))
+
+                    if dep_counts:
+                        existing_sig = {sr.round_number: sr.round_type for sr in existing_rounds}
+                        incoming_sig = {rn: rt for rn, rt, _r in incoming_specs}
+                        if incoming_sig != existing_sig or len(incoming_specs) != len(existing_rounds):
+                            return JsonResponse(
+                                {
+                                    **error_response(
+                                        "Cannot add, remove, reorder, or change the type of rounds because "
+                                        "existing invitations, attempts, submissions, or proctoring records "
+                                        "depend on them. You may safely edit round metadata (name, announcement date, "
+                                        "passing score, interviewer) without deleting history, or create a new session."
+                                    ),
+                                    "code": "destructive_round_replacement_blocked",
+                                    "dependent_records": dep_counts,
+                                },
+                                status=409,
+                            )
+
+                        # Safe in-place metadata update only — never delete or recreate SessionRound rows.
+                        sr_by_num = {sr.round_number: sr for sr in existing_rounds}
+                        for rn, _rt, r in incoming_specs:
+                            sr = sr_by_num[rn]
+                            update_fields = []
+                            new_name = r.get("name")
+                            if new_name is not None and new_name != sr.name:
+                                sr.name = new_name
+                                update_fields.append("name")
+                            new_passing = r.get("passing_score")
+                            if new_passing is not None and int(new_passing) != sr.passing_score:
+                                sr.passing_score = int(new_passing)
+                                update_fields.append("passing_score")
+                            if update_fields:
+                                sr.save(update_fields=update_fields)
+                    else:
+                        # No dependent records exist — safe to rebuild rounds during initial setup.
+                        SessionRound.objects.filter(session=locked_session).delete()
+                        for rn, rtype, r in incoming_specs:
+                            time_limit = 20 if rtype == "mcq" else (45 if rtype == "coding" else 25)
+                            coding_problems = (
+                                [
+                                    {"slug": "two-sum", "difficulty": "easy"},
+                                    {"slug": "valid-parentheses", "difficulty": "easy"},
+                                ]
+                                if rtype == "coding"
+                                else []
+                            )
+                            SessionRound.objects.create(
+                                session=locked_session,
+                                round_type=rtype,
+                                round_number=rn,
+                                name=r.get("name") or f"Round {rn}",
+                                time_limit_minutes=time_limit,
+                                mcq_question_count=20 if rtype == "mcq" else 0,
+                                coding_problems=coding_problems,
+                                passing_score=int(r.get("passing_score", 50)),
+                            )
+
+                    session.rounds = rounds_data
+
+                # Phase 3A.1: Do NOT eagerly create hashed ApplicantRoundAttempt rows here.
             became_active = False
             if "status" in data and data["status"] is not None:
                 if data["status"] == "active" and session.status != "active":
@@ -330,7 +389,7 @@ def session_detail(request, session_id):
                     from api.services.notification_service import notify_followers_of_new_job
                     notify_followers_of_new_job(session)
                 except Exception as notify_err:
-                    print(f"Failed to notify followers on job activation: {notify_err}", flush=True)
+                    logger.warning("Failed to notify followers on job activation (%s)", type(notify_err).__name__)
 
             return JsonResponse(success_response({
                 "message": "Session updated",
@@ -366,7 +425,8 @@ def session_detail(request, session_id):
         else:
             return JsonResponse(error_response("Method not allowed"), status=405)
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("session_detail failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -374,6 +434,8 @@ def set_criteria(request, session_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
@@ -383,7 +445,9 @@ def set_criteria(request, session_id):
         except PermissionError:
             return JsonResponse(error_response("Access denied"), status=403)
 
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         weights = data.get("weights", {"skills": 0.5, "experience": 0.3, "location": 0.2})
         if weights:
             total = sum(weights.values())
@@ -431,7 +495,8 @@ def set_criteria(request, session_id):
 
         return JsonResponse(success_response({"updated": True, "criteria": criteria}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("set_criteria failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -439,6 +504,8 @@ def infer_skills(request, session_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
@@ -448,7 +515,9 @@ def infer_skills(request, session_id):
         except PermissionError:
             return JsonResponse(error_response("Access denied"), status=403)
 
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         job_description = data.get("job_description")
         if not job_description:
             return JsonResponse(error_response("job_description is required"), status=400)
@@ -463,7 +532,8 @@ def infer_skills(request, session_id):
 
         return JsonResponse(success_response(result))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("infer_skills failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -472,6 +542,8 @@ def trigger_match_all(request, session_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
@@ -491,7 +563,8 @@ def trigger_match_all(request, session_id):
 
         return JsonResponse(success_response({"job_id": str(job.id), "status": "pending"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("trigger_match_all failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -501,7 +574,9 @@ def generate_jd(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         job_title = data.get("job_title")
         skills = data.get("skills", [])
         experience_years = data.get("experience_years", 3)
@@ -516,5 +591,6 @@ def generate_jd(request):
         
         return JsonResponse(success_response({"job_description": jd_text}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("generate_jd failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

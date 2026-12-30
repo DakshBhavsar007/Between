@@ -8,6 +8,7 @@ Recruiters: Can ONLY review Between Platform (must be verified email/company).
 """
 
 import json
+import uuid
 import logging
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -20,6 +21,14 @@ from api.decorators import require_developer_jwt, require_company_jwt
 from models.schemas import success_response, error_response
 
 logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def _sanitize_avatar(url_or_path):
@@ -172,7 +181,7 @@ def _serialize_review(review, current_user_id=None, current_user_type=None, acti
                 "role_badge": "Job Seeker",
             }
     except Exception as err:
-        logger.warning(f"Error extracting author info for review {getattr(review, 'id', None)}: {err}")
+        logger.warning("Error extracting author info (%s)", type(err).__name__)
         author_info = {
             "id": "unknown",
             "full_name": "Verified Member",
@@ -246,7 +255,7 @@ def public_list_reviews(request):
             qs = Review.objects.all().select_related("seeker", "developer", "recruiter", "company")
             raw_reviews = list(qs.order_by("-is_featured", "-created_at")[:100])
         except Exception as query_err:
-            logger.warning(f"Fallback query for reviews without developer/recruiter joins: {query_err}")
+            logger.warning("Fallback query for reviews without developer/recruiter joins (%s)", type(query_err).__name__)
             qs = Review.objects.all().select_related("seeker", "company")
             raw_reviews = list(qs.order_by("-is_featured", "-created_at")[:100])
 
@@ -263,7 +272,7 @@ def public_list_reviews(request):
             try:
                 data.append(_serialize_review(r, current_user_id, current_user_type, active_identities))
             except Exception as ser_err:
-                logger.error(f"Failed to serialize review {r.id}: {ser_err}")
+                logger.error("Failed to serialize review (%s)", type(ser_err).__name__)
 
         # Put logged in user's own reviews first
         data.sort(key=lambda x: 0 if x.get("is_own") else 1)
@@ -297,7 +306,7 @@ def public_list_reviews(request):
 
         return JsonResponse(resp_payload)
     except Exception as e:
-        logger.error(f"Error in public_list_reviews: {e}")
+        logger.error("public_list_reviews failed (%s)", type(e).__name__)
         return JsonResponse(success_response({
             "reviews": [],
             "stats": {
@@ -315,6 +324,8 @@ def public_company_reviews(request, company_id):
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     try:
+        if not _is_valid_uuid(company_id):
+            return JsonResponse(error_response("Invalid company ID format"), status=400)
         company = Company.objects.filter(id=company_id).first()
         if not company:
             return JsonResponse(error_response("Company not found"), status=404)
@@ -375,8 +386,8 @@ def public_company_reviews(request, company_id):
 
         return JsonResponse(resp_payload)
     except Exception as e:
-        logger.error(f"Error in public_company_reviews: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("public_company_reviews failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 # ── Seeker Endpoints (Companies + Platform Reviews) ─────────────────────────
@@ -400,7 +411,9 @@ def seeker_reviews_root(request):
     try:
         try:
             body = json.loads(request.body)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(body, dict):
             return JsonResponse(error_response("Invalid JSON body"), status=400)
 
         rating = body.get("rating")
@@ -416,6 +429,8 @@ def seeker_reviews_root(request):
 
         company = None
         if company_id:
+            if not _is_valid_uuid(company_id):
+                return JsonResponse(error_response("Invalid company ID format"), status=400)
             company = Company.objects.filter(id=company_id).first()
             if not company:
                 return JsonResponse(error_response("Company not found"), status=404)
@@ -470,13 +485,13 @@ def seeker_reviews_root(request):
                         daemon=True
                     ).start()
             except Exception as notif_err:
-                logger.warning(f"Failed to create review notification/email: {notif_err}")
+                logger.warning("Failed to create review notification/email (%s)", type(notif_err).__name__)
 
         serialized = _serialize_review(review, str(seeker.id), "job_seeker")
         return JsonResponse(success_response(serialized), status=200 if not review_created else 201)
     except Exception as e:
-        logger.error(f"Error in seeker_reviews_root: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Failed to process review: {e}"), status=500)
+        logger.error("seeker_reviews_root failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 # ── Developer Endpoints (Platform Reviews ONLY) ──────────────────────────────
@@ -499,7 +514,9 @@ def developer_reviews_root(request):
     try:
         try:
             body = json.loads(request.body)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(body, dict):
             return JsonResponse(error_response("Invalid JSON body"), status=400)
 
         rating = body.get("rating")
@@ -531,8 +548,8 @@ def developer_reviews_root(request):
         serialized = _serialize_review(review, str(dev.id), "developer")
         return JsonResponse(success_response(serialized), status=200 if review else 201)
     except Exception as e:
-        logger.error(f"Error in developer_reviews_root: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Failed to process review: {e}"), status=500)
+        logger.error("developer_reviews_root failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 # ── Recruiter Endpoints (Platform Reviews ONLY) ──────────────────────────────
@@ -555,7 +572,9 @@ def recruiter_reviews_root(request):
     try:
         try:
             body = json.loads(request.body)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(body, dict):
             return JsonResponse(error_response("Invalid JSON body"), status=400)
 
         rating = body.get("rating")
@@ -587,8 +606,8 @@ def recruiter_reviews_root(request):
         serialized = _serialize_review(review, str(recruiter.id), "recruiter")
         return JsonResponse(success_response(serialized), status=200 if review else 201)
     except Exception as e:
-        logger.error(f"Error in recruiter_reviews_root: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Failed to process review: {e}"), status=500)
+        logger.error("recruiter_reviews_root failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 # ── Seeker Review Detail & Public Profile ────────────────────────────────────
@@ -596,6 +615,8 @@ def recruiter_reviews_root(request):
 @csrf_exempt
 @require_seeker_jwt
 def seeker_review_detail(request, review_id):
+    if not _is_valid_uuid(review_id):
+        return JsonResponse(error_response("Invalid review ID format"), status=400)
     seeker = request.seeker
     review = Review.objects.filter(id=review_id).first()
     if not review:
@@ -642,6 +663,8 @@ def public_seeker_profile(request, seeker_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    if not _is_valid_uuid(seeker_id):
+        return JsonResponse(error_response("Invalid seeker ID format"), status=400)
     seeker = JobSeekerAccount.objects.filter(id=seeker_id).first()
     if not seeker:
         return JsonResponse(error_response("Seeker profile not found"), status=404)
@@ -675,6 +698,8 @@ def public_seeker_profile(request, seeker_id):
 @csrf_exempt
 @require_developer_jwt
 def developer_review_detail(request, review_id):
+    if not _is_valid_uuid(review_id):
+        return JsonResponse(error_response("Invalid review ID format"), status=400)
     dev = request.developer
     review = Review.objects.filter(id=review_id).first()
     if not review:
@@ -711,6 +736,8 @@ def developer_review_detail(request, review_id):
 @csrf_exempt
 @require_company_jwt
 def recruiter_review_detail(request, review_id):
+    if not _is_valid_uuid(review_id):
+        return JsonResponse(error_response("Invalid review ID format"), status=400)
     recruiter = request.company
     review = Review.objects.filter(id=review_id).first()
     if not review:
@@ -753,6 +780,8 @@ def company_manage_review(request, review_id):
     DELETE /api/v1/recruiter/company-reviews/<review_id> — company owner deletes a review about their company.
     POST   /api/v1/recruiter/company-reviews/<review_id> — company owner replies to a review about their company.
     """
+    if not _is_valid_uuid(review_id):
+        return JsonResponse(error_response("Invalid review ID format"), status=400)
     company = request.company
     review = Review.objects.filter(id=review_id).first()
     if not review:
@@ -847,8 +876,8 @@ def public_developer_profile(request, dev_id):
 
         return JsonResponse(success_response(profile_data))
     except Exception as e:
-        logger.error(f"Error fetching developer profile for {dev_id}: {e}")
-        return JsonResponse(error_response(f"Failed to load developer profile: {str(e)}"), status=500)
+        logger.error("public_developer_profile failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -858,7 +887,14 @@ def reply_to_review(request, review_id):
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     try:
-        data = json.loads(request.body)
+        if not _is_valid_uuid(review_id):
+            return JsonResponse(error_response("Invalid review ID format"), status=400)
+        try:
+            data = json.loads(request.body)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         reply_text = data.get("reply", "").strip() if isinstance(data.get("reply"), str) else ""
         if not reply_text:
             return JsonResponse(error_response("Reply text is required"), status=400)
@@ -898,8 +934,8 @@ def reply_to_review(request, review_id):
         current_user_id, current_user_type, active_identities = _extract_user_identity(request)
         return JsonResponse(success_response(_serialize_review(review, current_user_id, current_user_type, active_identities)))
     except Exception as e:
-        logger.error(f"Error replying to review {review_id}: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("reply_to_review failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -950,7 +986,7 @@ def public_platform_stats(request):
             "total_professionals": JobSeekerAccount.objects.count() + DeveloperAccount.objects.count() + Company.objects.count()
         }))
     except Exception as e:
-        logger.error(f"Error in public_platform_stats: {e}")
+        logger.error("public_platform_stats failed (%s)", type(e).__name__)
         return JsonResponse(success_response({
             "resumes_per_min": "500+",
             "latency": "<10ms",

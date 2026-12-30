@@ -38,7 +38,6 @@ const SmartAnalyzerPage = lazy(() => import('./pages/SmartAnalyzerPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const AiRecruiterPage = lazy(() => import('./pages/AiRecruiterPage'));
 const GoogleCallbackPage = lazy(() => import('./pages/GoogleCallbackPage'));
-const ContactPage = lazy(() => import('./pages/public/ContactPage'));
 
 // Dynamic Seeker & Profile Pages
 const UserJobDetail = lazy(() => import('./pages/user/UserJobDetail'));
@@ -49,8 +48,6 @@ const DeveloperPublicProfile = lazy(() => import('./pages/developer/DeveloperPub
 
 
 // Developer Portal imports
-const DeveloperLoginPage = lazy(() => import('./pages/developer/DeveloperLoginPage'));
-const DeveloperRegisterPage = lazy(() => import('./pages/developer/DeveloperRegisterPage'));
 const DeveloperPortalLayout = lazy(() => import('./pages/developer/DeveloperPortalLayout'));
 const DeveloperDashboard = lazy(() => import('./pages/developer/DeveloperDashboard'));
 const DeveloperKeys = lazy(() => import('./pages/developer/DeveloperKeys'));
@@ -63,10 +60,7 @@ const DeveloperDocs = lazy(() => import('./pages/developer/DeveloperDocs'));
 const DeveloperSettings = lazy(() => import('./pages/developer/DeveloperSettings'));
 
 // Seeker specific sub-pages
-const JobSeekerLoginPage = lazy(() => import('./pages/seeker/JobSeekerLoginPage'));
-const JobSeekerRegisterPage = lazy(() => import('./pages/seeker/JobSeekerRegisterPage'));
 const MyResumePage = lazy(() => import('./pages/seeker/MyResumePage'));
-const MyApplicationsPage = lazy(() => import('./pages/seeker/MyApplicationsPage'));
 const NotificationsPage = lazy(() => import('./pages/seeker/NotificationsPage'));
 const SeekerBillingPage = lazy(() => import('./pages/seeker/SeekerBillingPage'));
 const UserCompanyDetail = lazy(() => import('./pages/user/UserCompanyDetail'));

@@ -25,9 +25,13 @@ from api.views import (
     seeker_billing,
     password_reset,
     round_views,
+    proctoring,
     ml_views,
     verification,
     admin_views,
+    admin_mail_studio,
+    admin_pipeline,
+    admin_reviews,
     reviews,
 )
 from api.views.developer import (
@@ -246,6 +250,9 @@ urlpatterns = [
     path('api/v1/seeker/jobs/<str:session_id>/save', seeker_jobs.save_job, name='seeker-jobs-save'),
     path('api/v1/seeker/jobs/<str:session_id>/apply', seeker_jobs.apply_job, name='seeker-jobs-apply'),
     path('api/v1/seeker/applications', seeker_jobs.my_applications, name='seeker-applications'),
+    path('api/v1/seeker/applications/<str:app_id>', seeker_jobs.application_detail, name='seeker-application-detail'),
+    path('api/v1/seeker/applications/<str:app_id>/timeline', seeker_jobs.application_timeline, name='seeker-application-timeline'),
+    path('api/v1/seeker/applications/<str:app_id>/rounds/<str:round_id>/launch', seeker_jobs.launch_assessment, name='seeker-application-round-launch'),
     path('api/v1/seeker/applications/<str:app_id>/accept', seeker_jobs.accept_offer, name='seeker-applications-accept'),
 
     # ── Job Seeker Notifications ───────────────────────────────────────────────
@@ -322,6 +329,8 @@ urlpatterns = [
     path('api/v1/test/finalize-interview', round_views.finalize_interview),
     path('api/v1/test/transcribe-audio', round_views.transcribe_audio),
     path('api/v1/test/proctoring-flag', round_views.save_proctoring_flag),
+    path('api/v1/test/proctoring/consent', proctoring.record_proctoring_consent, name='test-proctoring-consent'),
+    path('api/v1/test/proctoring/location', proctoring.submit_proctoring_location, name='test-proctoring-location'),
     path('api/v1/test/mock-submit', round_views.mock_submit),
     path('api/v1/test/mock-switch-round', round_views.mock_switch_round),
 
@@ -360,6 +369,39 @@ urlpatterns = [
     path('api/v1/admin/groq-keys', admin_views.admin_groq_keys, name='admin-groq-keys'),
     path('api/v1/admin/gemini-projects', admin_views.admin_toggle_gemini_project, name='admin-gemini-projects'),
     path('api/v1/admin/agent-config', admin_views.admin_update_agent_config, name='admin-agent-config'),
+
+    # ── Admin Recruitment Mail Studio (Phase 1) ───────────────────────────────
+    path('api/v1/admin/recruitment/templates', admin_mail_studio.recruitment_templates_root, name='admin-recruitment-templates'),
+    path('api/v1/admin/recruitment/templates/<str:slug>', admin_mail_studio.recruitment_template_detail, name='admin-recruitment-template-detail'),
+    path('api/v1/admin/recruitment/templates/<str:slug>/reset', admin_mail_studio.recruitment_template_reset, name='admin-recruitment-template-reset'),
+    path('api/v1/admin/recruitment/mail/preview', admin_mail_studio.recruitment_mail_preview, name='admin-recruitment-mail-preview'),
+    path('api/v1/admin/recruitment/mail/send-test', admin_mail_studio.recruitment_mail_send_test, name='admin-recruitment-mail-send-test'),
+    path('api/v1/admin/recruitment/mail/send', admin_mail_studio.recruitment_mail_send, name='admin-recruitment-mail-send'),
+    path('api/v1/admin/recruitment/mail/history', admin_mail_studio.recruitment_mail_history, name='admin-recruitment-mail-history'),
+    path('api/v1/admin/recruitment/storage-status', admin_mail_studio.recruitment_storage_status, name='admin-recruitment-storage-status'),
+
+    # ── Admin Recruitment Pipeline (Phase 2) ──────────────────────────────────
+    path('api/v1/admin/recruitment/pipeline/meta', admin_pipeline.pipeline_meta, name='admin-pipeline-meta'),
+    path('api/v1/admin/recruitment/pipeline/candidates', admin_pipeline.pipeline_candidates_root, name='admin-pipeline-candidates'),
+    path('api/v1/admin/recruitment/pipeline/candidates/check-duplicates', admin_pipeline.pipeline_check_duplicates, name='admin-pipeline-check-duplicates'),
+    path('api/v1/admin/recruitment/pipeline/candidates/merge', admin_pipeline.pipeline_merge_candidates, name='admin-pipeline-merge-candidates'),
+    path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>', admin_pipeline.pipeline_candidate_detail, name='admin-pipeline-candidate-detail'),
+    path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/transition', admin_pipeline.pipeline_candidate_transition, name='admin-pipeline-candidate-transition'),
+    path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/history', admin_pipeline.pipeline_candidate_history, name='admin-pipeline-candidate-history'),
+    path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/assign', admin_pipeline.pipeline_candidate_assign, name='admin-pipeline-candidate-assign'),
+    path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/notes', admin_pipeline.pipeline_candidate_notes, name='admin-pipeline-candidate-notes'),
+
+    # ── Admin Assessment Reviews & Result Release (Phase 3B) ──────────────────
+    path('api/v1/admin/recruitment/reviews', admin_reviews.reviews_list, name='admin-reviews-list'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>', admin_reviews.review_detail, name='admin-review-detail'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/verify-coding', admin_reviews.review_verify_coding, name='admin-review-verify-coding'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/mark-evaluated', admin_reviews.review_mark_evaluated, name='admin-review-mark-evaluated'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/approve-release', admin_reviews.review_approve_release, name='admin-review-approve-release'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/reject-release', admin_reviews.review_reject_release, name='admin-review-reject-release'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/send-email', admin_reviews.review_send_email, name='admin-review-send-email'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/reconcile-email', admin_reviews.review_reconcile_email, name='admin-review-reconcile-email'),
+    path('api/v1/admin/recruitment/reviews/<str:attempt_id>/history', admin_reviews.review_history, name='admin-review-history'),
+
     path('api/v1/support/ticket', admin_views.create_support_ticket, name='support-ticket-create'),
     path('api/v1/support/lookup', admin_views.public_ticket_lookup, name='support-ticket-lookup'),
     path('api/v1/support/ticket/<str:ticket_id>/reply', admin_views.public_ticket_reply, name='support-ticket-reply'),

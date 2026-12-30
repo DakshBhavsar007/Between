@@ -52,6 +52,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 SECRET_KEY = os.getenv("JWT_SECRET")
+if not SECRET_KEY or not SECRET_KEY.strip():
+    raise ValueError(
+        "Critical Error: Required environment variable 'JWT_SECRET' is missing, empty, or whitespace-only. "
+        "The application cannot start without this variable. Please set it in your .env file."
+    )
 
 # Validate critical environment variables at startup
 CRITICAL_VARS = ["DATABASE_URL", "JWT_SECRET"]
@@ -71,7 +76,38 @@ for var in CRITICAL_VARS:
 
 DEBUG = os.getenv("DEBUG", "False").lower() in ("true", "1")
 
-ALLOWED_HOSTS = ["*"]
+# Fail closed in production when JWT_SECRET is weaker than 32 bytes.
+if not DEBUG and len(SECRET_KEY.encode("utf-8")) < 32:
+    raise ValueError(
+        "Critical Error: 'JWT_SECRET' must be at least 32 bytes in production (DEBUG=False)."
+    )
+
+_raw_allowed_hosts = os.getenv("ALLOWED_HOSTS", "").strip()
+if _raw_allowed_hosts:
+    ALLOWED_HOSTS = [h.strip() for h in _raw_allowed_hosts.split(",") if h.strip()]
+elif DEBUG:
+    ALLOWED_HOSTS = ["localhost", "127.0.0.1", "testserver"]
+else:
+    raise ValueError(
+        "Critical Error: 'ALLOWED_HOSTS' must be explicitly configured in production (DEBUG=False)."
+    )
+
+if not DEBUG and ("*" in ALLOWED_HOSTS or not ALLOWED_HOSTS):
+    raise ValueError(
+        "Critical Error: Wildcard '*' or empty 'ALLOWED_HOSTS' is forbidden in production (DEBUG=False)."
+    )
+
+if not DEBUG:
+    # Production-only TLS, reverse-proxy, and cookie hardening
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SECURE_SSL_REDIRECT = os.getenv("SECURE_SSL_REDIRECT", "true").strip().lower() in ("true", "1", "yes")
+    SECURE_HSTS_SECONDS = int((os.getenv("SECURE_HSTS_SECONDS") or "31536000").strip())
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = os.getenv("SECURE_HSTS_INCLUDE_SUBDOMAINS", "true").strip().lower() in ("true", "1", "yes")
+    SECURE_HSTS_PRELOAD = os.getenv("SECURE_HSTS_PRELOAD", "false").strip().lower() in ("true", "1", "yes")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SESSION_COOKIE_HTTPONLY = True
+    CSRF_COOKIE_HTTPONLY = True
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -229,4 +265,33 @@ else:
 
 DEFAULT_FROM_EMAIL = (os.getenv("MAIL_FROM") or "Between AI <support@between.indevs.in>").strip()
 SERVER_EMAIL = (os.getenv("SERVER_EMAIL") or "support@between.indevs.in").strip()
+
+# Recruitment & Proctoring Storage Settings (Cloudflare R2 recommended; optional until Phase 5)
+PROCTORING_STORAGE_BACKEND = (os.getenv("PROCTORING_STORAGE_BACKEND") or "r2").strip().lower()
+PROCTORING_VIDEO_BPS = int((os.getenv("PROCTORING_VIDEO_BPS") or "160000").strip())
+PROCTORING_AUDIO_BPS = int((os.getenv("PROCTORING_AUDIO_BPS") or "32000").strip())
+PROCTORING_CHUNK_SECONDS = int((os.getenv("PROCTORING_CHUNK_SECONDS") or "30").strip())
+PROCTORING_SAFETY_MULTIPLIER = float((os.getenv("PROCTORING_SAFETY_MULTIPLIER") or "1.35").strip())
+PROCTORING_DEFAULT_RETENTION_DAYS = int((os.getenv("PROCTORING_DEFAULT_RETENTION_DAYS") or "30").strip())
+PROCTORING_GLOBAL_QUOTA_GB = float((os.getenv("PROCTORING_GLOBAL_QUOTA_GB") or "8").strip())
+PROCTORING_SIGNED_URL_TTL_SECONDS = int((os.getenv("PROCTORING_SIGNED_URL_TTL_SECONDS") or "600").strip())
+RECRUITMENT_BULK_MAX_RECIPIENTS = int((os.getenv("RECRUITMENT_BULK_MAX_RECIPIENTS") or "50").strip())
+
+R2_ACCOUNT_ID = (os.getenv("R2_ACCOUNT_ID") or "").strip()
+R2_ENDPOINT_URL = (os.getenv("R2_ENDPOINT_URL") or "").strip()
+R2_BUCKET_NAME = (os.getenv("R2_BUCKET_NAME") or "").strip()
+R2_ACCESS_KEY_ID = (os.getenv("R2_ACCESS_KEY_ID") or "").strip()
+R2_SECRET_ACCESS_KEY = (os.getenv("R2_SECRET_ACCESS_KEY") or "").strip()
+R2_REGION = (os.getenv("R2_REGION") or "auto").strip()
+
+# Prevent third-party HTTP clients (e.g., 2Factor GET URLs containing API keys/OTPs/phone numbers)
+# from logging full request URLs at INFO level.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "loggers": {
+        "httpx": {"level": "WARNING"},
+        "httpcore": {"level": "WARNING"},
+    },
+}
 

@@ -537,6 +537,9 @@ export const seekerAPI = {
 
   // Applications
   getApplications: () => seekerReq('GET', '/api/v1/seeker/applications'),
+  getApplication: (id) => seekerReq('GET', `/api/v1/seeker/applications/${encodeURIComponent(id)}`),
+  getTimeline: (id) => seekerReq('GET', `/api/v1/seeker/applications/${encodeURIComponent(id)}/timeline`),
+  launchAssessment: (appId, roundId) => seekerReq('POST', `/api/v1/seeker/applications/${encodeURIComponent(appId)}/rounds/${encodeURIComponent(roundId)}/launch`, {}),
   acceptOffer: (id) => seekerReq('POST', `/api/v1/seeker/applications/${id}/accept`),
 
   // Notifications
@@ -701,6 +704,8 @@ export const testAPI = {
   submitInterviewAnswer: (qIdx, text) => testReq("POST", "/submit-interview-answer", { question_index: qIdx, answer_text: text }),
   finalizeInterview: () => testReq("POST", "/finalize-interview"),
   saveProctoringFlag: (type, screenshot) => testReq("POST", "/proctoring-flag", { type, screenshot_base64: screenshot }),
+  recordProctoringConsent: (payload) => testReq("POST", "/proctoring/consent", payload),
+  submitProctoringLocation: (payload) => testReq("POST", "/proctoring/location", payload),
   transcribeAudio: (audioBlob) => {
     const fd = new FormData();
     fd.append("audio", audioBlob, "audio.webm");
@@ -764,6 +769,118 @@ export const developerReviewAPI = {
     }).then(r => r.json()).then(d => { if (!d.success) throw new Error(d.error || 'Failed'); return d.data; });
   },
 };
+
+const getAdminHeaders = () => {
+  const token = localStorage.getItem('admin_jwt') || '';
+  const headers = { 'Content-Type': 'application/json' };
+  if (token && token !== 'null' && token !== 'undefined') {
+    headers['Authorization'] = `Bearer ${String(token).replace(/[^\x20-\x7E]/g, "")}`;
+  }
+  return headers;
+};
+
+async function adminReq(method, path, body = null, tokenOverride = '') {
+  const headers = getAdminHeaders();
+  if (tokenOverride) {
+    headers['Authorization'] = `Bearer ${String(tokenOverride).replace(/[^\x20-\x7E]/g, "")}`;
+  }
+  const res = await fetch(`${API_HOST}${path}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  if (!data.success) {
+    const err = new Error(data.error || 'Admin request failed');
+    err.status = res.status;
+    err.data = data.data;
+    throw err;
+  }
+  return data.data;
+}
+
+export const adminRecruitmentAPI = {
+  getTemplates: (token) => adminReq('GET', '/api/v1/admin/recruitment/templates', null, token),
+  createTemplate: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/templates', payload, token),
+  updateTemplate: (slug, payload, token) => adminReq('PATCH', `/api/v1/admin/recruitment/templates/${encodeURIComponent(slug)}`, payload, token),
+  resetTemplate: (slug, token) => adminReq('POST', `/api/v1/admin/recruitment/templates/${encodeURIComponent(slug)}/reset`, {}, token),
+  previewMail: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/mail/preview', payload, token),
+  sendTestMail: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/mail/send-test', payload, token),
+  sendMail: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/mail/send', payload, token),
+  getHistory: (params = {}, token) => {
+    const qs = new URLSearchParams(params).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/mail/history${qs ? '?' + qs : ''}`, null, token);
+  },
+  getStorageStatus: (token) => adminReq('GET', '/api/v1/admin/recruitment/storage-status', null, token),
+};
+
+export const adminPipelineAPI = {
+  getMeta: (token) => adminReq('GET', '/api/v1/admin/recruitment/pipeline/meta', null, token),
+  listCandidates: (params = {}, token) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/pipeline/candidates${qs ? '?' + qs : ''}`, null, token);
+  },
+  getCandidate: (candId, sessionId = '', token) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return adminReq('GET', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}${qs}`, null, token);
+  },
+  createCandidate: (payload, token) =>
+    adminReq('POST', '/api/v1/admin/recruitment/pipeline/candidates', payload, token),
+  updateCandidate: (candId, payload, token) =>
+    adminReq('PATCH', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}`, payload, token),
+  checkDuplicates: (payload, token) =>
+    adminReq('POST', '/api/v1/admin/recruitment/pipeline/candidates/check-duplicates', payload, token),
+  mergeCandidates: (payload, token) =>
+    adminReq('POST', '/api/v1/admin/recruitment/pipeline/candidates/merge', payload, token),
+  transitionStage: (candId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/transition`, payload, token),
+  getHistory: (candId, params = {}, token) => {
+    const qs = new URLSearchParams(params).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/history${qs ? '?' + qs : ''}`, null, token);
+  },
+  assignRecruiter: (candId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/assign`, payload, token),
+  getNotes: (candId, sessionId = '', token) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return adminReq('GET', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/notes${qs}`, null, token);
+  },
+  addNote: (candId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/notes`, payload, token),
+};
+
+export const adminReviewsAPI = {
+  list: (params = {}, token) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/reviews${qs ? '?' + qs : ''}`, null, token);
+  },
+  getDetail: (attemptId, sessionId = '', token) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return adminReq('GET', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}${qs}`, null, token);
+  },
+  markEvaluated: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/mark-evaluated`, payload, token),
+  approveRelease: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/approve-release`, payload, token),
+  rejectRelease: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/reject-release`, payload, token),
+  sendEmail: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/send-email`, payload, token),
+  reconcileEmail: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/reconcile-email`, payload, token),
+  getHistory: (attemptId, sessionId = '', token) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return adminReq('GET', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/history${qs}`, null, token);
+  },
+};
+
 
 
 

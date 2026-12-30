@@ -1,4 +1,6 @@
 import json
+import uuid
+import logging
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
@@ -7,6 +9,16 @@ from api.decorators import require_api_key, check_rate_limit
 from models.schemas import success_response, error_response
 from agents.chatbot_agent import RecruiterChatbotAgent
 
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
 @csrf_exempt
 @require_api_key
 @check_rate_limit("chat")
@@ -14,6 +26,8 @@ def chat(request, session_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
@@ -21,7 +35,12 @@ def chat(request, session_id):
         if str(session.company_id) != str(request.company.id):
             return JsonResponse(error_response("Access denied"), status=403)
 
-        data = json.loads(request.body)
+        try:
+            data = json.loads(request.body)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         message = data.get("message")
         if not message:
             return JsonResponse(error_response("message is required"), status=400)
@@ -39,7 +58,8 @@ def chat(request, session_id):
                 error_response("AI Chatbot is temporarily unavailable due to LLM provider rate limits. Please try again in a few moments."),
                 status=503
             )
-        return JsonResponse(error_response(f"Chat error: {err_msg}"), status=400)
+        logger.warning("chat request validation failed (%s)", type(ve).__name__)
+        return JsonResponse(error_response("Invalid chat request."), status=400)
     except Exception as e:
         err_msg = str(e)
         if "All providers failed" in err_msg or "quota" in err_msg.lower():
@@ -47,20 +67,27 @@ def chat(request, session_id):
                 error_response("AI Chatbot is temporarily unavailable due to LLM provider rate limits. Please try again in a few moments."),
                 status=503
             )
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("chat failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
 def get_chat_history(request, session_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
-        
+
+    if not _is_valid_uuid(session_id):
+        return JsonResponse(error_response("Invalid session ID format"), status=400)
+
     # Verify session ownership to prevent IDOR
     if not Session.objects.filter(id=session_id, company_id=request.company.id).exists():
         return JsonResponse(error_response("Session not found or access denied"), status=403)
         
     try:
-        limit = int(request.GET.get("limit", 50))
+        try:
+            limit = int(request.GET.get("limit", 50))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid limit parameter"), status=400)
         messages = ChatHistory.objects.filter(session_id=session_id).order_by("created_at")[:limit]
 
         result = [
@@ -76,14 +103,18 @@ def get_chat_history(request, session_id):
 
         return JsonResponse(success_response(result))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_chat_history failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
 def delete_chat_history(request, session_id):
     if request.method != "DELETE":
         return JsonResponse(error_response("Method not allowed"), status=405)
-        
+
+    if not _is_valid_uuid(session_id):
+        return JsonResponse(error_response("Invalid session ID format"), status=400)
+
     # Verify session ownership to prevent IDOR
     if not Session.objects.filter(id=session_id, company_id=request.company.id).exists():
         return JsonResponse(error_response("Session not found or access denied"), status=403)
@@ -92,4 +123,5 @@ def delete_chat_history(request, session_id):
         ChatHistory.objects.filter(session_id=session_id).delete()
         return JsonResponse(success_response({"deleted": True}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("delete_chat_history failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

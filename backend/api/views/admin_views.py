@@ -1,5 +1,7 @@
 import os
+import hmac
 import json
+import uuid
 import logging
 from datetime import datetime, timedelta, timezone
 from django.http import JsonResponse
@@ -19,6 +21,24 @@ from api.services.email_service import (
 logger = logging.getLogger(__name__)
 
 
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
+
+
 def log_admin_action(request, action: str, target_type: str = "", target_id: str = "", details: dict = None):
     """Helper to record server-side admin audit logs."""
     try:
@@ -33,7 +53,7 @@ def log_admin_action(request, action: str, target_type: str = "", target_id: str
             ip_address=ip
         )
     except Exception as e:
-        logger.warning("Failed to log admin action: %s", e)
+        logger.warning("Failed to log admin action (%s)", type(e).__name__)
 
 
 @csrf_exempt
@@ -41,7 +61,9 @@ def admin_login(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         email = (data.get("email") or "").strip().lower()
         password = data.get("password")
         if not email or not password:
@@ -73,12 +95,19 @@ def admin_login(request):
                     }
                 }, status=429)
         except Exception as rl_err:
-            logger.warning("Redis rate limit error: %s", rl_err)
+            logger.warning("Redis rate limit error in admin_login (%s)", type(rl_err).__name__)
 
-        admin_email = os.getenv("ADMIN_EMAIL", "admin@between.com").strip().lower()
-        admin_password = os.getenv("ADMIN_PASSWORD", "Admin@007")
+        admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+        admin_password = os.getenv("ADMIN_PASSWORD") or ""
 
-        if email == admin_email and password == admin_password:
+        if not admin_email or not admin_password:
+            logger.error("[SECURITY_ALERT] Bootstrap admin login blocked: ADMIN_EMAIL or ADMIN_PASSWORD is not configured.")
+            return JsonResponse(
+                error_response("Bootstrap admin authentication is not configured."),
+                status=503,
+            )
+
+        if hmac.compare_digest(email, admin_email) and hmac.compare_digest(password, admin_password):
             payload = {
                 "company_id": "admin",
                 "email": admin_email,
@@ -98,11 +127,11 @@ def admin_login(request):
             }))
         
         # Log failed attempt with structured SECURITY_ALERT prefix
-        logger.warning("[SECURITY_ALERT] Failed admin login attempt from IP: %s, email: %s", ip, email)
+        logger.warning("[SECURITY_ALERT] Failed admin login attempt from IP: %s", ip)
         return JsonResponse(error_response("Invalid admin credentials"), status=401)
     except Exception as e:
-        logger.error("Admin login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_admin_jwt
@@ -167,7 +196,7 @@ def admin_dashboard(request):
                     "created_at": t.created_at.isoformat() if t.created_at else None
                 })
         except Exception as ticket_err:
-            logger.warning("Error fetching support tickets for admin dashboard: %s", ticket_err)
+            logger.warning("Error fetching support tickets for admin dashboard (%s)", type(ticket_err).__name__)
 
         stats = {
             "total_seekers": len(seekers_list),
@@ -183,8 +212,8 @@ def admin_dashboard(request):
             "tickets": tickets_list
         }))
     except Exception as e:
-        logger.error("Admin dashboard fetch error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_dashboard failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_admin_jwt
@@ -192,18 +221,24 @@ def ban_unban_user(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         user_type = data.get("type")  # "seeker" or "recruiter" or "developer"
         user_id = data.get("id")
         action = data.get("action")   # "ban" or "unban"
 
         if not all([user_type, user_id, action]):
             return JsonResponse(error_response("Missing type, id, or action parameter"), status=400)
+        if not _is_valid_uuid(user_id):
+            return JsonResponse(error_response("Invalid user id format"), status=400)
 
         should_ban = (action == "ban")
 
-        # Load admin email to prevent self-ban
-        admin_email = os.getenv("ADMIN_EMAIL", "admin@between.com").strip().lower()
+        # Prevent self-ban using verified JWT identity (and explicitly configured bootstrap email only).
+        actor_email = (getattr(request, "admin_email", None) or "").strip().lower()
+        configured_admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+        protected_emails = {e for e in (actor_email, configured_admin_email) if e}
 
         from django.db import transaction
         with transaction.atomic():
@@ -211,7 +246,7 @@ def ban_unban_user(request):
                 user = JobSeekerAccount.objects.filter(id=user_id).first()
                 if not user:
                     return JsonResponse(error_response("Job seeker account not found"), status=404)
-                if user.email.strip().lower() == admin_email:
+                if user.email.strip().lower() in protected_emails:
                     return JsonResponse(error_response("Admin cannot ban themselves"), status=400)
                 user.is_banned = should_ban
                 user.save(update_fields=['is_banned'])
@@ -219,7 +254,7 @@ def ban_unban_user(request):
                 user = Company.objects.filter(id=user_id).first()
                 if not user:
                     return JsonResponse(error_response("Recruiter company not found"), status=404)
-                if user.email.strip().lower() == admin_email:
+                if user.email.strip().lower() in protected_emails:
                     return JsonResponse(error_response("Admin cannot ban themselves"), status=400)
                 user.is_banned = should_ban
                 user.save(update_fields=['is_banned'])
@@ -227,7 +262,7 @@ def ban_unban_user(request):
                 user = DeveloperAccount.objects.filter(id=user_id).first()
                 if not user:
                     return JsonResponse(error_response("Developer account not found"), status=404)
-                if user.email.strip().lower() == admin_email:
+                if user.email.strip().lower() in protected_emails:
                     return JsonResponse(error_response("Admin cannot ban themselves"), status=400)
                 user.is_banned = should_ban
                 user.save(update_fields=['is_banned'])
@@ -249,13 +284,13 @@ def ban_unban_user(request):
                         redis_client.delete(cache_key)
                     except Exception as inner_err:
                         logger.warning(
-                            "[REDIS_CACHE] Failed to delete ban cache key '%s' after DB commit. "
-                            "Stale cache may serve for up to 300s TTL. Error: %s",
-                            cache_key, inner_err
+                            "[REDIS_CACHE] Failed to delete ban cache key after DB commit. "
+                            "Stale cache may serve for up to 300s TTL. (%s)",
+                            type(inner_err).__name__
                         )
                 transaction.on_commit(_clear_ban_cache)
             except Exception as cache_err:
-                logger.warning("Failed to register Redis cache clear on commit: %s", cache_err)
+                logger.warning("Failed to register Redis cache clear on commit (%s)", type(cache_err).__name__)
 
         # Audit Log
         AdminBanLog.objects.create(
@@ -270,8 +305,8 @@ def ban_unban_user(request):
             "is_banned": should_ban
         }))
     except Exception as e:
-        logger.error("Admin user action error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("ban_unban_user failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_admin_jwt
@@ -279,10 +314,14 @@ def resolve_support_ticket(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         ticket_id = data.get("id")
         if not ticket_id:
             return JsonResponse(error_response("Missing ticket id"), status=400)
+        if not _is_valid_uuid(ticket_id):
+            return JsonResponse(error_response("Invalid ticket id format"), status=400)
 
         ticket = SupportTicket.objects.filter(id=ticket_id).first()
         if not ticket:
@@ -294,19 +333,21 @@ def resolve_support_ticket(request):
         ticket.save(update_fields=['status', 'resolved_at', 'resolved_by'])
 
         return JsonResponse(success_response({
-            "message": f"Ticket #{ticket_id[:8]} marked as resolved",
+            "message": f"Ticket #{str(ticket_id)[:8]} marked as resolved",
             "status": "resolved"
         }))
     except Exception as e:
-        logger.error("Admin resolve ticket error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("resolve_support_ticket failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def create_support_ticket(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         name = (data.get("name") or "").strip()
         email = (data.get("email") or "").strip().lower()
         subject = (data.get("subject") or "Account Support Inquiry").strip()
@@ -341,7 +382,7 @@ def create_support_ticket(request):
                     }
                 }, status=429)
         except Exception as rl_err:
-            logger.warning("Redis rate limit error: %s", rl_err)
+            logger.warning("Redis rate limit error in admin_login (%s)", type(rl_err).__name__)
 
         initial_msg = {
             "sender": "user",
@@ -370,7 +411,7 @@ def create_support_ticket(request):
                 message_text=message
             )
         except Exception as mail_err:
-            logger.warning("Support ticket confirmation email failed: %s", mail_err)
+            logger.warning("Support ticket confirmation email failed (%s)", type(mail_err).__name__)
 
         return JsonResponse(success_response({
             "id": str(ticket.id),
@@ -386,8 +427,8 @@ def create_support_ticket(request):
             "message": "Support ticket created successfully"
         }))
     except Exception as e:
-        logger.error("Support ticket creation error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("create_support_ticket failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -407,6 +448,8 @@ def public_ticket_lookup(request):
 
         query = SupportTicket.objects.all()
         if ticket_id:
+            if not _is_valid_uuid(ticket_id):
+                return JsonResponse(error_response("Invalid ticket_id format"), status=400)
             query = query.filter(id=ticket_id)
         elif email:
             query = query.filter(email=email)
@@ -445,8 +488,8 @@ def public_ticket_lookup(request):
 
         return JsonResponse(success_response({"tickets": data, "is_user_banned": is_user_banned}))
     except Exception as e:
-        logger.error("Public ticket lookup error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("public_ticket_lookup failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -458,7 +501,11 @@ def public_ticket_reply(request, ticket_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        if not _is_valid_uuid(ticket_id):
+            return JsonResponse(error_response("Invalid ticket_id format"), status=400)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         message = (data.get("message") or "").strip()
         sender_name = (data.get("sender_name") or "").strip()
 
@@ -485,8 +532,8 @@ def public_ticket_reply(request, ticket_id):
 
         return JsonResponse(success_response({"messages": ticket.messages, "status": ticket.status}))
     except Exception as e:
-        logger.error("Public ticket reply error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("public_ticket_reply failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -499,12 +546,16 @@ def admin_ticket_reply(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         ticket_id = data.get("ticket_id")
         message = (data.get("message") or "").strip()
 
         if not all([ticket_id, message]):
             return JsonResponse(error_response("Missing ticket_id or message"), status=400)
+        if not _is_valid_uuid(ticket_id):
+            return JsonResponse(error_response("Invalid ticket_id format"), status=400)
 
         ticket = SupportTicket.objects.filter(id=ticket_id).first()
         if not ticket:
@@ -533,12 +584,12 @@ def admin_ticket_reply(request):
                 admin_reply_text=message
             )
         except Exception as mail_err:
-            logger.warning("Failed to send support admin reply email: %s", mail_err)
+            logger.warning("Failed to send support admin reply email (%s)", type(mail_err).__name__)
 
         return JsonResponse(success_response({"messages": ticket.messages, "status": ticket.status}))
     except Exception as e:
-        logger.error("Admin ticket reply error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_ticket_reply failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -551,10 +602,14 @@ def admin_unban_from_ticket(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         ticket_id = data.get("ticket_id")
         if not ticket_id:
             return JsonResponse(error_response("Missing ticket_id"), status=400)
+        if not _is_valid_uuid(ticket_id):
+            return JsonResponse(error_response("Invalid ticket_id format"), status=400)
 
         ticket = SupportTicket.objects.filter(id=ticket_id).first()
         if not ticket:
@@ -604,8 +659,8 @@ def admin_unban_from_ticket(request):
             "messages": ticket.messages
         }))
     except Exception as e:
-        logger.error("Admin ticket unban error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_unban_from_ticket failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -655,8 +710,8 @@ def admin_llm_status(request):
             "agents": agents_data,
         }))
     except Exception as e:
-        logger.error(f"Error fetching admin LLM status: {e}")
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_llm_status failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -683,8 +738,8 @@ def admin_sessions_list(request):
             })
         return JsonResponse(success_response(results))
     except Exception as e:
-        logger.error("Admin sessions list error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_sessions_list failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -694,8 +749,11 @@ def admin_audit_logs(request):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        page = int(request.GET.get("page", 1))
-        limit = int(request.GET.get("limit", 50))
+        try:
+            page = int(request.GET.get("page", 1))
+            limit = int(request.GET.get("limit", 50))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid pagination parameters"), status=400)
         offset = (page - 1) * limit
 
         logs_qs = AdminAuditLog.objects.all().order_by("-timestamp")
@@ -717,8 +775,8 @@ def admin_audit_logs(request):
             })
         return JsonResponse(success_response({"total": total, "page": page, "logs": data}))
     except Exception as e:
-        logger.error("Admin audit logs error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("admin_audit_logs failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -742,11 +800,14 @@ def admin_groq_keys(request):
                 })
             return JsonResponse(success_response(results))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("admin_groq_keys GET failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     elif request.method == "POST":
         try:
-            data = json.loads(request.body)
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
             raw_key = (data.get("key") or "").strip()
             label = (data.get("label") or "Groq Key").strip()
             if not raw_key:
@@ -768,14 +829,19 @@ def admin_groq_keys(request):
                 "usage_count": 0
             }))
         except Exception as e:
-            return JsonResponse(error_response(f"Failed to add Groq key: {str(e)}"), status=500)
+            logger.error("admin_groq_keys POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     elif request.method == "DELETE":
         try:
-            data = json.loads(request.body)
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
             key_id = data.get("id")
             if not key_id:
                 return JsonResponse(error_response("Key id required"), status=400)
+            if not _is_valid_uuid(key_id):
+                return JsonResponse(error_response("Invalid key id format"), status=400)
 
             k = GroqApiKey.objects.filter(id=key_id).first()
             if not k:
@@ -786,7 +852,8 @@ def admin_groq_keys(request):
             log_admin_action(request, "deactivate_groq_key", target_type="groq_key", target_id=str(k.id))
             return JsonResponse(success_response({"message": "Groq API key deactivated"}))
         except Exception as e:
-            return JsonResponse(error_response(f"Delete failed: {str(e)}"), status=500)
+            logger.error("admin_groq_keys DELETE failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -798,9 +865,13 @@ def admin_toggle_gemini_project(request):
     if request.method != "PATCH":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         project_id = data.get("id")
         is_active = data.get("is_active")
+        if not _is_valid_uuid(project_id):
+            return JsonResponse(error_response("Invalid project id format"), status=400)
 
         project = GeminiProject.objects.filter(id=project_id).first()
         if not project:
@@ -810,7 +881,10 @@ def admin_toggle_gemini_project(request):
             project.is_active = bool(is_active)
 
         if "daily_limit" in data:
-            project.daily_limit = int(data["daily_limit"])
+            try:
+                project.daily_limit = int(data["daily_limit"])
+            except (ValueError, TypeError):
+                return JsonResponse(error_response("Invalid daily_limit"), status=400)
 
         project.save()
         log_admin_action(request, "update_gemini_project", target_type="gemini_project", target_id=str(project.id), details=data)
@@ -822,7 +896,8 @@ def admin_toggle_gemini_project(request):
             "daily_limit": project.daily_limit
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Update failed: {str(e)}"), status=500)
+        logger.error("admin_toggle_gemini_project failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -832,7 +907,9 @@ def admin_update_agent_config(request):
     if request.method != "PATCH":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         agent_id = data.get("id")
         agent_name = data.get("agent_name")
         primary_provider = data.get("primary_provider")
@@ -840,6 +917,8 @@ def admin_update_agent_config(request):
 
         agent = None
         if agent_id:
+            if not _is_valid_uuid(agent_id):
+                return JsonResponse(error_response("Invalid agent id format"), status=400)
             agent = AgentModelConfig.objects.filter(id=agent_id).first()
         elif agent_name:
             agent = AgentModelConfig.objects.filter(agent_name=agent_name).first()
@@ -865,6 +944,7 @@ def admin_update_agent_config(request):
             "is_active": agent.is_active
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Agent config update failed: {str(e)}"), status=500)
+        logger.error("admin_update_agent_config failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 

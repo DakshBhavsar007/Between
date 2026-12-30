@@ -1,11 +1,7 @@
-import { useEffect, useRef, useState, useCallback } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
 import { testAPI } from "../../lib/api";
 
 export function ProctoringCamera() {
-  const [searchParams] = useSearchParams();
-  const isMockTest = searchParams.get("is_mock_test") === "true";
-
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
@@ -33,13 +29,9 @@ export function ProctoringCamera() {
       } catch (err) {
         console.error("Camera access failed", err);
         setStatus("blocked");
-        // Log block violation once
+        // Log block violation once (never bypass via client URL params)
         try {
-          if (isMockTest) {
-            console.warn("Mock Test Mode: Skipping camera_blocked proctoring log.");
-          } else {
-            testAPI.saveProctoringFlag("camera_blocked", "");
-          }
+          testAPI.saveProctoringFlag("camera_blocked", "");
         } catch (e) {
           console.error(e);
         }
@@ -55,11 +47,7 @@ export function ProctoringCamera() {
     const handleVisibility = () => {
       if (document.hidden) {
         try {
-          if (isMockTest) {
-            console.warn("Mock Test Mode: Skipping tab_switch proctoring log.");
-          } else {
-            testAPI.saveProctoringFlag("tab_switch", "");
-          }
+          testAPI.saveProctoringFlag("tab_switch", "");
         } catch (e) {
           console.error(e);
         }
@@ -125,11 +113,7 @@ export function ProctoringCamera() {
             fullCanvas.getContext("2d")?.drawImage(video, 0, 0);
             const screenshot = fullCanvas.toDataURL("image/jpeg", 0.5);
 
-            if (isMockTest) {
-              console.warn("Mock Test Mode: Skipping no_face proctoring flag save.");
-            } else {
-              testAPI.saveProctoringFlag("no_face", screenshot).catch(console.error);
-            }
+            testAPI.saveProctoringFlag("no_face", screenshot).catch(console.error);
           }
         } else {
           missingStreak = 0;

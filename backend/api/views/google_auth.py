@@ -30,7 +30,7 @@ def verify_google_token(token):
             "name": idinfo.get("name", "Google User")
         }
     except Exception as e:
-        logger.info("Google token not verified as ID token, trying as access token: %s", e)
+        logger.info("Google token not verified as ID token (%s), trying as access token", type(e).__name__)
 
     # Method 2: Verify as Access token
     try:
@@ -44,16 +44,28 @@ def verify_google_token(token):
                     "name": data.get("name") or data.get("given_name") or "Google User"
                 }
     except Exception as e:
-        logger.error("Failed to verify Google token: %s", e)
+        logger.error("Failed to verify Google token (%s)", type(e).__name__)
 
     raise ValueError("Invalid Google credentials")
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 @csrf_exempt
 def recruiter_auth_google(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         credential = data.get("credential")
         if not credential:
             return JsonResponse(error_response("credential is required"), status=400)
@@ -113,18 +125,20 @@ def recruiter_auth_google(request):
             "api_key": masked_secret,
             "requires_profile_completion": is_new or not bool(company.industry or company.hq_location)
         }))
-    except ValueError as e:
-        return JsonResponse(error_response(str(e)), status=400)
+    except ValueError:
+        return JsonResponse(error_response("Invalid Google credentials"), status=400)
     except Exception as e:
-        logger.error("Recruiter Google login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter_auth_google failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def seeker_auth_google(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         credential = data.get("credential")
         if not credential:
             return JsonResponse(error_response("credential is required"), status=400)
@@ -180,18 +194,20 @@ def seeker_auth_google(request):
             "seeker_token": token,
             "seeker": seeker_dict
         }))
-    except ValueError as e:
-        return JsonResponse(error_response(str(e)), status=400)
+    except ValueError:
+        return JsonResponse(error_response("Invalid Google credentials"), status=400)
     except Exception as e:
-        logger.error("Seeker Google login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker_auth_google failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def developer_auth_google(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         credential = data.get("credential")
         if not credential:
             return JsonResponse(error_response("credential is required"), status=400)
@@ -278,8 +294,8 @@ def developer_auth_google(request):
             })
 
         return JsonResponse(success_response(resp))
-    except ValueError as e:
-        return JsonResponse(error_response(str(e)), status=400)
+    except ValueError:
+        return JsonResponse(error_response("Invalid Google credentials"), status=400)
     except Exception as e:
-        logger.error("Developer Google login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer_auth_google failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

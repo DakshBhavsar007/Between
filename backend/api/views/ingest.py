@@ -3,6 +3,7 @@ import re
 import uuid
 import json
 import base64
+import logging
 import zipfile
 from pathlib import Path
 import pandas as pd
@@ -18,6 +19,27 @@ from workers.celery_worker import process_resume_batch, sync_gmail_resumes, sync
 from agents.normalization_agent import SkillNormalizationAgent
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _parse_json_object(request, allow_empty=False):
+    if allow_empty and not request.body:
+        return {}, None
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 TIER_FILE_LIMITS = {
     "free":       {"per_batch": 50,  "zip_files": 50,   "llm_enrichment": True},
@@ -41,6 +63,8 @@ def upload_resumes(request):
         files = request.FILES.getlist("files")
         if not session_id or not files:
             return JsonResponse(error_response("session_id and files are required"), status=400)
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
 
         limits, tier = _get_tier_limits(request.company)
         max_batch = limits["per_batch"]
@@ -118,7 +142,8 @@ def upload_resumes(request):
             "message": f"Processing {len(saved_paths)} resumes..."
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("upload_resumes failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -131,6 +156,8 @@ def upload_zip(request):
         zip_file = request.FILES.get("file")
         if not session_id or not zip_file:
             return JsonResponse(error_response("session_id and file are required"), status=400)
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
 
         if not zip_file.name.lower().endswith(".zip"):
             return JsonResponse(error_response("File must be .zip"), status=400)
@@ -210,7 +237,8 @@ def upload_zip(request):
             "status": "pending"
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("upload_zip failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 def _get_google_flow(oauth_type, session_id):
     scopes = []
@@ -278,7 +306,8 @@ def get_google_oauth_url(request):
         try:
             flow = _get_google_flow(oauth_type, session_id)
         except Exception as flow_err:
-            return JsonResponse(error_response(str(flow_err)), status=400)
+            logger.warning("get_google_oauth_url flow error (%s)", type(flow_err).__name__)
+            return JsonResponse(error_response("Google OAuth configuration error."), status=400)
 
         auth_url, _ = flow.authorization_url(
             access_type="offline",
@@ -287,7 +316,8 @@ def get_google_oauth_url(request):
 
         return JsonResponse(success_response({"auth_url": auth_url}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_google_oauth_url failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -295,11 +325,15 @@ def gmail_connect(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         session_id = data.get("session_id")
         auth_code = data.get("auth_code")
         if not session_id or not auth_code:
             return JsonResponse(error_response("session_id and auth_code are required"), status=400)
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
 
         session = Session.objects.filter(id=session_id).first()
         if not session:
@@ -320,14 +354,16 @@ def gmail_connect(request):
             session.gmail_address = gmail_address
             session.save()
         except Exception as oauth_err:
-            return JsonResponse(error_response(f"Google OAuth token exchange failed: {str(oauth_err)}"), status=400)
+            logger.warning("gmail_connect OAuth token exchange failed (%s)", type(oauth_err).__name__)
+            return JsonResponse(error_response("Google OAuth token exchange failed."), status=400)
 
         return JsonResponse(success_response({
             "connected": True,
             "gmail_address": session.gmail_address
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("gmail_connect failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -335,10 +371,9 @@ def gmail_sync(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        try:
-            data = json.loads(request.body)
-        except Exception:
-            data = {}
+        data, err_resp = _parse_json_object(request, allow_empty=True)
+        if err_resp is not None:
+            return err_resp
         session_id = data.get("session_id")
         session = None
         if session_id:
@@ -364,7 +399,8 @@ def gmail_sync(request):
         sync_gmail_resumes.delay(str(session.id), str(job.id), from_date, to_date)
         return JsonResponse(success_response({"job_id": str(job.id), "status": "pending"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("gmail_sync failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -372,12 +408,16 @@ def gdrive_connect(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         session_id = data.get("session_id")
         auth_code = data.get("auth_code")
         folder_url = data.get("folder_url", "")
         if not session_id or not auth_code:
             return JsonResponse(error_response("session_id and auth_code are required"), status=400)
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
 
         # Extract folder ID from URL
         folder_id = None
@@ -404,7 +444,8 @@ def gdrive_connect(request):
             session.gdrive_folder_id = folder_id
             session.save()
         except Exception as oauth_err:
-            return JsonResponse(error_response(f"Google OAuth token exchange failed: {str(oauth_err)}"), status=400)
+            logger.warning("gdrive_connect OAuth token exchange failed (%s)", type(oauth_err).__name__)
+            return JsonResponse(error_response("Google OAuth token exchange failed."), status=400)
 
         return JsonResponse(success_response({
             "connected": True,
@@ -412,7 +453,8 @@ def gdrive_connect(request):
             "file_count": 0
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("gdrive_connect failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -420,10 +462,9 @@ def gdrive_sync(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        try:
-            data = json.loads(request.body)
-        except Exception:
-            data = {}
+        data, err_resp = _parse_json_object(request, allow_empty=True)
+        if err_resp is not None:
+            return err_resp
         session_id = data.get("session_id")
         session = None
         if session_id:
@@ -446,7 +487,8 @@ def gdrive_sync(request):
         sync_gdrive_resumes.delay(str(session.id), str(job.id))
         return JsonResponse(success_response({"job_id": str(job.id), "status": "pending"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("gdrive_sync failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -454,12 +496,16 @@ def google_form(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         session_id = data.get("session_id")
         auth_code = data.get("auth_code")
         sheet_url = data.get("sheet_url", "")
         if not session_id or not auth_code:
             return JsonResponse(error_response("session_id and auth_code are required"), status=400)
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
 
         # Extract Sheet ID from URL
         sheet_id = None
@@ -487,7 +533,8 @@ def google_form(request):
             session.gdrive_folder_id = sheet_id
             session.save()
         except Exception as oauth_err:
-            return JsonResponse(error_response(f"Google OAuth token exchange failed: {str(oauth_err)}"), status=400)
+            logger.warning("google_form OAuth token exchange failed (%s)", type(oauth_err).__name__)
+            return JsonResponse(error_response("Google OAuth token exchange failed."), status=400)
 
         # Trigger sync task
         job = IngestJob.objects.create(session=session, type="form", status="pending")
@@ -500,7 +547,8 @@ def google_form(request):
             "status": "pending"
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("google_form failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -510,10 +558,9 @@ def ats_import(request):
     try:
         # Check if JSON payload (e.g. from playground simulator)
         if request.content_type == 'application/json' or 'application/json' in request.headers.get('Content-Type', ''):
-            try:
-                data = json.loads(request.body)
-            except Exception:
-                data = {}
+            data, err_resp = _parse_json_object(request, allow_empty=True)
+            if err_resp is not None:
+                return err_resp
             return JsonResponse(success_response({
                 "imported": 3,
                 "failed": 0,
@@ -546,41 +593,55 @@ def ats_import(request):
             )
         session_id = str(session.id)
 
-        path = f"{UPLOAD_DIR}/temp_{uuid.uuid4()}.{fmt}"
-        with open(path, "wb+") as f:
-            for chunk in file.chunks():
-                f.write(chunk)
+        fmt = str(fmt or "").strip().lower()
+        if fmt not in ("csv", "json", "xlsx"):
+            return JsonResponse(error_response("format must be one of: csv, json, xlsx"), status=400)
 
-        rounds = session.rounds or []
-        first_round_order = rounds[0]["order"] if rounds else 0
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        path = os.path.join(UPLOAD_DIR, f"temp_{uuid.uuid4()}.{fmt}")
+        try:
+            with open(path, "wb+") as f:
+                for chunk in file.chunks():
+                    f.write(chunk)
 
-        records = []
-        if fmt == "csv":
-            df = pd.read_csv(path)
-            records = df.to_dict("records")
-        elif fmt == "json":
-            with open(path, "r") as f:
-                records = json.load(f)
-        elif fmt == "xlsx":
-            df = pd.read_excel(path)
-            records = df.to_dict("records")
+            rounds = session.rounds or []
+            first_round_order = rounds[0]["order"] if rounds else 0
 
-        from api.views.sessions import _get_effective_company_tier
-        tier_lower = _get_effective_company_tier(session.company)
-        if tier_lower == 'free':
-            candidate_limit = 100
-        elif tier_lower == 'business':
-            candidate_limit = 2000
-        else:
-            candidate_limit = float('inf')
+            records = []
+            if fmt == "csv":
+                df = pd.read_csv(path)
+                records = df.to_dict("records")
+            elif fmt == "json":
+                with open(path, "r", encoding="utf-8") as f:
+                    parsed = json.load(f)
+                if not isinstance(parsed, list):
+                    return JsonResponse(error_response("JSON file must contain a list of candidate objects"), status=400)
+                records = parsed
+            elif fmt == "xlsx":
+                df = pd.read_excel(path)
+                records = df.to_dict("records")
 
-        if total_candidates + len(records) > candidate_limit:
-            try: os.remove(path)
-            except: pass
-            return JsonResponse(error_response(
-                f"Your '{tier_lower.capitalize()}' plan limit of {candidate_limit} total resumes has been exceeded or would be exceeded by this batch. "
-                f"Currently you have {total_candidates} resumes. Please upgrade your plan."
-            ), status=403)
+            total_candidates = Candidate.objects.filter(session__company=session.company).count()
+            from api.views.sessions import _get_effective_company_tier
+            tier_lower = _get_effective_company_tier(session.company)
+            if tier_lower == 'free':
+                candidate_limit = 100
+            elif tier_lower == 'business':
+                candidate_limit = 2000
+            else:
+                candidate_limit = float('inf')
+
+            if total_candidates + len(records) > candidate_limit:
+                return JsonResponse(error_response(
+                    f"Your '{tier_lower.capitalize()}' plan limit of {candidate_limit} total resumes has been exceeded or would be exceeded by this batch. "
+                    f"Currently you have {total_candidates} resumes. Please upgrade your plan."
+                ), status=403)
+        finally:
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
 
         norm_agent = SkillNormalizationAgent()
         imported = 0
@@ -593,13 +654,19 @@ def ats_import(request):
                 from asgiref.sync import async_to_sync
                 normalized = async_to_sync(norm_agent.normalize)(raw_skills)
 
+                raw_exp = row.get("experience_years", 0)
+                try:
+                    exp_val = float(raw_exp) if raw_exp is not None and str(raw_exp).strip() != "" and str(raw_exp).lower() != "nan" else 0.0
+                except (ValueError, TypeError):
+                    exp_val = 0.0
+
                 Candidate.objects.create(
                     session_id=session_id,
                     name=row.get("name"),
                     email=row.get("email"),
                     phone=row.get("phone"),
                     location=row.get("location"),
-                    total_experience_years=float(row.get("experience_years", 0)),
+                    total_experience_years=exp_val,
                     normalized_skills=normalized,
                     current_round_index=first_round_order,
                     status="new",
@@ -607,13 +674,8 @@ def ats_import(request):
                 )
                 imported += 1
             except Exception as e:
-                errors.append(f"Row error: {str(e)}")
-
-        # Clean up temp file
-        try:
-            os.remove(path)
-        except:
-            pass
+                logger.warning("ats_import row processing failed (%s)", type(e).__name__)
+                errors.append("Row processing error.")
 
         return JsonResponse(success_response({
             "imported": imported,
@@ -621,7 +683,8 @@ def ats_import(request):
             "errors": errors
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("ats_import failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -629,6 +692,8 @@ def get_job_status(request, job_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(job_id):
+            return JsonResponse(error_response("Invalid job ID format"), status=400)
         job = IngestJob.objects.filter(id=job_id).first()
         if not job:
             return JsonResponse(error_response("Job not found"), status=404)
@@ -650,4 +715,5 @@ def get_job_status(request, job_id):
             "completed_at": job.completed_at.isoformat() if job.completed_at else None
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_job_status failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

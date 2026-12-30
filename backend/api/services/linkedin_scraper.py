@@ -1,7 +1,11 @@
 import re
 import json
-import httpx
+import logging
 from agents.llm import RotateLLMClient
+from api.services.ssrf_guard import SSRFBlockedError, safe_pinned_https_request
+
+logger = logging.getLogger(__name__)
+_LINKEDIN_MAX_BYTES = 524_288
 
 def extract_linkedin_slug_info(url: str) -> dict:
     """
@@ -69,33 +73,46 @@ def fetch_linkedin_job_details(url: str) -> dict:
     html_content = ""
     scraped_successfully = False
 
-    # Attempt 1: Fetch via LinkedIn Guest API if job_id is present
+    # Attempt 1: Fetch via LinkedIn Guest API if job_id is present (SSRF-guarded, no redirects)
     if job_id:
         guest_api_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
-        print(f"[LINKEDIN SCRAPER] Fetching via Guest API: {guest_api_url}", flush=True)
         try:
-            with httpx.Client(follow_redirects=True, headers=headers, timeout=6.0) as client:
-                res = client.get(guest_api_url)
-                if res.status_code == 200 and len(res.text) > 300:
-                    html_content = res.text
-                    scraped_successfully = True
-                    print("[LINKEDIN SCRAPER] Successfully retrieved HTML via Guest API.", flush=True)
+            status_code, raw_bytes, _ctype = safe_pinned_https_request(
+                "GET",
+                guest_api_url,
+                headers=headers,
+                timeout=6.0,
+                max_bytes=_LINKEDIN_MAX_BYTES,
+                allowed_host_suffixes=("linkedin.com",),
+            )
+            if status_code == 200 and len(raw_bytes) > 300:
+                html_content = raw_bytes.decode("utf-8", errors="replace")
+                scraped_successfully = True
+        except SSRFBlockedError:
+            logger.warning("LinkedIn scraper Guest API blocked by SSRF guard.")
         except Exception as api_err:
-            print(f"[LINKEDIN SCRAPER] Guest API fetch failed: {api_err}", flush=True)
+            logger.warning("LinkedIn scraper Guest API fetch failed (%s)", type(api_err).__name__)
 
-    # Attempt 2: Fetch target URL directly if Guest API wasn't successful
+    # Attempt 2: Fetch target URL directly if Guest API wasn't successful (SSRF-guarded, no redirects)
     if not scraped_successfully:
-        print(f"[LINKEDIN SCRAPER] Fetching target URL directly: {url}", flush=True)
         try:
-            with httpx.Client(follow_redirects=True, headers=headers, timeout=6.0) as client:
-                res = client.get(url)
-                if res.status_code == 200 and "login" not in res.url.path.lower():
-                    html_content = res.text
-                    if "og:title" in html_content or "og:description" in html_content or "jobPosting" in html_content:
-                        scraped_successfully = True
-                        print("[LINKEDIN SCRAPER] Successfully retrieved target URL HTML.", flush=True)
+            status_code, raw_bytes, _ctype = safe_pinned_https_request(
+                "GET",
+                url,
+                headers=headers,
+                timeout=6.0,
+                max_bytes=_LINKEDIN_MAX_BYTES,
+                allowed_host_suffixes=("linkedin.com",),
+            )
+            if status_code == 200:
+                text = raw_bytes.decode("utf-8", errors="replace")
+                if "og:title" in text or "og:description" in text or "jobPosting" in text:
+                    html_content = text
+                    scraped_successfully = True
+        except SSRFBlockedError:
+            logger.warning("LinkedIn scraper direct fetch blocked by SSRF guard.")
         except Exception as direct_err:
-            print(f"[LINKEDIN SCRAPER] Direct URL fetch failed: {direct_err}", flush=True)
+            logger.warning("LinkedIn scraper direct fetch failed (%s)", type(direct_err).__name__)
 
     # Fast-path JSON-LD parsing if structured schema is embedded
     job_title = None

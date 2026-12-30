@@ -24,7 +24,7 @@ export default function ApplicantResultsPage() {
             if (c.attempts && Array.isArray(c.attempts)) {
               c.attempts.forEach(a => {
                 flatAttempts.push({
-                  id: a.access_token,
+                  id: a.attempt_id || `${c.candidate_id || c.email}-${a.round_id || a.round_name}`,
                   candidate_name: c.name,
                   candidate_email: c.email,
                   candidate_status: c.status,

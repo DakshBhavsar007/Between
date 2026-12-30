@@ -27,6 +27,9 @@ import {
 } from 'lucide-react';
 import { useAdminAuthStore } from '../../stores/adminAuthStore';
 import { API_HOST } from '../../lib/api';
+import AdminMailStudioTab from '../../components/admin/AdminMailStudioTab';
+import AdminPipelineTab from '../../components/admin/AdminPipelineTab';
+import AdminReviewsTab from '../../components/admin/AdminReviewsTab';
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
@@ -78,6 +81,7 @@ export default function AdminDashboard() {
   const [newGroqKey, setNewGroqKey] = useState('');
   const [newGroqLabel, setNewGroqLabel] = useState('');
   const [addingGroqKey, setAddingGroqKey] = useState(false);
+  const [mailPrefill, setMailPrefill] = useState(null);
 
   const fetchDashboardData = async () => {
     setLoading(true);
@@ -549,6 +553,24 @@ export default function AdminDashboard() {
               >
                 Audit Log
               </button>
+              <button 
+                onClick={() => { setActiveTab('pipeline'); setSearchQuery(''); }}
+                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'pipeline' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+              >
+                Pipeline
+              </button>
+              <button 
+                onClick={() => { setActiveTab('reviews'); setSearchQuery(''); }}
+                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'reviews' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+              >
+                Assessment Reviews
+              </button>
+              <button 
+                onClick={() => { setActiveTab('recruitment-mail'); setSearchQuery(''); }}
+                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'recruitment-mail' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+              >
+                Recruitment Mail
+              </button>
             </div>
 
             <div className="relative w-full sm:max-w-xs">
@@ -571,6 +593,18 @@ export default function AdminDashboard() {
               <div className="w-8 h-8 rounded-full border-2 border-t-slate-600 dark:border-t-zinc-400 border-r-transparent border-b-transparent border-l-transparent animate-spin"></div>
               <p className="text-slate-500 dark:text-zinc-500 text-sm font-medium">Fetching database records...</p>
             </div>
+          ) : activeTab === 'pipeline' ? (
+            <AdminPipelineTab
+              adminToken={getAdminToken()}
+              onPrepareEmail={(candidate) => {
+                setMailPrefill(candidate);
+                setActiveTab('recruitment-mail');
+              }}
+            />
+          ) : activeTab === 'reviews' ? (
+            <AdminReviewsTab adminToken={getAdminToken()} />
+          ) : activeTab === 'recruitment-mail' ? (
+            <AdminMailStudioTab adminToken={getAdminToken()} prefillCandidate={mailPrefill} />
           ) : activeTab === 'llm' ? (
             <div className="space-y-8">
               {/* Gemini Projects Section */}

@@ -1,7 +1,96 @@
 import React, { useState, useEffect, useRef } from "react";
-import { Bell, Check, CheckCheck, Circle } from "lucide-react";
+import {
+  Award,
+  Bell,
+  BriefcaseBusiness,
+  Check,
+  CheckCheck,
+  Circle,
+  ClipboardCheck,
+  MailOpen,
+  Send,
+  Sparkles,
+} from "lucide-react";
 import { seekerAPI } from "../../lib/api";
 import { Link } from "react-router-dom";
+
+function isSafeInternalLink(link) {
+  return typeof link === "string" && link.startsWith("/") && !link.startsWith("//");
+}
+
+function getNotificationCategory(notif) {
+  const title = String(notif?.title || "").toLowerCase();
+  if (title.includes("result released")) {
+    return {
+      label: "Result Released",
+      Icon: ClipboardCheck,
+      iconClass: "bg-emerald-50 text-emerald-700",
+      badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    };
+  }
+  if (title.includes("assessment submitted")) {
+    return {
+      label: "Assessment Submitted",
+      Icon: Send,
+      iconClass: "bg-blue-50 text-blue-700",
+      badgeClass: "bg-blue-50 text-blue-700 border-blue-200",
+    };
+  }
+  if (title.includes("assessment invited") || title.includes("assessment invitation")) {
+    return {
+      label: "Assessment Invited",
+      Icon: MailOpen,
+      iconClass: "bg-violet-50 text-violet-700",
+      badgeClass: "bg-violet-50 text-violet-700 border-violet-200",
+    };
+  }
+  if (title.includes("application submitted")) {
+    return {
+      label: "Application Submitted",
+      Icon: BriefcaseBusiness,
+      iconClass: "bg-blue-50 text-blue-600",
+      badgeClass: "bg-blue-50 text-blue-600 border-blue-200",
+    };
+  }
+  if (title.includes("offer")) {
+    return {
+      label: "Offer",
+      Icon: Award,
+      iconClass: "bg-amber-50 text-amber-700",
+      badgeClass: "bg-amber-50 text-amber-700 border-amber-200",
+    };
+  }
+  if (notif?.type === "status_updated") {
+    return {
+      label: "Status Update",
+      Icon: CheckCheck,
+      iconClass: "bg-teal-50 text-teal-700",
+      badgeClass: "bg-teal-50 text-teal-700 border-teal-200",
+    };
+  }
+  if (notif?.type === "new_match") {
+    return {
+      label: "New Match",
+      Icon: Sparkles,
+      iconClass: "bg-violet-50 text-violet-600",
+      badgeClass: "bg-violet-50 text-violet-600 border-violet-200",
+    };
+  }
+  if (notif?.type === "application_received") {
+    return {
+      label: "Application Received",
+      Icon: BriefcaseBusiness,
+      iconClass: "bg-blue-50 text-blue-600",
+      badgeClass: "bg-blue-50 text-blue-600 border-blue-200",
+    };
+  }
+  return {
+    label: "Update",
+    Icon: Bell,
+    iconClass: "bg-amber-50 text-amber-700",
+    badgeClass: "bg-amber-50 text-amber-700 border-amber-200",
+  };
+}
 
 export function NotificationBell() {
   const [isOpen, setIsOpen] = useState(false);
@@ -127,7 +216,11 @@ export function NotificationBell() {
                 <p className="text-xs text-muted-foreground/75 mt-0.5">No notifications yet.</p>
               </div>
             ) : (
-              notifications.map((n) => (
+              notifications.map((n) => {
+                const cat = getNotificationCategory(n);
+                const CatIcon = cat.Icon;
+                const hasSafeLink = isSafeInternalLink(n.link);
+                return (
                 <div
                   key={n.id}
                   onClick={() => {
@@ -139,21 +232,29 @@ export function NotificationBell() {
                         setUnreadCount(prev => Math.max(0, prev - 1));
                       }).catch(console.error);
                     }
-                    setIsOpen(false);
+                    if (hasSafeLink) {
+                      setIsOpen(false);
+                    }
                   }}
-                  className={`group relative flex gap-3 px-4 py-3 hover:bg-muted/40 transition cursor-pointer ${
-                    !n.is_read ? "bg-primary/5" : ""
-                  }`}
+                  className={`group relative flex gap-3 px-4 py-3 hover:bg-muted/40 transition ${
+                    hasSafeLink || !n.is_read ? "cursor-pointer" : "cursor-default"
+                  } ${!n.is_read ? "bg-primary/5" : ""}`}
                 >
                   <div className="mt-0.5 flex shrink-0">
-                    {!n.is_read ? (
-                      <Circle className="h-2.5 w-2.5 fill-primary text-primary mt-1" />
-                    ) : (
-                      <div className="w-2.5" />
-                    )}
+                    <div className={`flex h-7 w-7 items-center justify-center rounded-lg ${cat.iconClass}`}>
+                      <CatIcon className="h-3.5 w-3.5" />
+                    </div>
                   </div>
                   <div className="flex-1 min-w-0">
-                    {n.link ? (
+                    <div className="flex items-center gap-1.5 mb-1">
+                      <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none ${cat.badgeClass}`}>
+                        {cat.label}
+                      </span>
+                      {!n.is_read && (
+                        <Circle className="h-2 w-2 fill-primary text-primary shrink-0" />
+                      )}
+                    </div>
+                    {hasSafeLink ? (
                       <Link to={n.link} className="block">
                         <p className={`text-xs font-semibold text-foreground leading-snug ${!n.is_read ? "font-bold" : ""}`}>
                           {n.title}
@@ -187,7 +288,8 @@ export function NotificationBell() {
                     </button>
                   )}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

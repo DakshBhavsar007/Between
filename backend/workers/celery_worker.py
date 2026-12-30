@@ -646,9 +646,7 @@ def process_resume_batch(self, job_id: str, file_paths: list, session_id: str, s
                         "total_required": len(req_lower)
                     }
                     
-                    # Auto-reject if below min_match_score threshold
-                    if min_match_score > 0 and score < min_match_score:
-                        new_cand.status = "rejected"
+                    # Phase 3A human-control policy: match_score is advisory only — never auto-reject.
                 
                 # Single-pass AI insights (populated directly from single LLM call)
                 extracted_insights = raw_data.get("ai_insights")
@@ -1161,8 +1159,7 @@ def match_all_candidates(session_id: str, job_id: str):
             "missing_skills": missing_list,
             "matched_count": matched
         }
-        if min_match_score > 0 and score < min_match_score:
-            cand.status = "rejected"
+        # Phase 3A human-control policy: match_score is advisory only — never auto-reject.
         
         cand.save()
         processed_count += 1
@@ -1175,88 +1172,37 @@ def match_all_candidates(session_id: str, job_id: str):
 
 @celery_app.task(name="release_round_results")
 def release_round_results(application_id: str, notify_status: str):
-    from api.models import JobApplication, Notification
-    from api.services.email_service import send_status_update_to_seeker
+    """
+    Phase 3C.8: Legacy automated result release task is intentionally disabled.
+    Retained solely as a registered Celery task symbol so any previously queued
+    broker messages return cleanly without mutating application state, exposing
+    AI match scores, creating unapproved notifications, or bypassing Phase 3B
+    recruiter release approval.
+    """
     import logging
+
     logger = logging.getLogger(__name__)
+    logger.warning(
+        "release_round_results skipped for application_id=%s: legacy automated release is disabled "
+        "(explicit Phase 3B recruiter approval required).",
+        application_id,
+    )
+    return {
+        "skipped": True,
+        "reason": "legacy_release_round_results_disabled",
+    }
 
-    try:
-        app = JobApplication.objects.filter(id=application_id).select_related('seeker', 'session').first()
-        if not app:
-            logger.warning(f"release_round_results: Application {application_id} not found")
-            return
 
-        # Update application status
-        app.status = notify_status
-        app.save(update_fields=['status'])
+@celery_app.task(name="cleanup_expired_proctoring_data")
+def cleanup_expired_proctoring_data(dry_run: bool = False):
+    """Idempotent task removing expired location data and anonymizing expired consent metadata."""
+    from api.services.proctoring_retention import purge_expired_proctoring_location_data
 
-        company_name = app.session.company.name if app.session and app.session.company else (app.session.name if app.session else "Between Partner")
-        
-        # Calculate unified match score & active round details
-        match_val = None
-        current_round_name = None
-        test_link = None
-        try:
-            from api.views.seeker_jobs import _compute_match_score
-            match_val = _compute_match_score(app.seeker.skills if (app.seeker and app.seeker.skills) else [], [], str(app.session.id) if app.session else "", app.seeker, app.session)
-        except Exception:
-            pass
+    return purge_expired_proctoring_location_data(
+        dry_run=bool(dry_run),
+        actor_email="celery_retention_task",
+    )
 
-        prior_round_name = None
-        try:
-            from api.models import SessionRound, ApplicantRoundAttempt
-            if app.candidate:
-                curr_idx = app.candidate.current_round_index
-                sr = SessionRound.objects.filter(session=app.session, round_number=curr_idx).first()
-                if sr:
-                    current_round_name = sr.name
-                
-                prior_sr = SessionRound.objects.filter(session=app.session, round_number=max(1, curr_idx - 1)).first()
-                if prior_sr:
-                    prior_round_name = prior_sr.name
-
-                attempt = ApplicantRoundAttempt.objects.filter(candidate=app.candidate, round__round_number=curr_idx).first()
-                if attempt and attempt.access_token:
-                    test_link = f"/test/entry?token={attempt.access_token}"
-        except Exception:
-            pass
-
-        match_score_str = f"{match_val}%" if match_val else "N/A"
-        notif_link = test_link if test_link else f"/jobs/applications?app_id={app.id}"
-
-        if notify_status == 'shortlisted':
-            notif_title = f"Shortlisted for {current_round_name or 'Next Round'} — {app.session.job_title}"
-            notif_msg = f"Congratulations! Your application for {app.session.job_title} at {company_name} [{match_score_str} Match] has been shortlisted on {prior_round_name or 'the previous round'}. You have advanced to the next round: {current_round_name or 'Next Round'}."
-        else:
-            notif_title = f"{notify_status.title()}: {app.session.job_title} at {company_name}"
-            round_note = f" ({current_round_name})" if current_round_name else ""
-            notif_msg = f"Your application for {app.session.job_title} at {company_name} [{match_score_str} Match] has been updated to {notify_status.title()}{round_note}. Click to view details."
-
-        # Create rich in-app notification
-        Notification.objects.create(
-            seeker=app.seeker,
-            type='status_updated',
-            title=notif_title,
-            message=notif_msg,
-            link=notif_link,
-        )
-
-        # Send rich email with full details
-        send_status_update_to_seeker(
-            seeker_email=app.seeker.email,
-            seeker_name=app.seeker.full_name,
-            job_title=app.session.job_title,
-            company_name=company_name,
-            new_status=notify_status,
-            match_score=match_val,
-            current_round_name=current_round_name,
-            previous_round_name=prior_round_name if notify_status == 'shortlisted' else None,
-            location=(app.session.criteria.get("location") if (app.session and isinstance(app.session.criteria, dict) and app.session.criteria.get("location")) else None),
-            test_link=test_link,
-        )
-        logger.info(f"release_round_results: Released status {notify_status} for app {application_id}")
-    except Exception as e:
-        logger.error(f"release_round_results failed: {e}")
 
 # Celery app alias
 app = celery_app

@@ -26,13 +26,17 @@ export default function MCQRound() {
       return;
     }
 
-    Promise.all([
-      testAPI.validateToken(token),
-      testAPI.getMcqQuestions()
-    ])
-      .then(([ctxRes, qRes]) => {
+    testAPI.validateToken(token)
+      .then((ctxRes) => {
+        if (ctxRes?.prerequisites_satisfied === false) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return null;
+        }
         setContext(ctxRes);
-        
+        return testAPI.getMcqQuestions();
+      })
+      .then((qRes) => {
+        if (!qRes) return;
         // Shuffle options dynamically for each question
         const shuffledQuestions = qRes.map((q) => {
           const originalOptions = q.options || {};
@@ -54,6 +58,10 @@ export default function MCQRound() {
         setLoading(false);
       })
       .catch((err) => {
+        if (String(err?.message || "").toLowerCase().includes("proctoring")) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return;
+        }
         setError(err.message || "Failed to load MCQ assessment.");
         setLoading(false);
       });
@@ -83,19 +91,11 @@ export default function MCQRound() {
 
     try {
       await testAPI.submitMcq(answers);
-      toast.success("MCQ answers submitted successfully!");
-      // Proceed to the next round if available
-      const currentRoundNum = context.round_number;
-      const nextRound = context.sibling_rounds?.find((r) => r.round_number === currentRoundNum + 1 || (r.status === "pending" && r.round_type !== "mcq"));
-      if (nextRound && nextRound.token) {
-        navigate(`/test/${nextRound.round_type}?token=${nextRound.token}`);
+      toast.success("Submission received and pending human review.");
+      if (context?.application_id) {
+        navigate(`/jobs/applications?app_id=${encodeURIComponent(context.application_id)}`);
       } else {
-        // Complete the test suite
-        if (context?.application_id) {
-          navigate(`/jobs/applications?app_id=${context.application_id}`);
-        } else {
-          navigate("/jobs/applications");
-        }
+        navigate("/jobs/applications");
       }
     } catch (err) {
       toast.error(err.message || "Failed to submit answers.");
