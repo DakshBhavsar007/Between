@@ -573,20 +573,28 @@ def manual_verify_coding_attempt(
 
     with transaction.atomic():
         attempt = _load_locked_attempt(attempt_id, session_id=session_id)
+        if attempt.candidate.deleted_at is not None:
+            raise ResultReleaseError("Candidate record has been deleted.", 404, "candidate_deleted")
         if attempt.round.round_type != "coding":
             raise ResultReleaseError("Manual coding verification applies only to coding rounds.", 400, "wrong_round_type")
         if attempt.status not in ("submitted", "completed", "evaluated"):
             raise ResultReleaseError("Coding attempt has not been submitted yet.", 409, "not_submitted")
         meta = get_release_meta(attempt)
         prev_state = compute_release_state(attempt)
-        if meta.get("release_state") == "released":
-            raise ResultReleaseError("Result has already been released and cannot be modified.", 409, "already_released")
+        if meta.get("release_state") in ("pending_release", "released") or prev_state in ("pending_release", "released"):
+            raise ResultReleaseError(
+                "Result is pending release or already released and cannot be modified.",
+                409,
+                "release_locked",
+            )
+        raw_subs = attempt.coding_submissions if isinstance(attempt.coding_submissions, list) else []
+        valid_subs = [sub for sub in raw_subs if isinstance(sub, dict)]
+        if not valid_subs:
+            raise ResultReleaseError("No coding submissions exist to verify.", 409, "empty_submissions")
 
         now = timezone.now()
         updated_subs = []
-        for sub in (attempt.coding_submissions if isinstance(attempt.coding_submissions, list) else []):
-            if not isinstance(sub, dict):
-                continue
+        for sub in valid_subs:
             item = dict(sub)
             item["verified"] = True
             item["verification_status"] = "manually_verified"

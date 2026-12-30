@@ -560,3 +560,71 @@ class Phase3EClosureTests(unittest.TestCase):
         ok_proc = _load({"JWT_SECRET": "a" * 32, "ALLOWED_HOSTS": "api.between.indevs.in"})
         self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
         self.assertIn("OK ['api.between.indevs.in'] True True HTTP_X_FORWARDED_PROTO", ok_proc.stdout)
+
+    # ── Phase 3F Task 4: manual_verify_coding_attempt hardening ──────────────
+
+    def test_manual_verify_coding_rejects_locked_states_deleted_and_empty(self):
+        # 1. Empty coding_submissions rejected (409, empty_submissions)
+        att_empty, _raw_e, _ = issue_round_invitation(self.candidate, self.round_coding)
+        att_empty.status = "submitted"
+        att_empty.submitted_at = timezone.now()
+        att_empty.locked_at = timezone.now()
+        att_empty.coding_submissions = []
+        att_empty.save()
+        with self.assertRaises(ResultReleaseError) as ctx_empty:
+            manual_verify_coding_attempt(
+                str(att_empty.id), "hm@between.example", "hiring_manager", score=70, note="Empty check", confirmed=True
+            )
+        self.assertEqual(ctx_empty.exception.status_code, 409)
+        self.assertEqual(ctx_empty.exception.code, "empty_submissions")
+        att_empty.refresh_from_db()
+        self.assertIsNone(att_empty.coding_score)
+
+        # 2. pending_release rejected (409, release_locked)
+        att_empty.coding_submissions = [{"slug": self.problem.slug, "language": "python", "code": "def solve(x): return x"}]
+        att_empty.status = "evaluated"
+        att_empty.autosaved_payload = {"_result_release": {"release_state": "pending_release"}}
+        att_empty.save()
+        with self.assertRaises(ResultReleaseError) as ctx_pr:
+            manual_verify_coding_attempt(
+                str(att_empty.id), "hm@between.example", "hiring_manager", score=80, note="Edit attempt", confirmed=True
+            )
+        self.assertEqual(ctx_pr.exception.status_code, 409)
+        self.assertEqual(ctx_pr.exception.code, "release_locked")
+        att_empty.refresh_from_db()
+        self.assertIsNone(att_empty.coding_score)
+
+        # 3. released rejected (409, release_locked)
+        att_empty.autosaved_payload = {"_result_release": {"release_state": "released"}}
+        att_empty.save(update_fields=["autosaved_payload"])
+        with self.assertRaises(ResultReleaseError) as ctx_rel:
+            manual_verify_coding_attempt(
+                str(att_empty.id), "hm@between.example", "hiring_manager", score=90, note="Post release edit", confirmed=True
+            )
+        self.assertEqual(ctx_rel.exception.status_code, 409)
+        self.assertEqual(ctx_rel.exception.code, "release_locked")
+        att_empty.refresh_from_db()
+        self.assertIsNone(att_empty.coding_score)
+
+        # 4. Deleted candidate rejected (404, candidate_deleted)
+        del_cand = Candidate.objects.create(
+            session=self.session,
+            name="Deleted Dev",
+            email=f"p3f-del-{uuid.uuid4().hex[:6]}@example.com",
+            normalized_email=f"p3f-del-{uuid.uuid4().hex[:6]}@example.com",
+            deleted_at=timezone.now(),
+        )
+        att_del, _raw_d, _ = issue_round_invitation(del_cand, self.round_coding)
+        att_del.status = "submitted"
+        att_del.submitted_at = timezone.now()
+        att_del.locked_at = timezone.now()
+        att_del.coding_submissions = [{"slug": self.problem.slug, "language": "python", "code": "def solve(x): return x"}]
+        att_del.save()
+        with self.assertRaises(ResultReleaseError) as ctx_del:
+            manual_verify_coding_attempt(
+                str(att_del.id), "hm@between.example", "hiring_manager", score=75, note="Deleted check", confirmed=True
+            )
+        self.assertEqual(ctx_del.exception.status_code, 404)
+        self.assertEqual(ctx_del.exception.code, "candidate_deleted")
+        att_del.refresh_from_db()
+        self.assertIsNone(att_del.coding_score)
