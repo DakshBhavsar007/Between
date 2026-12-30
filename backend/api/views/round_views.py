@@ -197,7 +197,7 @@ def recommend_rounds(request, session_id):
             job_description = data.get("job_description", "")
         except Exception:
             return JsonResponse(error_response("Invalid JSON"), status=400)
-        
+
         agent = RoundRecommendationAgent()
         recommendation = agent.recommend(job_title, job_description)
         return JsonResponse(success_response(recommendation))
@@ -369,7 +369,7 @@ def _fallback_coding_problems(job_title):
 
 def auto_progress_candidate(candidate, session, round_score, attempt=None):
     """
-    PHASE 3A HUMAN-CONTROL SAFEGUARD:
+    PHASE 3A / 3G HUMAN-CONTROL SAFEGUARD:
     Automatic score-based hiring, rejection, round progression, status mutation,
     and next-round token creation are DISABLED.
 
@@ -393,9 +393,15 @@ def create_session_rounds(request, session_id):
     """
     POST /api/v1/sessions/<session_id>/rounds
     Saves rounds configured by company and generates test attempt tokens.
+    Refuses destructive replacement (409) when attempts already exist.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
+
+    try:
+        uuid.UUID(str(session_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid session ID"), status=400)
 
     session = Session.objects.filter(id=session_id).first()
     if not session:
@@ -660,6 +666,7 @@ def get_applicant_results(request, session_id):
                 "interview_summary": a.interview_summary,
                 "interview_recommendation": a.interview_recommendation,
                 "interview_hiring_likelihood": a.interview_hiring_likelihood,
+                "attempt_id": str(a.id),
                 "proctoring_flags": a.proctoring_flags,
                 "proctoring_score": a.proctoring_score,
                 "token_prefix": a.token_prefix or "",
@@ -829,6 +836,8 @@ def get_mcq_questions(request):
     attempt = request.attempt
     sr = request.round
 
+    if sr.round_type != "mcq":
+        return JsonResponse(error_response("This endpoint is only valid for MCQ rounds."), status=403)
     if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
         return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
     deadline_err = _check_attempt_deadline(attempt, sr)
@@ -890,20 +899,21 @@ def get_mcq_questions(request):
 def submit_mcq(request):
     """
     POST /api/v1/test/submit-mcq
-    Submits and auto-scores MCQ answers.
+    Submits and auto-scores MCQ answers server-side for recruiter review.
+    Never auto-advances/rejects/hires, never emails unreleased scores, and
+    never returns scores to candidates.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
     if attempt.round.round_type != "mcq":
-        return JsonResponse(error_response("This endpoint is only valid for MCQ rounds."), status=400)
+        return JsonResponse(error_response("This endpoint is only valid for MCQ rounds."), status=403)
     try:
         data = json.loads(request.body)
         answers = data.get("answers", {})  # e.g. {"uuid": "A"}
     except Exception:
         return JsonResponse(error_response("Invalid JSON"), status=400)
-
     if not isinstance(data, dict) or not isinstance(answers, dict):
         return JsonResponse(error_response("answers must be an object"), status=400)
 
@@ -951,7 +961,7 @@ def submit_mcq(request):
             if isinstance(submitted_option, str) and submitted_option.strip().upper() == q.correct_option.strip().upper():
                 correct_count += 1
 
-        score = round((correct_count / total_count) * 100, 2) if total_count > 0 else 0
+        score = round((correct_count / total_count) * 100, 2) if total_count > 0 else 0.0
         now = timezone.now()
 
         saved_meta = dict(locked.autosaved_payload) if isinstance(locked.autosaved_payload, dict) else {}
@@ -969,16 +979,16 @@ def submit_mcq(request):
         locked.save()
         attempt = locked
 
-    # Phase 3A human-control safeguard: advisory only — never auto-reject, auto-hire, or change pipeline_stage.
+    # Phase 3A / 3G human-control safeguard: advisory only — never auto-reject, auto-hire, or change pipeline_stage.
     advisory = build_advisory_result_note(score, attempt.round.passing_score)
 
     # Phase 3C.4: Neutral in-app notification on fresh submission only (zero score/summary).
     _emit_assessment_submitted_notification(attempt)
 
-    # R1: Notify recruiter that candidate submitted this round
+    # R1: Notify recruiter only (never send unreleased score email to candidate)
     try:
-        cand = attempt.candidate
-        sess = attempt.round.session
+        cand = locked.candidate
+        sess = locked.round.session
         company = sess.company
         if company and company.email:
             send_round_completed_to_recruiter(
@@ -986,8 +996,8 @@ def submit_mcq(request):
                 company_name=company.name,
                 candidate_name=cand.name,
                 job_title=sess.job_title,
-                round_name=attempt.round.name,
-                round_type=attempt.round.round_type or 'mcq',
+                round_name=locked.round.name,
+                round_type=locked.round.round_type or "mcq",
                 score=score,
                 session_id=str(sess.id),
             )
@@ -1023,6 +1033,8 @@ def get_coding_problems(request):
     attempt = request.attempt
     sr = request.round
 
+    if sr.round_type != "coding":
+        return JsonResponse(error_response("This endpoint is only valid for coding rounds."), status=403)
     if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
         return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
     deadline_err = _check_attempt_deadline(attempt, sr)
@@ -1196,8 +1208,11 @@ def run_code(request):
         SANDBOX_UNAVAILABLE_MSG,
         SandboxRateLimitError,
         SandboxUnavailableError,
+        _is_external_execution_enabled,
         execute_in_piston,
     )
+    if not _is_external_execution_enabled():
+        return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
     try:
         all_passed, run_results, user_stdout, user_stderr, elapsed_seconds, peak_memory_kb = execute_in_piston(
             code=code,
@@ -1236,34 +1251,29 @@ def run_code(request):
 def submit_coding(request):
     """
     POST /api/v1/test/submit-coding
-    Final submission of coding answers.
+    Saves candidate coding submissions for manual recruiter review.
+    Never trusts client-supplied all_passed/score, never auto-grades or
+    assigns 0/fail when execution is disabled, never auto-advances/rejects,
+    and never emails unreleased scores to candidates.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
     attempt = request.attempt
     if attempt.round.round_type != "coding":
-        return JsonResponse(error_response("This endpoint is only valid for coding rounds."), status=400)
+        return JsonResponse(error_response("This endpoint is only valid for coding rounds."), status=403)
     try:
         data = json.loads(request.body)
+        submissions = data.get("submissions", [])
     except Exception:
         return JsonResponse(error_response("Invalid JSON"), status=400)
-
-    if not isinstance(data, dict):
-        return JsonResponse(error_response("Invalid request payload"), status=400)
-
-    submissions = data.get("submissions", [])  # [{"slug": "...", "code": "...", "language": "...", "results": [...]}]
-    if not isinstance(submissions, list):
+    if not isinstance(data, dict) or not isinstance(submissions, list):
         return JsonResponse(error_response("submissions must be a list"), status=400)
 
     idempotency_key = data.get("idempotency_key") or request.headers.get("Idempotency-Key")
     clean_idem = (str(idempotency_key).strip()[:128] if idempotency_key else "") or None
 
-    # Phase 3A / 3D coding integrity safeguard:
-    # - Do NOT re-execute untrusted candidate code (public Piston/Wandbox are non-trusted
-    #   preview providers; local exec/node fallbacks are disabled).
-    # - Do NOT trust client-supplied all_passed, score, passed_count, recommendation,
-    #   verification_status, or verified flags as authoritative grading evidence.
+    # Phase 3A / 3D / 3G coding integrity safeguard: never trust client pass/score flags.
     sanitized_submissions = []
     client_reported_passed = 0
     for sub in submissions:
@@ -1293,13 +1303,15 @@ def submit_coding(request):
         if state == "replay":
             saved_meta = locked.autosaved_payload if isinstance(locked.autosaved_payload, dict) else {}
             return JsonResponse(success_response({
-                "score": None,
+                "submitted": True,
+                "status": "submitted",
                 "authoritative_pass": None,
                 "verified": False,
                 "verification_status": "pending_verification",
                 "client_reported_passed_count": saved_meta.get("_coding_client_reported_passed", 0),
                 "total_problems": len(locked.coding_submissions or []),
                 "idempotent_replay": True,
+                "message": "Your coding submission has been saved for manual review.",
                 "advisory": build_advisory_result_note(None, locked.round.passing_score),
             }))
         if state == "conflict":
@@ -1333,8 +1345,8 @@ def submit_coding(request):
 
     # R1: Notify recruiter that candidate submitted coding round (no authoritative score yet)
     try:
-        cand = attempt.candidate
-        sess = attempt.round.session
+        cand = locked.candidate
+        sess = locked.round.session
         company = sess.company
         if company and company.email:
             send_round_completed_to_recruiter(
@@ -1342,8 +1354,8 @@ def submit_coding(request):
                 company_name=company.name,
                 candidate_name=cand.name,
                 job_title=sess.job_title,
-                round_name=attempt.round.name,
-                round_type=attempt.round.round_type or 'coding',
+                round_name=locked.round.name,
+                round_type=locked.round.round_type or "coding",
                 score=None,
                 session_id=str(sess.id),
             )
@@ -1351,13 +1363,15 @@ def submit_coding(request):
         logger.warning("R1 Coding recruiter email failed (%s)", type(r1_err).__name__)
 
     return JsonResponse(success_response({
-        "score": None,
+        "submitted": True,
+        "status": "submitted",
         "authoritative_pass": None,
         "verified": False,
         "verification_status": "pending_verification",
         "client_reported_passed_count": client_reported_passed,
         "total_problems": total_problems,
         "idempotent_replay": False,
+        "message": "Your coding submission has been saved for manual review.",
         "advisory": advisory,
     }))
 
@@ -1373,6 +1387,8 @@ def get_interview_questions(request):
     attempt = request.attempt
     sr = request.round
 
+    if sr.round_type != "interview":
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=403)
     if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
         return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
     deadline_err = _check_attempt_deadline(attempt, sr)
@@ -1432,7 +1448,9 @@ def get_interview_questions(request):
 def submit_interview_answer(request):
     """
     POST /api/v1/test/submit-interview-answer
-    Submits a single transcribed answer and evaluates it in real-time.
+    Submits a single transcribed answer and evaluates it server-side.
+    Enforces round_type, row lock, submitted check, and HEAD time limit
+    (started_at + time_limit_minutes). Never returns evaluation scores.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -1463,9 +1481,21 @@ def submit_interview_answer(request):
     if not isinstance(audio_path, str):
         audio_path = ""
 
-    questions = sr.interview_questions
+    questions = sr.interview_questions or []
     if q_idx < 0 or q_idx >= len(questions):
         return JsonResponse(error_response("Invalid question index"), status=400)
+
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("round", "round__session").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        if locked.started_at is not None and time_limit > 0:
+            if timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+                return JsonResponse(
+                    {"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."},
+                    status=403,
+                )
 
     question_obj = questions[q_idx]
     expected_keywords = question_obj.get("expected_keywords", [])
@@ -1491,6 +1521,7 @@ def submit_interview_answer(request):
                 existing_idx = i
                 break
 
+        now_iso = timezone.now().isoformat()
         answer_record = {
             "question_index": q_idx,
             "q": question_obj.get("q"),
@@ -1502,8 +1533,8 @@ def submit_interview_answer(request):
             "keywords_hit": eval_res.get("keywords_hit", []),
             "keywords_missed": eval_res.get("keywords_missed", []),
             "feedback": eval_res.get("feedback"),
-            "asked_at": timezone.now().isoformat(),
-            "answered_at": timezone.now().isoformat()
+            "asked_at": now_iso,
+            "answered_at": now_iso,
         }
 
         if existing_idx is not None:
@@ -1529,7 +1560,8 @@ def submit_interview_answer(request):
 def finalize_interview(request):
     """
     POST /api/v1/test/finalize-interview
-    Finalizes the interview, generating overall summary.
+    Finalizes the interview, storing evaluation data server-side for recruiters
+    while returning a neutral response to the candidate.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -1537,7 +1569,7 @@ def finalize_interview(request):
     attempt = request.attempt
     sr = request.round
     if sr.round_type != "interview":
-        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=400)
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=403)
     try:
         data = json.loads(request.body or "{}")
     except Exception:
@@ -1549,15 +1581,13 @@ def finalize_interview(request):
     transcript = attempt.interview_transcript or []
     payload_digest = compute_submission_digest({"type": "interview", "transcript": transcript})
 
-    # Pre-check lock / replay BEFORE invoking external InterviewAgent LLM.
+    # Pre-check lock / replay / deadline BEFORE invoking external InterviewAgent LLM.
     with transaction.atomic():
         locked = ApplicantRoundAttempt.objects.select_for_update().select_related(
             "candidate", "round", "round__session", "round__session__company"
         ).get(id=attempt.id)
         state, conflict_msg = check_locked_or_idempotent(locked, clean_idem, payload_digest)
         if state == "replay":
-            # Phase 3B AI Interview Confidentiality: never return score, LLM summary,
-            # recommendation, or hiring likelihood on candidate-facing replay responses.
             return JsonResponse(success_response({
                 "status": "submitted",
                 "submitted": True,
@@ -1623,8 +1653,6 @@ def finalize_interview(request):
         locked.save()
         attempt = locked
 
-    # Phase 3B AI Interview Confidentiality: internal evaluation stays strictly in DB for
-    # authorized recruiters; candidates receive only submission confirmation until release.
     cand = attempt.candidate
     candidate_confirmation = {
         "status": "submitted",
@@ -1639,12 +1667,12 @@ def finalize_interview(request):
         },
     }
 
-    # Phase 3C.4: Neutral in-app notification on fresh submission only (zero score/summary).
     _emit_assessment_submitted_notification(attempt)
 
     # R1: Notify recruiter that candidate submitted the interview round
     try:
-        sess = attempt.round.session
+        cand = locked.candidate
+        sess = locked.round.session
         company = sess.company
         if company and company.email:
             send_round_completed_to_recruiter(
@@ -1652,9 +1680,9 @@ def finalize_interview(request):
                 company_name=company.name,
                 candidate_name=cand.name,
                 job_title=sess.job_title,
-                round_name=attempt.round.name,
-                round_type=attempt.round.round_type or 'interview',
-                score=None,  # interview score requires manual review
+                round_name=locked.round.name,
+                round_type=locked.round.round_type or "interview",
+                score=None,
                 session_id=str(sess.id),
             )
     except Exception as r1_err:
@@ -1677,7 +1705,7 @@ def transcribe_audio(request):
     attempt = request.attempt
     sr = request.round
     if sr.round_type != "interview":
-        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=400)
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds."), status=403)
     if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
         return JsonResponse(error_response("This attempt has already been submitted."), status=409)
     deadline_err = _check_attempt_deadline(attempt, sr)
@@ -1690,24 +1718,19 @@ def transcribe_audio(request):
 
     groq_key = os.environ.get("GROQ_API_KEY")
     if not groq_key:
-        return JsonResponse(error_response("Groq API key not configured"), status=500)
+        return JsonResponse(error_response("Transcription service unavailable."), status=500)
 
     try:
         client = OpenAI(
             api_key=groq_key,
             base_url="https://api.groq.com/openai/v1"
         )
-        
-        # Read the file data
         file_bytes = audio_file.read()
         file_name = audio_file.name or "audio.webm"
-
-        # Call Groq Whisper API
         transcription = client.audio.transcriptions.create(
             file=(file_name, file_bytes, "audio/webm"),
             model="whisper-large-v3-turbo"
         )
-        
         return JsonResponse(success_response({"text": transcription.text}))
     except Exception as e:
         logger.error("Audio transcription failed (%s)", type(e).__name__)
@@ -1790,7 +1813,7 @@ def upload_question_paper(request):
         if ext not in ["pdf", "docx", "doc", "txt"]:
             return JsonResponse(error_response("Only PDF, DOCX, and TXT files are supported"), status=400)
 
-        session_id = request.POST.get("session_id", None)
+        session_id = (request.POST.get("session_id") or "").strip() or None
         if session_id:
             try:
                 sess_uuid = uuid.UUID(str(session_id))
@@ -1861,11 +1884,11 @@ def upload_question_paper(request):
 def mock_submit(request):
     """
     POST /api/v1/test/mock-submit
-    Phase 3A.2 Integrity Hardening:
+    Phase 3A.2 / 3G Integrity Hardening:
     - Never trusts client-supplied score, percentage, passing, or recommendation fields.
     - Derives score server-side ONLY when MCQ answers and served questions exist.
     - Otherwise persists result as explicitly unverified with score columns left None.
-    - Enforces transactional row lock, locked_at protection, and idempotency keys.
+    - Enforces transactional row lock, locked_at protection, deadline, and idempotency keys.
     - Never exposes unreleased scores in the candidate-facing response.
     """
     if request.method != "POST":
@@ -1962,7 +1985,6 @@ def mock_submit(request):
             verified = True
             verification_status = "server_scored_unreleased"
         else:
-            # Never store forged client scores, recommendations, or pass/fail verdicts.
             locked.overall_score = None
             locked.mcq_score = None
             locked.coding_score = None
@@ -1998,11 +2020,11 @@ def mock_submit(request):
 def mock_switch_round(request):
     """
     POST /api/v1/test/mock-switch-round
-    Phase 3A.1 Security Containment:
-    - Requires a valid recruitment assessment token (@require_test_token).
-    - Never trusts client-supplied candidate_id, attempt_id, session_id, or mock flags.
-    - Never resets or unlocks real recruitment attempts, and never clears locked_at.
-    - Practice tests must use the authenticated /api/v1/seeker/mock-interview/* endpoints.
+    Phase 3A.1 / 3G Security Containment:
+    - Requires a valid recruitment assessment token (@require_test_token -> 401 unauth).
+    - Rejects forged candidate_id, attempt_id, session_id (403).
+    - Preserves locked/submitted attempts (409).
+    - Always disabled (403) for open recruitment attempts.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -2016,7 +2038,6 @@ def mock_switch_round(request):
 
     attempt = request.attempt
 
-    # Reject forged/mismatched client-supplied ownership identifiers.
     supplied_candidate_id = data.get("candidate_id")
     supplied_attempt_id = data.get("attempt_id")
     supplied_session_id = data.get("session_id")
@@ -2123,7 +2144,10 @@ def seeker_mock_run_code(request):
             SANDBOX_UNAVAILABLE_MSG,
             SandboxRateLimitError,
             SandboxUnavailableError,
+            _is_external_execution_enabled,
         )
+        if not _is_external_execution_enabled():
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
         try:
             all_passed, run_results, user_stdout, user_stderr, elapsed, memory = execute_problem_code(
                 problem=problem,
@@ -2590,7 +2614,10 @@ def seeker_run_code(request):
             SANDBOX_UNAVAILABLE_MSG,
             SandboxRateLimitError,
             SandboxUnavailableError,
+            _is_external_execution_enabled,
         )
+        if not _is_external_execution_enabled():
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
         try:
             all_passed, run_results, user_stdout, user_stderr, elapsed_seconds, peak_memory_kb = execute_problem_code(
                 problem,

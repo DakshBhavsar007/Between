@@ -7,12 +7,11 @@ Provides integration with 2Factor's SMS OTP Gateway.
 import logging
 import os
 from urllib.parse import quote
-
 import httpx
 
 logger = logging.getLogger(__name__)
 
-# Load API key from environment
+# Optional module-level fallback; runtime helper reads os.getenv dynamically.
 TWOFACTOR_API_KEY = os.getenv("TWOFACTOR_API_KEY")
 
 _GENERIC_SMS_UNAVAILABLE = "SMS service unavailable"
@@ -20,30 +19,25 @@ _GENERIC_INVALID_CODE = "Invalid verification code"
 
 
 def mask_phone(phone: str) -> str:
-    """
-    Mask phone number for display privacy (e.g. ******8117).
-    Do not log raw or masked phone numbers in application logs.
-    """
-    cleaned = "".join(filter(str.isdigit, phone))
+    """Mask phone number for display privacy. Do not log raw or masked phone numbers."""
+    cleaned = "".join(filter(str.isdigit, str(phone or "")))
     if len(cleaned) > 4:
         return "*" * (len(cleaned) - 4) + cleaned[-4:]
-    return cleaned
+    return "****"
+
 
 
 def clean_phone_for_2factor(phone: str) -> str:
-    """
-    Format phone number as 91XXXXXXXXXX (without leading + or spaces)
-    """
-    cleaned = "".join(filter(str.isdigit, phone))
+    cleaned = "".join(filter(str.isdigit, str(phone or "")))
     if len(cleaned) == 10:
         cleaned = "91" + cleaned
     return cleaned
 
 
 def _get_configured_api_key() -> str:
-    if not isinstance(TWOFACTOR_API_KEY, str):
-        return ""
-    return TWOFACTOR_API_KEY.strip()
+    if isinstance(TWOFACTOR_API_KEY, str):
+        return TWOFACTOR_API_KEY.strip()
+    return (os.getenv("TWOFACTOR_API_KEY") or "").strip()
 
 
 def _is_safe_path_segment(value: str) -> bool:
@@ -56,21 +50,7 @@ def _is_safe_path_segment(value: str) -> bool:
 
 
 def send_otp(phone_number: str, method: str = "sms") -> dict:
-    """
-    Send OTP via 2Factor.in SMS Gateway using AUTOGEN (SMS) or VOICE (Call) route.
-
-    Parameters
-    ----------
-    phone_number : str
-        Recipient phone number
-    method : str, optional
-        The transmission method, either 'sms' or 'voice'. Defaults to 'sms'.
-
-    Returns
-    -------
-    dict
-        {"success": bool, "session_id": str, "error": str or None}
-    """
+    """Send OTP via 2Factor.in SMS Gateway using AUTOGEN (SMS) or VOICE (Call) route."""
     api_key = _get_configured_api_key()
     if not api_key:
         logger.warning("2Factor SMS service is not configured.")
@@ -145,21 +125,7 @@ def send_otp(phone_number: str, method: str = "sms") -> dict:
 
 
 def verify_otp(session_id: str, otp_code: str) -> dict:
-    """
-    Verify OTP using 2Factor VERIFY endpoint.
-
-    Parameters
-    ----------
-    session_id : str
-        The OTP session ID returned by send_otp
-    otp_code : str
-        The OTP code submitted by the user
-
-    Returns
-    -------
-    dict
-        {"success": bool, "error": str or None}
-    """
+    """Verify OTP using 2Factor VERIFY endpoint."""
     api_key = _get_configured_api_key()
     if not api_key:
         logger.warning("2Factor SMS service is not configured.")

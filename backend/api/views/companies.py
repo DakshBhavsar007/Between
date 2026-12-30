@@ -56,7 +56,6 @@ def _serialize_company(company, is_following=False, active_sessions=None, follow
     return {
         "id": str(company.id),
         "name": company.name,
-        "email": company.email,
         "industry": company.industry or "Technology",
         "hq_location": company.hq_location or "Remote",
         "about": company.about or "This company has not provided an overview yet.",

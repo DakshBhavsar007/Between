@@ -4,11 +4,12 @@ import redis
 import logging
 from datetime import datetime
 from functools import wraps
+from types import SimpleNamespace
 from django.http import JsonResponse
 from django.utils import timezone
 from jose import jwt, JWTError
 
-from api.models import Company, APIKey, DeveloperAccount, DeveloperAPIKey
+from api.models import Company, APIKey, DeveloperAccount, DeveloperAPIKey, EmbedToken
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +45,13 @@ if redis_url.startswith("rediss://") and "ssl_cert_reqs" not in redis_url:
 
 redis_client = redis.from_url(redis_url)
 
-def verify_api_key_helper(request):
+def verify_api_key_helper(request, allow_embed_widget=False):
     """
     Authenticates via X-API-Key header, query param, or Bearer JWT token.
     Stashes the validated company on request.company.
     Stashes the resolved api_key object on request.company._api_key_obj for rate limits.
+    Embed widget JWTs are rejected everywhere except when allow_embed_widget=True
+    (strictly POST /api/v1/parse with an active EmbedToken carrying 'upload').
     """
     # 1. API Key from header or query param
     x_api_key = request.headers.get("X-API-Key", "")
@@ -61,7 +64,7 @@ def verify_api_key_helper(request):
             api_key_obj = APIKey.objects.filter(public_key=x_api_key, is_active=True).first()
         if api_key_obj:
             company = Company.objects.filter(id=api_key_obj.company_id, is_active=True).first()
-            if company:
+            if company and not getattr(company, "is_banned", False):
                 api_key_obj.last_used_at = timezone.now()
                 api_key_obj.save(update_fields=['last_used_at'])
                 company._api_key_obj = api_key_obj
@@ -74,18 +77,19 @@ def verify_api_key_helper(request):
             dev_key_obj = DeveloperAPIKey.objects.filter(public_key=x_api_key, is_active=True).first()
         if dev_key_obj:
             dev_acc = dev_key_obj.developer
-            company, created = Company.objects.get_or_create(
-                email=dev_acc.email,
-                defaults={
-                    "name": dev_acc.company_name,
-                    "password_hash": dev_acc.password_hash,
-                    "tier": dev_acc.tier,
-                    "is_active": True
-                }
-            )
-            if not created and company.tier != dev_acc.tier:
-                company.tier = dev_acc.tier
-                company.save(update_fields=['tier'])
+            if getattr(dev_acc, "is_banned", False):
+                return False
+            company = Company.objects.filter(email=dev_acc.email).first()
+            if not company:
+                company = Company.objects.create(
+                    email=dev_acc.email,
+                    name=dev_acc.company_name,
+                    password_hash=dev_acc.password_hash,
+                    tier=dev_acc.tier,
+                    is_active=True,
+                )
+            elif getattr(company, "is_banned", False):
+                return False
             dev_key_obj.last_used_at = timezone.now()
             dev_key_obj.save(update_fields=['last_used_at'])
             company._api_key_obj = dev_key_obj
@@ -113,7 +117,7 @@ def verify_api_key_helper(request):
             company_id = payload.get("company_id")
             if company_id:
                 company = Company.objects.filter(id=company_id, is_active=True).first()
-                if company:
+                if company and not getattr(company, "is_banned", False):
                     # Try to find default api key for rate-limit tracking
                     api_key_obj = APIKey.objects.filter(company_id=company.id, is_active=True).first()
                     company._api_key_obj = api_key_obj
@@ -121,21 +125,67 @@ def verify_api_key_helper(request):
                     return True
 
             developer_id = payload.get("developer_id")
-            if developer_id:
+            if developer_id and payload.get("scope") == "embed_widget":
+                if not allow_embed_widget:
+                    return False
+                if request.method != "POST" or request.path.rstrip("/") != "/api/v1/parse":
+                    return False
+                embed_token_id = payload.get("embed_token_id")
+                if not embed_token_id:
+                    return False
+                embed_tok = EmbedToken.objects.filter(
+                    id=embed_token_id,
+                    developer_id=developer_id,
+                    is_active=True,
+                ).first()
+                if not embed_tok:
+                    return False
+                if embed_tok.expires_at and embed_tok.expires_at <= timezone.now():
+                    return False
+                perms = embed_tok.permissions if isinstance(embed_tok.permissions, list) else []
+                if "upload" not in perms:
+                    request._embed_denied_error = "Embed token does not have upload permission."
+                    return False
                 dev_acc = DeveloperAccount.objects.filter(id=developer_id).first()
-                if dev_acc:
-                    company, created = Company.objects.get_or_create(
-                        email=dev_acc.email,
-                        defaults={
-                            "name": dev_acc.company_name,
-                            "password_hash": dev_acc.password_hash,
-                            "tier": dev_acc.tier,
-                            "is_active": True
-                        }
+                if not dev_acc or getattr(dev_acc, "is_banned", False):
+                    return False
+                dev_key_obj = DeveloperAPIKey.objects.filter(
+                    developer_id=dev_acc.id, environment="production", is_active=True
+                ).first()
+                if not dev_key_obj:
+                    dev_key_obj = DeveloperAPIKey.objects.filter(
+                        developer_id=dev_acc.id, is_active=True
+                    ).first()
+                if not dev_key_obj:
+                    dev_key_obj = SimpleNamespace(
+                        secret_key=f"embed:{embed_tok.id}",
+                        environment="production",
                     )
-                    if not created and company.tier != dev_acc.tier:
-                        company.tier = dev_acc.tier
-                        company.save(update_fields=['tier'])
+                request.company = SimpleNamespace(
+                    id=None,
+                    name=dev_acc.company_name,
+                    email=dev_acc.email,
+                    tier=dev_acc.tier,
+                    is_banned=False,
+                    _api_key_obj=dev_key_obj,
+                )
+                request._embed_token = embed_tok
+                return True
+
+            if developer_id and payload.get("scope") != "embed_widget":
+                dev_acc = DeveloperAccount.objects.filter(id=developer_id).first()
+                if dev_acc and not getattr(dev_acc, "is_banned", False):
+                    company = Company.objects.filter(email=dev_acc.email).first()
+                    if not company:
+                        company = Company.objects.create(
+                            email=dev_acc.email,
+                            name=dev_acc.company_name,
+                            password_hash=dev_acc.password_hash,
+                            tier=dev_acc.tier,
+                            is_active=True,
+                        )
+                    elif getattr(company, "is_banned", False):
+                        return False
                     
                     # Try to find an active developer key for rate-limit tracking (prioritize production)
                     dev_key_obj = DeveloperAPIKey.objects.filter(developer_id=dev_acc.id, environment="production", is_active=True).first()
@@ -161,6 +211,39 @@ def require_api_key(view_func):
                 "data": None,
                 "error": "Invalid or missing authentication"
             }, status=401)
+        if getattr(request.company, "is_banned", False):
+            return JsonResponse({
+                "success": False,
+                "data": None,
+                "error": "You are banned by admin. Please contact support."
+            }, status=403)
+        return view_func(request, *args, **kwargs)
+    return _wrapped_view
+
+
+def require_embed_or_api_key(view_func):
+    """Allow standard API Key/JWT auth OR scoped embed_widget JWT strictly for POST /api/v1/parse."""
+    @wraps(view_func)
+    def _wrapped_view(request, *args, **kwargs):
+        if not verify_api_key_helper(request, allow_embed_widget=True):
+            denied = getattr(request, "_embed_denied_error", None)
+            if denied:
+                return JsonResponse({
+                    "success": False,
+                    "data": None,
+                    "error": denied,
+                }, status=403)
+            return JsonResponse({
+                "success": False,
+                "data": None,
+                "error": "Invalid or missing authentication"
+            }, status=401)
+        if getattr(request.company, "is_banned", False):
+            return JsonResponse({
+                "success": False,
+                "data": None,
+                "error": "You are banned by admin. Please contact support."
+            }, status=403)
         return view_func(request, *args, **kwargs)
     return _wrapped_view
 
@@ -282,6 +365,12 @@ def require_developer_jwt(view_func):
 
             try:
                 payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+                if payload.get("scope") == "embed_widget":
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Scoped embed tokens cannot access developer management endpoints."
+                    }, status=403)
                 developer_id = payload.get("developer_id")
                 if not developer_id:
                     return JsonResponse({
@@ -369,11 +458,11 @@ def check_rate_limit(action: str):
             if not api_key:
                 return view_func(request, *args, **kwargs)  # skip rate limit if no API key object stashed
 
+            tier = getattr(company, "tier", None) or "free"
             is_test_key = getattr(api_key, 'environment', '') == 'test'
             if is_test_key:
                 action_limit = 50
             else:
-                tier = company.tier or "free"
                 limits = TIER_LIMITS.get(tier, TIER_LIMITS["free"])
                 action_limit = limits.get(action, 0)
             
@@ -529,6 +618,15 @@ def require_admin_jwt(view_func):
             }, status=401)
             
         try:
+            try:
+                if redis_client.exists(f"blacklist:{token}"):
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Token has been blacklisted (logged out)"
+                    }, status=401)
+            except Exception:
+                pass
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
             if not payload.get("is_admin"):
                 return JsonResponse({

@@ -5,6 +5,7 @@ import logging
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from jose import jwt
 
@@ -170,9 +171,13 @@ def validate_embed_token(request):
         if not embed_token:
             return JsonResponse(error_response("Missing X-Embed-Token header or token parameter"), status=400)
 
-        token = EmbedToken.objects.filter(token=embed_token, is_active=True).first()
+        token = EmbedToken.objects.select_related("developer").filter(token=embed_token, is_active=True).first()
         if not token:
             return JsonResponse(error_response("Invalid or revoked embed token"), status=401)
+        if token.expires_at and token.expires_at <= timezone.now():
+            return JsonResponse(error_response("Embed token has expired"), status=401)
+        if getattr(token.developer, "is_banned", False):
+            return JsonResponse(error_response("Account is banned"), status=403)
 
         # Extract domain from origin/referer
         if origin:
@@ -181,16 +186,19 @@ def validate_embed_token(request):
         else:
             request_domain = ""
 
-        # Validate domain if domain restriction is set (allow *, localhost, 127.0.0.1, or exact host match)
-        allowed = (token.allowed_domain or "").lower()
+        # Exact host match; fail closed when Origin/Referer is missing on domain-restricted tokens.
+        allowed = (token.allowed_domain or "").strip().lower().rstrip(".")
         if allowed and allowed != "*":
-            if request_domain and request_domain not in ["localhost", "127.0.0.1"] and allowed not in request_domain:
+            allowed_host = (urlparse(allowed).hostname or allowed).strip().lower().rstrip(".")
+            req_host = (request_domain or "").strip().lower().rstrip(".")
+            if not req_host or req_host != allowed_host:
                 return JsonResponse(error_response("Domain not authorized for this embed token"), status=403)
 
-        # Generate short-lived JWT (1 hour) for widget iframe
+        # Generate short-lived SCOPED JWT (1 hour) — cannot access developer portal management routes
         payload = {
             "developer_id": str(token.developer_id),
             "embed_token_id": str(token.id),
+            "scope": "embed_widget",
             "permissions": token.permissions,
             "exp": datetime.utcnow() + timedelta(hours=1)
         }

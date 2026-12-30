@@ -381,8 +381,12 @@ class Phase3C9SecurityAndWorkflowTests(unittest.TestCase):
         self.assertIn("<p>", rendered)
         self.assertIn("<strong>5 minutes</strong>", rendered)
 
-        # Also exercise send_email_otp view end-to-end (cache + clean subject + escaped body)
+        # Also exercise send_email_otp view end-to-end (shared Redis store + clean subject + escaped body)
         mock_redis = _make_allow_redis_mock()
+        redis_store = {}
+        mock_redis.setex.side_effect = lambda k, _ttl, v: redis_store.__setitem__(k, v)
+        mock_redis.get.side_effect = lambda k: redis_store.get(k)
+        mock_redis.delete.side_effect = lambda k: redis_store.pop(k, None)
         req = self.factory.post(
             "/api/v1/verify/send-email-otp",
             data=json.dumps({"email": "verify_user@example.com", "role": "seeker", "is_signup": True}),
@@ -400,7 +404,7 @@ class Phase3C9SecurityAndWorkflowTests(unittest.TestCase):
         self.assertNotIn("\n", kw["subject"])
         self.assertIn("email verification", kw["html_body"])
         self._assert_no_double_escaping(kw["html_body"])
-        self.assertIsNotNone(cache.get("otp:seeker:verify_user@example.com"))
+        self.assertIsNotNone(redis_store.get("otp:seeker:verify_user@example.com"))
 
     # ── 3. CR/LF email subject injection ─────────────────────────────────────
 

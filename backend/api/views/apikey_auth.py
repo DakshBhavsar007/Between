@@ -12,7 +12,11 @@ from datetime import datetime, timezone
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
+import logging
+from api.decorators import require_recruiter_jwt
 from api.models import Company, APIKey
+
+logger = logging.getLogger(__name__)
 from auth.utils import (
     generate_api_key,
     verify_api_key as verify_api_key_bcrypt,
@@ -36,6 +40,7 @@ def _parse_json_object(request):
     return data, None
 
 @csrf_exempt
+@require_recruiter_jwt
 def generate_key_endpoint(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -43,18 +48,8 @@ def generate_key_endpoint(request):
         data, err_resp = _parse_json_object(request)
         if err_resp is not None:
             return err_resp
-        user_id = data.get("user_id")
-        label = data.get("label", "Default Key")
-        if not user_id:
-            return JsonResponse(error_response("user_id is required"), status=400)
-        try:
-            uuid.UUID(str(user_id))
-        except (ValueError, TypeError, AttributeError):
-            return JsonResponse(error_response("Invalid user_id format"), status=400)
-
-        user = Company.objects.filter(id=user_id).first()
-        if not user:
-            return JsonResponse(error_response("User not found"), status=404)
+        label = str(data.get("label") or "Default Key")[:100]
+        user = request.company
 
         raw_key, key_hash = generate_api_key()
 

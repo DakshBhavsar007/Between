@@ -428,7 +428,7 @@ class Phase3DAgent4ErrorsDebugTests(unittest.TestCase):
             ("google_auth.recruiter_auth_google", "api.views.google_auth.Company.objects.filter",
              lambda: self._call_google_db_err()),
             # ingest
-            ("ingest.get_job_status", "api.views.ingest.IngestJob.objects.filter",
+            ("ingest.get_job_status", "api.views.ingest.IngestJob.objects.select_related",
              lambda: ingest.get_job_status(self._get(f"/api/v1/ingest/status/{uuid.uuid4()}", api_key=self.api_key.secret_key), str(uuid.uuid4()))),
             # jobs
             ("jobs.list_public_jobs", "api.views.jobs.Session.objects.filter",
@@ -601,7 +601,7 @@ class Phase3DAgent4ErrorsDebugTests(unittest.TestCase):
         bad_bodies = [b"{bad", b"\xff\xfe", b"[]", b"42"]
         json_endpoints = [
             (admin_views.admin_login, "/api/v1/admin/auth/login", None, None),
-            (apikey_auth.generate_key_endpoint, "/api/v1/auth/generate-key", None, None),
+            (apikey_auth.generate_key_endpoint, "/api/v1/auth/generate-key", self.rec_token, None),
             (recruiter_auth.login, "/api/v1/auth/login", None, None),
             (seeker_auth.login, "/api/v1/seeker/auth/login", None, None),
             (dev_auth.login, "/api/developer/auth/login", None, None),
@@ -624,9 +624,15 @@ class Phase3DAgent4ErrorsDebugTests(unittest.TestCase):
                     self.assertEqual(resp.status_code, 400)
                     self.assertEqual(self._json(resp)["error"], "Invalid JSON body")
 
+        # Reconciled stricter policy (hotfix/security-head): generate_key_endpoint requires recruiter JWT
+        # and derives the company from request.company (ignores client-supplied user_id).
+        r_gk_unauth = apikey_auth.generate_key_endpoint(
+            self._post("/api/v1/auth/generate-key", {"user_id": "not-a-uuid"})
+        )
+        self._assert_no_leak(r_gk_unauth, 401, "apikey_auth.generate_key_endpoint.unauth")
+
         bad_uuid = "not-a-uuid"
         uuid_calls = [
-            ("apikey_auth.generate_key_endpoint", lambda: apikey_auth.generate_key_endpoint(self._post("/api/v1/auth/generate-key", {"user_id": bad_uuid}))),
             ("chat.get_chat_history", lambda: chat.get_chat_history(self._get(f"/api/v1/sessions/{bad_uuid}/chat/history", api_key=self.api_key.secret_key), bad_uuid)),
             ("export.export_candidates", lambda: export.export_candidates(self._get(f"/api/v1/sessions/{bad_uuid}/export/candidates", api_key=self.api_key.secret_key), bad_uuid)),
             ("sessions.session_detail", lambda: sessions.session_detail(self._get(f"/api/v1/sessions/{bad_uuid}", api_key=self.api_key.secret_key), bad_uuid)),

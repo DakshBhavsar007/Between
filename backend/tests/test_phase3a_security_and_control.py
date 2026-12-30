@@ -412,7 +412,7 @@ class Phase3ASecurityAndControlTests(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 200)
         body = json.loads(resp.content)["data"]
-        self.assertIsNone(body["score"])
+        self.assertNotIn("score", body)
         self.assertIsNone(body["authoritative_pass"])
         self.assertFalse(body["verified"])
         self.assertEqual(body["verification_status"], "pending_verification")

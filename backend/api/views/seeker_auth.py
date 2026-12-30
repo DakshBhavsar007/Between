@@ -173,9 +173,13 @@ def register(request):
         data = json.loads(request.body)
         if not isinstance(data, dict):
             return JsonResponse(error_response("Invalid JSON body"), status=400)
-        email = (data.get("email") or "").strip().lower()
+        email_raw = data.get("email")
         password = data.get("password", "")
-        full_name = (data.get("full_name") or data.get("name") or "").strip()
+        full_name_raw = data.get("full_name") or data.get("name") or ""
+        if not isinstance(email_raw, str) or not isinstance(password, str) or not isinstance(full_name_raw, str):
+            return JsonResponse(error_response("full_name, email, and password are required"), status=400)
+        email = email_raw.strip().lower()
+        full_name = full_name_raw.strip()
 
         if not email or not password or not full_name:
             return JsonResponse(error_response("full_name, email, and password are required"), status=400)
@@ -183,15 +187,22 @@ def register(request):
         if len(password) < 8:
             return JsonResponse(error_response("Password must be at least 8 characters"), status=400)
 
-        if JobSeekerAccount.objects.filter(email=email).exists():
+        if JobSeekerAccount.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("An account with this email already exists"), status=400)
 
         skills = data.get("skills", [])
         if not isinstance(skills, list):
             skills = [s.strip() for s in str(skills).split(",") if s.strip()]
 
-        resume_file_path = data.get("resume_file_path", "").strip() or None
+        resume_file_path = None
         resume_data = data.get("resume_data") or {}
+
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "seeker",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         seeker = JobSeekerAccount.objects.create(
             full_name=full_name,
@@ -204,8 +215,8 @@ def register(request):
             resume_file_path=resume_file_path,
             resume_data=resume_data,
             tier="free",
-            phone_verified=data.get("phone_verified", False),
-            email_verified=data.get("email_verified", False),
+            phone_verified=False,
+            email_verified=verified_email,
         )
 
         token = _make_seeker_token(seeker)
@@ -309,9 +320,6 @@ def update_profile(request):
         if "open_to" in data:
             seeker.open_to = data["open_to"]
             fields_changed.append("open_to")
-        if "resume_file_path" in data and data["resume_file_path"]:
-            seeker.resume_file_path = data["resume_file_path"]
-            fields_changed.append("resume_file_path")
         
         # Handle experience and education inside resume_data
         if "experience" in data or "education" in data or "resume_data" in data:

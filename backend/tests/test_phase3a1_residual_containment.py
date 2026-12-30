@@ -19,6 +19,7 @@ Runs strictly against isolated in-memory SQLite (zero Neon DB, zero emails).
 from datetime import timedelta
 import json
 import logging
+import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
@@ -359,8 +360,9 @@ class Phase3A1ResidualContainmentTests(unittest.TestCase):
         self.assertEqual(r_503.status_code, 503)
         self.assertIn("temporarily unavailable", r_503.content.decode("utf-8").lower())
 
-        # Rate limited -> 429
-        with patch("api.services.piston_sandbox.execute_in_piston", side_effect=SandboxRateLimitError("rate limited")):
+        # Rate limited -> 429 (when external execution opt-in is enabled)
+        with patch.dict(os.environ, {"ENABLE_EXTERNAL_CODE_EXECUTION": "true"}, clear=False), \
+             patch("api.services.piston_sandbox.execute_in_piston", side_effect=SandboxRateLimitError("rate limited")):
             r_429 = round_views.run_code(
                 self._post_tok(
                     "/api/v1/test/run-code",

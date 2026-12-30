@@ -2,7 +2,6 @@ import json
 import secrets
 import uuid
 import logging
-import httpx
 from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt

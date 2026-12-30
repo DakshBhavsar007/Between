@@ -73,8 +73,8 @@ def fetch_linkedin_job_details(url: str) -> dict:
     html_content = ""
     scraped_successfully = False
 
-    # Attempt 1: Fetch via LinkedIn Guest API if job_id is present (SSRF-guarded, no redirects)
-    if job_id:
+    # Attempt 1: Fetch via LinkedIn Guest API if job_id is numeric (SSRF-guarded, no redirects)
+    if job_id and str(job_id).isdigit():
         guest_api_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
         try:
             status_code, raw_bytes, _ctype = safe_pinned_https_request(

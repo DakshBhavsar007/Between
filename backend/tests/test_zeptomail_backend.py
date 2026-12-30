@@ -370,7 +370,8 @@ class ZohoCPaaSEmailBackendTests(SimpleTestCase):
     def test_settings_provider_selection_and_celery_alignment(self):
         env_base = os.environ.copy()
         env_base["DATABASE_URL"] = "sqlite:///tmp.db"
-        env_base["JWT_SECRET"] = "test-jwt-secret"
+        env_base["JWT_SECRET"] = "test-jwt-secret-placeholder-at-least-32-bytes"
+        env_base["ALLOWED_HOSTS"] = "localhost,127.0.0.1,testserver"
         env_base["GEMINI_API_KEY"] = "test-gemini-placeholder"
 
         def _eval_settings(provider_value):

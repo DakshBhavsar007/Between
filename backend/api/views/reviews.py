@@ -34,8 +34,15 @@ def _is_valid_uuid(val):
 def _sanitize_avatar(url_or_path):
     if not url_or_path or not isinstance(url_or_path, str):
         return ""
-    # Allow http(s), data:image, and relative media paths
-    return url_or_path.strip()
+    val = url_or_path.strip()
+    low = val.lower()
+    if low.startswith(("https://", "http://")):
+        return val
+    if val.startswith("/") and not val.startswith("//"):
+        return val
+    if low.startswith(("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,", "data:image/webp;base64,", "data:image/gif;base64,")):
+        return val
+    return ""
 
 
 def _extract_user_identity(request):
@@ -865,8 +872,7 @@ def public_developer_profile(request, dev_id):
             "full_name": getattr(dev, "full_name", "") or getattr(dev, "company_name", "") or "Developer",
             "company_name": getattr(dev, "company_name", "") or "",
             "headline": getattr(dev, "company_name", "") or "Software Developer & API Builder",
-            "email": getattr(dev, "email", ""),
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": _sanitize_avatar(getattr(dev, "avatar_path", "") or ""),
             "is_verified": bool(getattr(dev, "is_verified", True)),
             "tier": getattr(dev, "tier", "free"),
             "reviews": reviews_data,

@@ -161,7 +161,7 @@ export default function SupportPortalPage() {
     const emailToSearch = (targetEmail || searchEmail || localStorage.getItem("between_support_email") || "").trim();
     const ticketIdToSearch = (targetTicketId || searchTicketId || localStorage.getItem("between_support_ticket_id") || "").trim();
 
-    if (!emailToSearch && !ticketIdToSearch) {
+    if (!emailToSearch || !ticketIdToSearch) {
       if (!silent) setLoadingTickets(false);
       return;
     }
@@ -215,6 +215,7 @@ export default function SupportPortalPage() {
     try {
       const res = await authAPI.replySupportTicket(selectedTicket.id, {
         message: replyText.trim(),
+        email: (searchEmail || selectedTicket.email || localStorage.getItem("between_support_email") || "").trim(),
         sender_name: name || selectedTicket.name || "User"
       });
 

@@ -192,6 +192,7 @@ class Phase24BootstrapInitSafetyTests(unittest.TestCase):
 
         with patch("api.decorators.redis_client") as mock_redis:
             mock_redis.delete.return_value = 1
+            mock_redis.exists.return_value = 0
 
             # With ADMIN_EMAIL unset: JWT actor cannot ban themselves across seeker/recruiter/developer
             with patch.dict(os.environ, {"ADMIN_EMAIL": ""}, clear=False):

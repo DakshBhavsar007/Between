@@ -141,10 +141,17 @@ def _capture_logs(*logger_names):
 
 
 def _make_allow_redis_mock():
+    store = {}
     mock_redis = MagicMock()
+    mock_redis._store = store
     mock_redis.incr.return_value = 1
     mock_redis.expire.return_value = True
     mock_redis.ttl.return_value = 60
+    mock_redis.exists.side_effect = lambda k: 1 if k in store else 0
+    mock_redis.get.side_effect = lambda k: store.get(k)
+    mock_redis.setex.side_effect = lambda k, _ttl, v: store.__setitem__(k, v) or True
+    mock_redis.delete.side_effect = lambda k: 1 if store.pop(k, None) is not None else 0
+    mock_redis.getdel.side_effect = lambda k: store.pop(k, None)
     return mock_redis
 
 
@@ -203,7 +210,8 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
     def setUp(self):
         cache.clear()
         self._clear_all()
-        self._redis_patcher = patch("api.decorators.redis_client", _make_allow_redis_mock())
+        self._fake_redis = _make_allow_redis_mock()
+        self._redis_patcher = patch("api.decorators.redis_client", self._fake_redis)
         self._redis_patcher.start()
         self.addCleanup(self._redis_patcher.stop)
 
@@ -407,7 +415,7 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                 )
                 self.assertEqual(verification_views.send_phone_otp(req).status_code, 503)
 
-            # Explicit dev-only demo OTP fallback + verify
+            # Reconciled stricter policy: demo phone OTP disabled unconditionally even with ALLOW_DEMO_OTP=true
             cache.clear()
             with override_settings(DEBUG=True), \
                  patch.dict(os.environ, {"ALLOW_DEMO_OTP": "true", "ENVIRONMENT": "development", "RENDER": "false"}), \
@@ -417,13 +425,13 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                     "/api/v1/auth/verification/send-phone-otp",
                     {"phone": "+919876543210", "role": "seeker", "email": self.seeker.email},
                 )
-                self.assertEqual(verification_views.send_phone_otp(req).status_code, 200)
+                self.assertEqual(verification_views.send_phone_otp(req).status_code, 503)
 
                 req = self._post_json(
                     "/api/v1/auth/verification/verify-phone-otp",
                     {"phone": "+919876543210", "role": "seeker", "email": self.seeker.email, "otp": demo_otp},
                 )
-                self.assertEqual(verification_views.verify_phone_otp(req).status_code, 200)
+                self.assertEqual(verification_views.verify_phone_otp(req).status_code, 400)
 
         log_text = logs.combined_text
         for secret_otp in (email_otp, wrong_otp, demo_otp, real_phone_otp):
@@ -489,7 +497,8 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                     {"phone": raw_phone, "role": "seeker", "email": email, "otp": "000000"},
                     HTTP_AUTHORIZATION=auth_token,
                 )
-                self.assertEqual(verification_views.verify_phone_otp(req).status_code, 400)
+                # Reconciled stricter fail-closed: provider exception returns 503.
+                self.assertEqual(verification_views.verify_phone_otp(req).status_code, 503)
 
             # Trigger 5/day limit log
             cache.delete(f"phone_otp_limit_60s:seeker:{raw_phone}")
@@ -522,7 +531,7 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                     HTTP_AUTHORIZATION=auth_token,
                 )
                 resp_demo = verification_views.send_phone_otp(req)
-                self.assertEqual(resp_demo.status_code, 200)
+                self.assertEqual(resp_demo.status_code, 503)
                 demo_body = resp_demo.content.decode("utf-8")
                 self.assertNotIn(raw_phone, demo_body)
                 self.assertNotIn(bare_phone, demo_body)
@@ -587,7 +596,8 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                 self.seeker.refresh_from_db()
                 self.assertFalse(self.seeker.phone_verified)
 
-        # Enabled ONLY when DEBUG=True + ALLOW_DEMO_OTP=true + non-prod + non-render
+        # Reconciled stricter policy (hotfix/security-head): demo phone OTP disabled unconditionally,
+        # even when DEBUG=True and ALLOW_DEMO_OTP=true in development.
         cache.clear()
         demo_code = "519283"
         with _capture_logs("api.views.verification") as logs, \
@@ -600,20 +610,20 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                 {"phone": phone, "role": "seeker", "email": email},
             )
             resp = verification_views.send_phone_otp(req)
-            self.assertEqual(resp.status_code, 200)
-            self.assertEqual(cache.get(f"phone_otp:seeker:{email}"), demo_code)
-            self.assertTrue(cache.get(f"phone_otp_limit_60s:seeker:{phone}"))
-            self.assertEqual(cache.get(f"phone_otp_limit_daily:seeker:{phone}"), 1)
+            self.assertEqual(resp.status_code, 503)
+            self.assertIsNone(cache.get(f"phone_otp:seeker:{email}"))
+            self.assertIsNone(cache.get(f"phone_otp_limit_60s:seeker:{phone}"))
+            self.assertIsNone(cache.get(f"phone_otp_limit_daily:seeker:{phone}"))
             self.assertNotIn(demo_code, logs.combined_text)
 
-            # Even when demo OTP is enabled, an active 2Factor session exception must not fall back to demo cache
+            # Active 2Factor session exception must fail closed (503) without falling back to demo cache.
             cache.set(f"twofactor_session:seeker:{phone}", "active-tf-sess", timeout=300)
             with patch("api.services.twofactor_service.verify_otp", side_effect=RuntimeError("provider outage")):
                 req = self._post_json(
                     "/api/v1/auth/verification/verify-phone-otp",
                     {"phone": phone, "role": "seeker", "email": email, "otp": demo_code},
                 )
-                self.assertEqual(verification_views.verify_phone_otp(req).status_code, 400)
+                self.assertEqual(verification_views.verify_phone_otp(req).status_code, 503)
 
     # ── 4. Signup OTP enumeration protection ─────────────────────────────────
 
@@ -626,8 +636,9 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
         for role, existing_email, new_email in cases:
             with self.subTest(role=role):
                 cache.clear()
+                self._fake_redis._store.clear()
                 existing_key = f"otp:{role}:{existing_email}"
-                cache.set(existing_key, "111222", timeout=300)
+                self._fake_redis.setex(existing_key, 300, "111222")
 
                 with patch("api.views.verification.send_email", return_value=True) as mock_send:
                     r_existing = verification_views.send_email_otp(
@@ -638,7 +649,7 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                     )
                     self.assertEqual(r_existing.status_code, 200)
                     mock_send.assert_not_called()
-                    self.assertEqual(cache.get(existing_key), "111222")
+                    self.assertEqual(self._fake_redis.get(existing_key), "111222")
 
                     r_new = verification_views.send_email_otp(
                         self._post_json(
@@ -648,7 +659,7 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                     )
                     self.assertEqual(r_new.status_code, 200)
                     self.assertEqual(mock_send.call_count, 1)
-                    self.assertIsNotNone(cache.get(f"otp:{role}:{new_email}"))
+                    self.assertIsNotNone(self._fake_redis.get(f"otp:{role}:{new_email}"))
 
                 self.assertEqual(self._json(r_existing), self._json(r_new))
                 self.assertEqual(self._json(r_existing)["data"]["message"], SIGNUP_SAFE_MSG)
@@ -664,7 +675,7 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                     )
                     self.assertEqual(r_non_signup.status_code, 200)
                     self.assertEqual(mock_send.call_count, 1)
-                    self.assertEqual(cache.get(existing_key), "333444")
+                    self.assertEqual(self._fake_redis.get(existing_key), "333444")
 
     # ── 5. Email OTP sanitized 500 and bad JSON handling ─────────────────────
 
@@ -693,7 +704,19 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
             self.assertEqual(self._json(resp)["error"], GENERIC_500_MSG)
             self.assertNotIn(secret_err, resp.content.decode("utf-8"))
 
-            with patch("api.views.verification.cache.get", side_effect=RuntimeError(secret_err)):
+            with patch("api.views.verification._email_store_get", side_effect=RuntimeError(secret_err)):
+                resp = verification_views.verify_email_otp(
+                    self._post_json(
+                        "/api/v1/auth/verification/verify-email-otp",
+                        {"email": "x@example.com", "role": "seeker", "otp": "123456"},
+                    )
+                )
+            self.assertEqual(resp.status_code, 503)
+            self.assertEqual(self._json(resp)["error"], "Verification service temporarily unavailable.")
+            self.assertNotIn(secret_err, resp.content.decode("utf-8"))
+
+            self._fake_redis.setex("otp:seeker:x@example.com", 300, "123456")
+            with patch("api.views.verification.get_user_by_role_and_email", side_effect=RuntimeError(secret_err)):
                 resp = verification_views.verify_email_otp(
                     self._post_json(
                         "/api/v1/auth/verification/verify-email-otp",
@@ -1049,9 +1072,9 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
         ):
             with self.subTest(email_role=role):
                 cache.clear()
+                self._fake_redis._store.clear()
                 with patch("api.views.verification.send_email", return_value=True), \
-                     patch("api.views.verification.secrets.randbelow", return_value=146810), \
-                     patch("api.views.verification.cache.set", wraps=cache.set) as spy_set:
+                     patch("api.views.verification.secrets.randbelow", return_value=146810):
                     resp = verification_views.send_email_otp(
                         self._post_json(
                             "/api/v1/auth/verification/send-email-otp",
@@ -1059,7 +1082,7 @@ class Phase3C10AuthOtpUrlSecurityTests(unittest.TestCase):
                         )
                     )
                     self.assertEqual(resp.status_code, 200)
-                    spy_set.assert_any_call(f"otp:{role}:{acct.email}", "246810", timeout=300)
+                    self._fake_redis.setex.assert_any_call(f"otp:{role}:{acct.email}", 300, "246810")
 
                 resp_ok = verification_views.verify_email_otp(
                     self._post_json(

@@ -453,7 +453,7 @@ class Phase3DAgent3CodingIntegrityTests(unittest.TestCase):
             )
         self.assertEqual(resp.status_code, 200)
         data = json.loads(resp.content)["data"]
-        self.assertIsNone(data["score"])
+        self.assertNotIn("score", data)
         self.assertIsNone(data["authoritative_pass"])
         self.assertFalse(data["verified"])
         self.assertEqual(data["verification_status"], "pending_verification")

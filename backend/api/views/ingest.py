@@ -59,12 +59,17 @@ def upload_resumes(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        session_id = request.POST.get("session_id")
+        session_id = (request.POST.get("session_id") or "").strip()
         files = request.FILES.getlist("files")
         if not session_id or not files:
             return JsonResponse(error_response("session_id and files are required"), status=400)
         if not _is_valid_uuid(session_id):
             return JsonResponse(error_response("Invalid session ID format"), status=400)
+        session = Session.objects.filter(id=session_id).first()
+        if not session:
+            return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
         limits, tier = _get_tier_limits(request.company)
         max_batch = limits["per_batch"]
@@ -91,29 +96,26 @@ def upload_resumes(request):
                 f"You uploaded {len(files)}. Upgrade at /portal/billing"
             ), status=400)
 
-        save_dir = f"{UPLOAD_DIR}/{session_id}"
+        save_dir = os.path.join(UPLOAD_DIR, str(session.id))
         os.makedirs(save_dir, exist_ok=True)
         saved_paths = []
 
         for file in files:
-            ext = Path(file.name).suffix.lower()
+            safe_name = os.path.basename(str(file.name or "").replace("\\", "/")).strip() or "resume"
+            ext = Path(safe_name).suffix.lower()
             if ext not in [".pdf", ".docx", ".doc", ".txt"]:
-                return JsonResponse(error_response(f"Unsupported file format: {file.name}. Only PDF, DOCX, DOC, and TXT are supported."), status=400)
-            
-            if file.size > 10 * 1024 * 1024:
-                return JsonResponse(error_response(f"File too large: {file.name}. Max size is 10MB."), status=400)
+                return JsonResponse(error_response(f"Unsupported file format: {safe_name}. Only PDF, DOCX, DOC, and TXT are supported."), status=400)
 
-            fname = f"{uuid.uuid4()}_{file.name}"
-            path = f"{save_dir}/{fname}"
+            if file.size > 10 * 1024 * 1024:
+                return JsonResponse(error_response(f"File too large: {safe_name}. Max size is 10MB."), status=400)
+
+            fname = f"{uuid.uuid4()}_{safe_name}"
+            path = os.path.join(save_dir, fname)
 
             with open(path, "wb+") as f:
                 for chunk in file.chunks():
                     f.write(chunk)
             saved_paths.append(path)
-
-        session = Session.objects.filter(id=session_id).first()
-        if not session:
-            return JsonResponse(error_response("Session not found"), status=404)
 
         job = IngestJob.objects.create(
             session=session,
@@ -152,20 +154,26 @@ def upload_zip(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        session_id = request.POST.get("session_id")
+        session_id = (request.POST.get("session_id") or "").strip()
         zip_file = request.FILES.get("file")
         if not session_id or not zip_file:
             return JsonResponse(error_response("session_id and file are required"), status=400)
         if not _is_valid_uuid(session_id):
             return JsonResponse(error_response("Invalid session ID format"), status=400)
+        session = Session.objects.filter(id=session_id).first()
+        if not session:
+            return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
         if not zip_file.name.lower().endswith(".zip"):
             return JsonResponse(error_response("File must be .zip"), status=400)
 
-        save_dir = f"{UPLOAD_DIR}/{session_id}"
+        save_dir = os.path.join(UPLOAD_DIR, str(session.id))
         os.makedirs(save_dir, exist_ok=True)
 
-        zip_path = f"{save_dir}/{uuid.uuid4()}_{zip_file.name}"
+        safe_zip_name = os.path.basename(str(zip_file.name or "archive.zip"))
+        zip_path = os.path.join(save_dir, f"{uuid.uuid4()}_{safe_zip_name}")
         with open(zip_path, "wb+") as f:
             for chunk in zip_file.chunks():
                 f.write(chunk)
@@ -175,14 +183,30 @@ def upload_zip(request):
         use_llm = limits["llm_enrichment"]
 
         extracted = []
+        total_uncompressed = 0
+        max_uncompressed = 50 * 1024 * 1024
         with zipfile.ZipFile(zip_path, "r") as z:
-            for name in z.namelist():
+            for info in z.infolist():
                 if len(extracted) >= max_zip:
                     break
-                ext = Path(name).suffix.lower()
+                if info.is_dir():
+                    continue
+                base_name = os.path.basename(info.filename.replace("\\", "/"))
+                if not base_name:
+                    continue
+                ext = Path(base_name).suffix.lower()
                 if ext in [".pdf", ".docx", ".doc", ".txt"]:
-                    z.extract(name, save_dir)
-                    extracted.append(f"{save_dir}/{name}")
+                    out_path = os.path.join(save_dir, f"{uuid.uuid4()}_{base_name}")
+                    with z.open(info, "r") as src:
+                        chunk_data = src.read(10 * 1024 * 1024 + 1)
+                    if len(chunk_data) > 10 * 1024 * 1024:
+                        continue
+                    total_uncompressed += len(chunk_data)
+                    if total_uncompressed > max_uncompressed:
+                        break
+                    with open(out_path, "wb") as dst:
+                        dst.write(chunk_data)
+                    extracted.append(out_path)
 
         total_candidates = Candidate.objects.filter(session__company=request.company).count()
         tier_lower = tier.lower()
@@ -299,9 +323,18 @@ def get_google_oauth_url(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         oauth_type = request.GET.get("type")
-        session_id = request.GET.get("session_id")
+        session_id = (request.GET.get("session_id") or "").strip()
         if not oauth_type or not session_id:
             return JsonResponse(error_response("type and session_id are required"), status=400)
+        try:
+            uuid.UUID(session_id)
+        except (ValueError, TypeError, AttributeError):
+            return JsonResponse(error_response("Invalid session ID"), status=400)
+        session = Session.objects.filter(id=session_id).first()
+        if not session:
+            return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
         
         try:
             flow = _get_google_flow(oauth_type, session_id)
@@ -338,6 +371,8 @@ def gmail_connect(request):
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
         try:
             flow = _get_google_flow("gmail", session_id)
@@ -434,6 +469,8 @@ def gdrive_connect(request):
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
         try:
             flow = _get_google_flow("gdrive", session_id)
@@ -522,6 +559,8 @@ def google_form(request):
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
         try:
             flow = _get_google_flow("form", session_id)
@@ -694,9 +733,11 @@ def get_job_status(request, job_id):
     try:
         if not _is_valid_uuid(job_id):
             return JsonResponse(error_response("Invalid job ID format"), status=400)
-        job = IngestJob.objects.filter(id=job_id).first()
+        job = IngestJob.objects.select_related("session").filter(id=job_id).first()
         if not job:
             return JsonResponse(error_response("Job not found"), status=404)
+        if str(job.session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
         total = job.total_files or 0
         processed = job.processed_files or 0

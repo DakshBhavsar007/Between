@@ -35,5 +35,5 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.NOTICE(msg))
                 logger.info("Superuser '%s' already exists; skipped password reset.", user.username)
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f"Error initializing superuser: {type(e).__name__}"))
-            logger.error("Error initializing superuser: %s", type(e).__name__)
+            self.stdout.write(self.style.ERROR("Error initializing superuser."))
+            logger.error("Error initializing superuser (%s).", type(e).__name__)

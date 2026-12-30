@@ -86,10 +86,17 @@ def _capture_logs(*logger_names):
 
 
 def _make_allow_redis_mock():
+    store = {}
     mock_redis = MagicMock()
+    mock_redis._store = store
     mock_redis.incr.return_value = 1
     mock_redis.expire.return_value = True
     mock_redis.ttl.return_value = 60
+    mock_redis.exists.side_effect = lambda k: 1 if k in store else 0
+    mock_redis.get.side_effect = lambda k: store.get(k)
+    mock_redis.setex.side_effect = lambda k, _ttl, v: store.__setitem__(k, v) or True
+    mock_redis.delete.side_effect = lambda k: 1 if store.pop(k, None) is not None else 0
+    mock_redis.getdel.side_effect = lambda k: store.pop(k, None)
     return mock_redis
 
 
@@ -128,7 +135,8 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
     def setUp(self):
         cache.clear()
         self._clear_all()
-        self._redis_patcher = patch("api.decorators.redis_client", _make_allow_redis_mock())
+        self._fake_redis = _make_allow_redis_mock()
+        self._redis_patcher = patch("api.decorators.redis_client", self._fake_redis)
         self._redis_patcher.start()
         self.addCleanup(self._redis_patcher.stop)
 
@@ -211,9 +219,9 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
             resp = verification_views.send_email_otp(req)
         self.assertEqual(resp.status_code, 200)
         mock_rb.assert_called_once_with(900000)
-        self.assertEqual(cache.get("otp:seeker:fresh@example.com"), "123456")
+        self.assertEqual(self._fake_redis.get("otp:seeker:fresh@example.com"), "123456")
 
-        # Dev-only demo phone OTP also uses secrets.randbelow(900000) + 100000
+        # Reconciled stricter policy (hotfix/security-head): demo phone OTP remains disabled even with ALLOW_DEMO_OTP=true.
         cache.clear()
         with override_settings(DEBUG=True), \
              patch.dict(os.environ, {"ALLOW_DEMO_OTP": "true"}), \
@@ -224,13 +232,14 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                 {"phone": "+919000000001", "role": "seeker", "email": self.seeker.email},
             )
             resp = verification_views.send_phone_otp(req)
-        self.assertEqual(resp.status_code, 200)
-        mock_rb.assert_called_once_with(900000)
-        self.assertEqual(cache.get(f"phone_otp:seeker:{self.seeker.email}"), "999999")
-        self.assertIn("999999", self._json(resp)["data"]["message"])
+        self.assertEqual(resp.status_code, 503)
+        mock_rb.assert_not_called()
+        self.assertIsNone(cache.get(f"phone_otp:seeker:{self.seeker.email}"))
+        self.assertNotIn("999999", self._json(resp).get("error", ""))
 
         # Lower bound (0 -> 100000)
         cache.clear()
+        self._fake_redis._store.clear()
         with patch("api.views.verification.secrets.randbelow", return_value=0) as mock_rb, \
              patch("api.views.verification.send_email", return_value=True):
             req = self._post_json(
@@ -239,7 +248,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
             )
             self.assertEqual(verification_views.send_email_otp(req).status_code, 200)
         mock_rb.assert_called_once_with(900000)
-        self.assertEqual(cache.get("otp:seeker:low@example.com"), "100000")
+        self.assertEqual(self._fake_redis.get("otp:seeker:low@example.com"), "100000")
 
     # ── 2. Zero PII / OTP / secret leakage in logs ───────────────────────────
 
@@ -330,7 +339,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                 200,
             )
 
-            # Dev-only demo OTP generation (still never logged)
+            # Reconciled stricter policy: demo phone OTP disabled unconditionally (503, zero logs)
             cache.clear()
             with override_settings(DEBUG=True), \
                  patch.dict(os.environ, {"ALLOW_DEMO_OTP": "true"}), \
@@ -343,7 +352,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                             {"phone": raw_phone, "role": "seeker", "email": self.seeker.email},
                         )
                     ).status_code,
-                    200,
+                    503,
                 )
 
             # Ensure arbitrary method string isn't echoed in logs either
@@ -418,11 +427,11 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                 self.assertIsNone(cache.get(f"phone_otp_limit_60s:seeker:{phone}"))
                 self.assertIsNone(cache.get(f"phone_otp_limit_daily:seeker:{phone}"))
 
-        # Positive control: strictly local dev opt-in only
+        # Reconciled stricter policy (hotfix/security-head): demo phone OTP remains disabled even with ALLOW_DEMO_OTP=true.
         cache.clear()
         with override_settings(DEBUG=True), \
              patch.dict(os.environ, {"ALLOW_DEMO_OTP": "true"}, clear=False):
-            self.assertTrue(verification_views._is_demo_otp_enabled())
+            self.assertFalse(verification_views._is_demo_otp_enabled())
 
     # ── 4. Invalid, expired, and replayed OTP rejected ───────────────────────
 
@@ -447,7 +456,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
             )
         )
         self.assertEqual(wrong_resp.status_code, 400)
-        self.assertEqual(cache.get(f"otp:seeker:{self.seeker.email}"), "223456")
+        self.assertEqual(self._fake_redis.get(f"otp:seeker:{self.seeker.email}"), "223456")
 
         ok_resp = verification_views.verify_email_otp(
             self._post_json(
@@ -456,7 +465,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
             )
         )
         self.assertEqual(ok_resp.status_code, 200)
-        self.assertIsNone(cache.get(f"otp:seeker:{self.seeker.email}"))
+        self.assertIsNone(self._fake_redis.get(f"otp:seeker:{self.seeker.email}"))
 
         replay_resp = verification_views.verify_email_otp(
             self._post_json(
@@ -641,7 +650,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                     self.assertEqual(r_false.status_code, 200)
                     self.assertEqual(self._json(r_exist), self._json(r_false))
                     self.assertEqual(self._json(r_false)["data"]["message"], SIGNUP_SAFE_MSG)
-                    self.assertIsNone(cache.get(f"otp:{role}:{new_email}"))
+                    self.assertIsNone(self._fake_redis.get(f"otp:{role}:{new_email}"))
 
                     # Non-existing account with send_email raising -> identical 200 & OTP deleted
                     with patch("api.views.verification.send_email", side_effect=RuntimeError("SMTP_SECRET_999")):
@@ -653,7 +662,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                         )
                     self.assertEqual(r_exc.status_code, 200)
                     self.assertEqual(self._json(r_exist), self._json(r_exc))
-                    self.assertIsNone(cache.get(f"otp:{role}:{new_email}"))
+                    self.assertIsNone(self._fake_redis.get(f"otp:{role}:{new_email}"))
 
             # Non-signup failure still returns 500 and deletes unsent OTP
             with patch("api.views.verification.send_email", return_value=False):
@@ -664,7 +673,7 @@ class Phase3DAgent1OtpPrivacyTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(r_nonsignup.status_code, 500)
-            self.assertIsNone(cache.get(f"otp:seeker:{self.seeker.email}"))
+            self.assertIsNone(self._fake_redis.get(f"otp:seeker:{self.seeker.email}"))
 
         log_text = logs.combined_text
         self.assertIn("Email OTP delivery failed", log_text)

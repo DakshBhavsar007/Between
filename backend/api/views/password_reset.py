@@ -12,6 +12,7 @@ from django.views.decorators.csrf import csrf_exempt
 from passlib.context import CryptContext
 from jose import jwt
 
+
 from api.models import Company, JobSeekerAccount, DeveloperAccount
 from api.decorators import JWT_SECRET, JWT_ALGORITHM, rate_limit_ip
 from api.services.email_service import send_email, build_between_email_html, _esc, _clean_subject

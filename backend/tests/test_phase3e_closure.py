@@ -503,7 +503,7 @@ class Phase3EClosureTests(unittest.TestCase):
             ).status_code,
             403,
         )
-        # transcribe_audio rejects expired interview attempt (403) and wrong round type (400)
+        # transcribe_audio rejects expired interview attempt (403) and wrong round type (403, reconciled stricter)
         self.assertEqual(
             round_views.transcribe_audio(
                 self.factory.post("/api/v1/test/transcribe-audio", data=json.dumps({}), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {raw_i}")
@@ -514,20 +514,20 @@ class Phase3EClosureTests(unittest.TestCase):
             round_views.transcribe_audio(
                 self.factory.post("/api/v1/test/transcribe-audio", data=json.dumps({}), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {raw_m}")
             ).status_code,
-            400,
+            403,
         )
-        # Cross-round type enforcement: MCQ token rejected on submit_coding and finalize_interview (400)
+        # Cross-round type enforcement: MCQ token rejected on submit_coding and finalize_interview (403, reconciled stricter)
         self.assertEqual(
             round_views.submit_coding(
                 self.factory.post("/api/v1/test/submit-coding", data=json.dumps({"submissions": []}), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {raw_m}")
             ).status_code,
-            400,
+            403,
         )
         self.assertEqual(
             round_views.finalize_interview(
                 self.factory.post("/api/v1/test/finalize-interview", data=json.dumps({}), content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {raw_m}")
             ).status_code,
-            400,
+            403,
         )
         # Locked interview attempt rejected on transcribe_audio (409)
         att_i.locked_at = timezone.now()

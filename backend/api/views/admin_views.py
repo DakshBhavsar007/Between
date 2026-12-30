@@ -1,3 +1,4 @@
+import hmac
 import os
 import hmac
 import json
@@ -107,7 +108,7 @@ def admin_login(request):
                 status=503,
             )
 
-        if hmac.compare_digest(email, admin_email) and hmac.compare_digest(password, admin_password):
+        if hmac.compare_digest(email.encode("utf-8"), admin_email.encode("utf-8")) and hmac.compare_digest(password.encode("utf-8"), admin_password.encode("utf-8")):
             payload = {
                 "company_id": "admin",
                 "email": admin_email,
@@ -134,7 +135,7 @@ def admin_login(request):
         return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
-@require_admin_jwt
+@require_admin_role("super_admin", "support_staff")
 def admin_dashboard(request):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -216,7 +217,7 @@ def admin_dashboard(request):
         return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
-@require_admin_jwt
+@require_admin_role("super_admin")
 def ban_unban_user(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -232,6 +233,8 @@ def ban_unban_user(request):
             return JsonResponse(error_response("Missing type, id, or action parameter"), status=400)
         if not _is_valid_uuid(user_id):
             return JsonResponse(error_response("Invalid user id format"), status=400)
+        if action not in ("ban", "unban"):
+            return JsonResponse(error_response("action must be 'ban' or 'unban'"), status=400)
 
         should_ban = (action == "ban")
 
@@ -309,7 +312,7 @@ def ban_unban_user(request):
         return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
-@require_admin_jwt
+@require_admin_role("super_admin", "support_staff")
 def resolve_support_ticket(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -432,10 +435,11 @@ def create_support_ticket(request):
 
 
 @csrf_exempt
+@rate_limit_ip(10, 60, "ticket_lookup")
 def public_ticket_lookup(request):
     """
-    GET /api/v1/support/lookup?email=...&ticket_id=...
-    Public endpoint: Anyone (guest, user, banned account) can look up ticket thread.
+    GET /api/v1/support/lookup?ticket_id=...&email=...
+    Requires BOTH ticket_id and matching email to prevent IDOR/PII dump & ban oracle.
     """
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -443,27 +447,12 @@ def public_ticket_lookup(request):
         email = (request.GET.get("email") or "").strip().lower()
         ticket_id = (request.GET.get("ticket_id") or "").strip()
 
-        if not email and not ticket_id:
-            return JsonResponse(error_response("Email or Ticket ID is required"), status=400)
+        if not email or not ticket_id:
+            return JsonResponse(error_response("Both ticket_id and email are required"), status=400)
 
-        query = SupportTicket.objects.all()
-        if ticket_id:
-            if not _is_valid_uuid(ticket_id):
-                return JsonResponse(error_response("Invalid ticket_id format"), status=400)
-            query = query.filter(id=ticket_id)
-        elif email:
-            query = query.filter(email=email)
-
-        tickets_qs = query.order_by("-created_at")
-        
-        target_email = email
-        if not target_email and tickets_qs.exists():
-            target_email = tickets_qs.first().email
-
-        seeker_banned = JobSeekerAccount.objects.filter(email=target_email, is_banned=True).exists() if target_email else False
-        company_banned = Company.objects.filter(email=target_email, is_banned=True).exists() if target_email else False
-        dev_banned = DeveloperAccount.objects.filter(email=target_email, is_banned=True).exists() if target_email else False
-        is_user_banned = seeker_banned or company_banned or dev_banned
+        if not _is_valid_uuid(ticket_id):
+            return JsonResponse(error_response("Invalid ticket_id format"), status=400)
+        tickets_qs = SupportTicket.objects.filter(id=ticket_id, email__iexact=email).order_by("-created_at")
 
         data = []
         for t in tickets_qs:
@@ -482,21 +471,21 @@ def public_ticket_lookup(request):
                 "subject": t.subject,
                 "status": t.status,
                 "messages": msgs,
-                "is_user_banned": is_user_banned,
                 "created_at": t.created_at.isoformat() if t.created_at else None
             })
 
-        return JsonResponse(success_response({"tickets": data, "is_user_banned": is_user_banned}))
+        return JsonResponse(success_response({"tickets": data}))
     except Exception as e:
-        logger.error("public_ticket_lookup failed (%s)", type(e).__name__)
+        logger.error("public_ticket_lookup failed (%s)", type(e).__name__, exc_info=False)
         return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
+@rate_limit_ip(10, 60, "ticket_reply")
 def public_ticket_reply(request, ticket_id):
     """
     POST /api/v1/support/ticket/<ticket_id>/reply
-    Public endpoint: User replies on a ticket thread.
+    Requires matching ticket owner email.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -507,12 +496,13 @@ def public_ticket_reply(request, ticket_id):
         if err_resp is not None:
             return err_resp
         message = (data.get("message") or "").strip()
+        email = (data.get("email") or "").strip().lower()
         sender_name = (data.get("sender_name") or "").strip()
 
-        if not message:
-            return JsonResponse(error_response("Message text is required"), status=400)
+        if not message or not email:
+            return JsonResponse(error_response("message and email are required"), status=400)
 
-        ticket = SupportTicket.objects.filter(id=ticket_id).first()
+        ticket = SupportTicket.objects.filter(id=ticket_id, email__iexact=email).first()
         if not ticket:
             return JsonResponse(error_response("Ticket not found"), status=404)
 
@@ -532,12 +522,12 @@ def public_ticket_reply(request, ticket_id):
 
         return JsonResponse(success_response({"messages": ticket.messages, "status": ticket.status}))
     except Exception as e:
-        logger.error("public_ticket_reply failed (%s)", type(e).__name__)
+        logger.error("public_ticket_reply failed (%s)", type(e).__name__, exc_info=False)
         return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
-@require_admin_jwt
+@require_admin_role("super_admin", "support_staff")
 def admin_ticket_reply(request):
     """
     POST /api/v1/admin/tickets/reply
@@ -593,7 +583,7 @@ def admin_ticket_reply(request):
 
 
 @csrf_exempt
-@require_admin_jwt
+@require_admin_role("super_admin")
 def admin_unban_from_ticket(request):
     """
     POST /api/v1/admin/tickets/unban
@@ -637,7 +627,17 @@ def admin_unban_from_ticket(request):
             d.save(update_fields=['is_banned'])
             unbanned_any = True
 
-        # Append system message
+        # Append system message and invalidate Redis ban cache
+        for s in seekers:
+            try: redis_client.delete(f"ban_status:seeker:{s.id}")
+            except Exception: pass
+        for c in companies:
+            try: redis_client.delete(f"ban_status:recruiter:{c.id}")
+            except Exception: pass
+        for d in devs:
+            try: redis_client.delete(f"ban_status:developer:{d.id}")
+            except Exception: pass
+        log_admin_action(request, "unban_from_ticket", "ticket", str(ticket.id), {"unbanned": unbanned_any})
         current_msgs = list(ticket.messages or [])
         system_msg = {
             "sender": "system",
@@ -664,7 +664,7 @@ def admin_unban_from_ticket(request):
 
 
 @csrf_exempt
-@require_admin_jwt
+@require_admin_role("super_admin", "support_staff")
 def admin_llm_status(request):
     """
     GET /api/v1/admin/llm-status — returns all Gemini projects, API keys usage, and Agent model configs.

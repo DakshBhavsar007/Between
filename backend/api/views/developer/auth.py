@@ -36,24 +36,33 @@ def register(request):
         if err_resp is not None:
             return err_resp
         company_name = data.get("company_name")
-        email = data.get("email")
+        email_raw = data.get("email")
         password = data.get("password")
         
-        if not company_name or not email or not password:
+        if not isinstance(email_raw, str) or not isinstance(password, str) or not isinstance(company_name, str):
+            return JsonResponse(error_response("company_name, email, and password are required"), status=400)
+        email = email_raw.strip().lower()
+        if not company_name.strip() or not email or not password:
             return JsonResponse(error_response("company_name, email, and password are required"), status=400)
 
-        if DeveloperAccount.objects.filter(email=email).exists():
+        if DeveloperAccount.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("Email already registered"), status=400)
 
         hashed_pwd = pwd_context.hash(password[:72])
         verification_token = secrets.token_urlsafe(32)
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "developer",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         new_dev = DeveloperAccount.objects.create(
             company_name=company_name,
             email=email,
             password_hash=hashed_pwd,
-            tier=data.get("tier", "free"),
-            is_verified=True,
+            tier="free",
+            is_verified=verified_email,
             verification_token=verification_token,
             website_url=data.get("website_url")
         )
@@ -136,20 +145,22 @@ def login(request):
         data, err_resp = _parse_json_object(request)
         if err_resp is not None:
             return err_resp
-        email = data.get("email")
+        email_raw = data.get("email")
         password = data.get("password")
+        if not isinstance(email_raw, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = email_raw.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
-        dev = DeveloperAccount.objects.filter(email=email).first()
+        dev = DeveloperAccount.objects.filter(email__iexact=email).first()
         if not dev:
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
         if not pwd_context.verify(password[:72], dev.password_hash):
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
-        comp = Company.objects.filter(email=email).first()
-        if comp and getattr(comp, "is_banned", False):
+        if getattr(dev, "is_banned", False):
             return JsonResponse(error_response("You are banned by admin. Please contact support."), status=403)
 
         payload = {
