@@ -338,14 +338,16 @@ export default function UserProfile() {
     if (!file) return;
 
     const allowed = ['.png', '.jpg', '.jpeg', '.webp'];
-    const isAllowed = allowed.some(ext => file.name.toLowerCase().endsWith(ext));
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+    const mime = (file.type || '').toLowerCase();
+    const isAllowed = allowed.some(ext => file.name.toLowerCase().endsWith(ext)) && (!mime || allowedTypes.includes(mime));
     if (!isAllowed) {
       toast.error("Please upload a PNG, JPG, JPEG, or WEBP image");
       return;
     }
 
-    if (file.size > 5 * 1024 * 1024) {
-      toast.error("Image file size must be under 5MB");
+    if (file.size > 2 * 1024 * 1024) {
+      toast.error("File size must be under 2 MB");
       return;
     }
 
@@ -454,7 +456,7 @@ export default function UserProfile() {
                   type="file"
                   id="avatar-upload"
                   className="hidden"
-                  accept="image/*"
+                  accept="image/png, image/jpeg, image/webp"
                   onChange={handleAvatarChange}
                   disabled={uploadingAvatar}
                 />

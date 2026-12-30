@@ -13,6 +13,7 @@ from models.schemas import success_response, error_response
 from api.views.seeker_jobs import _parse_job_description_meta, _get_salary_range
 
 from api.services.matching_service import calculate_unified_match_score
+from api.services.private_documents import sanitize_public_branding_value
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,11 @@ def list_public_jobs(request):
                 "job_title": s.job_title,
                 "job_description": s.job_description,
                 "company_name": company_name,
-                "company_logo_path": s.company.logo_path if s.company else None,
+                "company_logo_path": (
+                    sanitize_public_branding_value(s.company.logo_path, "companies") or None
+                    if s.company
+                    else None
+                ),
                 "required_skills": criteria.get("required_skills", []),
                 "nice_to_have": criteria.get("nice_to_have", []),
                 "preferred_locations": preferred_locations,

@@ -307,8 +307,16 @@ export default function DeveloperKeys({ defaultTab }) {
   const handleAvatarUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      return toast.error("File size must be under 5 MB");
+    const allowedTypes = ["image/png", "image/jpeg", "image/jpg", "image/webp"];
+    const allowedExts = [".png", ".jpg", ".jpeg", ".webp"];
+    const mime = (file.type || "").toLowerCase();
+    const fileName = (file.name || "").toLowerCase();
+    const isAllowed = allowedExts.some((ext) => fileName.endsWith(ext)) && (!mime || allowedTypes.includes(mime));
+    if (!isAllowed) {
+      return toast.error("Please upload a PNG, JPG, JPEG, or WEBP image");
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      return toast.error("File size must be under 2 MB");
     }
     setUploadingAvatar(true);
     try {
@@ -556,7 +564,7 @@ parseResume('./resume.pdf', 'YOUR_API_KEY');`
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-gray-900">Developer Profile Photo</h3>
-                  <p className="text-xs text-gray-500 mt-0.5">Upload PNG, JPG, or WEBP (Max 5MB). Photo displays on reviews & public profile.</p>
+                  <p className="text-xs text-gray-500 mt-0.5">Upload PNG, JPG, JPEG, or WEBP (Max 2 MB). Photo displays on reviews & public profile.</p>
                   <label className="inline-flex items-center gap-1.5 mt-2.5 px-3 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-xs font-bold text-gray-800 cursor-pointer transition-colors">
                     <Upload size={12} />
                     {uploadingAvatar ? "Uploading..." : "Upload New Photo"}

@@ -18,6 +18,7 @@ from django.core.cache import cache
 from api.models import Review, JobSeekerAccount, Company, DeveloperAccount
 from api.views.seeker_auth import require_seeker_jwt
 from api.decorators import require_developer_jwt, require_company_jwt
+from api.services.private_documents import sanitize_public_branding_value
 from models.schemas import success_response, error_response
 
 logger = logging.getLogger(__name__)
@@ -31,18 +32,8 @@ def _is_valid_uuid(val):
         return False
 
 
-def _sanitize_avatar(url_or_path):
-    if not url_or_path or not isinstance(url_or_path, str):
-        return ""
-    val = url_or_path.strip()
-    low = val.lower()
-    if low.startswith(("https://", "http://")):
-        return val
-    if val.startswith("/") and not val.startswith("//"):
-        return val
-    if low.startswith(("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,", "data:image/webp;base64,", "data:image/gif;base64,")):
-        return val
-    return ""
+def _sanitize_avatar(url_or_path, expected_entity_type=None):
+    return sanitize_public_branding_value(url_or_path, expected_entity_type=expected_entity_type)
 
 
 def _extract_user_identity(request):
@@ -147,7 +138,7 @@ def _serialize_review(review, current_user_id=None, current_user_type=None, acti
 
             is_verified = bool(getattr(dev, "is_verified", True) or getattr(dev, "email_verified", True)) if dev else True
 
-            dev_avatar = _sanitize_avatar(getattr(dev, "avatar_path", "") if dev else "")
+            dev_avatar = _sanitize_avatar(getattr(dev, "avatar_path", "") if dev else "", "developers")
             author_info = {
                 "id": str(getattr(dev, "id", "")) if dev else str(getattr(review, "id", "")),
                 "full_name": dev_name,
@@ -165,7 +156,7 @@ def _serialize_review(review, current_user_id=None, current_user_type=None, acti
                 rec_name = rec_names[hash(str(getattr(review, "id", ""))) % len(rec_names)]
 
             is_verified = bool(getattr(rec, "email_verified", True)) if rec else True
-            rec_avatar = _sanitize_avatar(getattr(rec, "logo_path", "") if rec else "")
+            rec_avatar = _sanitize_avatar(getattr(rec, "logo_path", "") if rec else "", "companies")
 
             author_info = {
                 "id": str(getattr(rec, "id", "")) if rec else str(getattr(review, "id", "")),
@@ -184,7 +175,7 @@ def _serialize_review(review, current_user_id=None, current_user_type=None, acti
                 seeker_name = seeker_names[hash(str(getattr(review, "id", ""))) % len(seeker_names)]
 
             is_verified = bool(getattr(seeker, "email_verified", True) and getattr(seeker, "phone_verified", True)) if seeker else True
-            seeker_avatar = _sanitize_avatar(getattr(seeker, "avatar_path", "") if seeker else "")
+            seeker_avatar = _sanitize_avatar(getattr(seeker, "avatar_path", "") if seeker else "", "seekers")
 
             author_info = {
                 "id": str(getattr(seeker, "id", "")) if seeker else str(getattr(review, "id", "")),
@@ -695,7 +686,7 @@ def public_seeker_profile(request, seeker_id):
         "id": str(seeker.id),
         "full_name": seeker.full_name,
         "headline": seeker.headline or "Job Seeker",
-        "avatar_path": seeker.avatar_path or "",
+        "avatar_path": _sanitize_avatar(seeker.avatar_path or "", "seekers"),
         "location": seeker.location or "",
         "is_verified": is_verified,
         "email_verified": seeker.email_verified,
@@ -881,7 +872,7 @@ def public_developer_profile(request, dev_id):
             "full_name": getattr(dev, "full_name", "") or getattr(dev, "company_name", "") or "Developer",
             "company_name": getattr(dev, "company_name", "") or "",
             "headline": getattr(dev, "company_name", "") or "Software Developer & API Builder",
-            "avatar_path": _sanitize_avatar(getattr(dev, "avatar_path", "") or ""),
+            "avatar_path": _sanitize_avatar(getattr(dev, "avatar_path", "") or "", "developers"),
             "is_verified": bool(getattr(dev, "is_verified", True)),
             "tier": getattr(dev, "tier", "free"),
             "reviews": reviews_data,

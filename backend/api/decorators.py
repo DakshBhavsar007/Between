@@ -1,5 +1,7 @@
 import os
 import calendar
+import hashlib
+import uuid
 import redis
 import logging
 from datetime import datetime
@@ -51,6 +53,13 @@ def check_token_blacklist(token: str):
     Returns `(True, JsonResponse)` when revoked (401) or Redis is unavailable (503).
     Returns `(False, None)` when Redis is healthy and token is not blacklisted.
     """
+    if redis_client is None:
+        logger.error("JWT revocation store unavailable (redis_client is None)")
+        return True, JsonResponse({
+            "success": False,
+            "data": None,
+            "error": "Authentication service temporarily unavailable."
+        }, status=503)
     try:
         if redis_client.exists(f"blacklist:{token}"):
             return True, JsonResponse({
@@ -120,7 +129,7 @@ def verify_api_key_helper(request, allow_embed_widget=False):
     token = ""
     auth_header = request.headers.get("Authorization", "")
     if auth_header and auth_header.startswith("Bearer "):
-        token = auth_header.split(" ", 1)[1]
+        token = auth_header.split(" ", 1)[1].strip()
     else:
         token = request.GET.get("token", "")
         if not token:
@@ -281,7 +290,7 @@ def require_recruiter_jwt(view_func):
         token = ""
         auth_header = request.headers.get("Authorization", "")
         if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ")[1]
+            token = auth_header.split(" ", 1)[1].strip()
         else:
             token = request.GET.get("token", "")
             if not token:
@@ -372,7 +381,7 @@ def require_developer_jwt(view_func):
                     "error": "Invalid token format"
                 }, status=401)
                 
-            token = auth_header.split(" ")[1]
+            token = auth_header.split(" ", 1)[1].strip()
             blocked, bl_resp = check_token_blacklist(token)
             if blocked:
                 return bl_resp
@@ -471,12 +480,65 @@ def check_rate_limit(action: str):
                     }, status=401)
 
             company = request.company
+            if company is None:
+                return JsonResponse({
+                    "success": False,
+                    "data": None,
+                    "error": "Invalid or missing authentication",
+                }, status=401)
+
             api_key = getattr(company, '_api_key_obj', None)
-            if not api_key:
-                return view_func(request, *args, **kwargs)  # skip rate limit if no API key object stashed
+            has_api_key_credential = bool(
+                request.headers.get("X-API-Key") or request.GET.get("x_api_key")
+            )
+
+            if api_key is None:
+                if has_api_key_credential:
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Invalid or missing authentication",
+                    }, status=401)
+                company_id = getattr(company, "id", None)
+                if (
+                    company_id is None
+                    or isinstance(company_id, bool)
+                    or not isinstance(company_id, (str, int, uuid.UUID))
+                ):
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Invalid or missing authentication",
+                    }, status=401)
+                company_id_str = str(company_id).strip()
+                if not company_id_str or any(ord(ch) < 32 or ord(ch) == 127 for ch in company_id_str):
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Invalid or missing authentication",
+                    }, status=401)
+                rate_limit_subject = f"acct:{company_id_str}"
+                is_test_key = False
+            else:
+                secret_key = getattr(api_key, "secret_key", None)
+                if (
+                    not isinstance(secret_key, str)
+                    or not secret_key.strip()
+                    or secret_key != secret_key.strip()
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in secret_key)
+                ):
+                    return JsonResponse({
+                        "success": False,
+                        "data": None,
+                        "error": "Invalid or missing authentication",
+                    }, status=401)
+                # Preserve rl:{secret_key}:{year_month}:{action} because
+                # recruiter_auth.get_api_keys reads it and test_hotfix_phase3h
+                # asserts rl:embed:{embed_token_id}:{year_month}:parse.
+                rate_limit_subject = secret_key
+                is_test_key = getattr(api_key, 'environment', '') == 'test'
 
             tier = getattr(company, "tier", None) or "free"
-            is_test_key = getattr(api_key, 'environment', '') == 'test'
             if is_test_key:
                 action_limit = 50
             else:
@@ -488,7 +550,15 @@ def check_rate_limit(action: str):
 
             now = datetime.now()
             year_month = now.strftime("%Y-%m")
-            redis_key = f"rl:{api_key.secret_key}:{year_month}:{action}"
+            redis_key = f"rl:{rate_limit_subject}:{year_month}:{action}"
+
+            if redis_client is None:
+                logger.error("Rate limit store unavailable (redis_client is None)")
+                return JsonResponse({
+                    "success": False,
+                    "data": None,
+                    "error": "Rate limiting service temporarily unavailable.",
+                }, status=503)
 
             try:
                 used = redis_client.incr(redis_key)
@@ -571,7 +641,7 @@ def require_tier(minimum_tier: str):
                 auth_header = request.headers.get("Authorization", "")
                 if not auth_header or not auth_header.startswith("Bearer "):
                     return JsonResponse({"success": False, "error": "Invalid token format"}, status=401)
-                token = auth_header.split(" ")[1]
+                token = auth_header.split(" ", 1)[1].strip()
                 blocked, bl_resp = check_token_blacklist(token)
                 if blocked:
                     return bl_resp
@@ -608,35 +678,78 @@ def rate_limit_ip(limit: int, period_seconds: int, action_name: str):
     """
     Decorator to limit requests by client IP.
     Returns 429 if the request count exceeds 'limit' within 'period_seconds'.
+    Fails closed with 503 if the Redis rate-limit store is unavailable.
     """
+    safe_period = max(1, int(period_seconds))
+
     def decorator(view_func):
         @wraps(view_func)
         def _wrapped_view(request, *args, **kwargs):
-            x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-            if x_forwarded_for:
-                ip = x_forwarded_for.split(',')[0].strip()
-            else:
-                ip = request.META.get('REMOTE_ADDR', 'unknown')
+            ip = ""
+            x_forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
+            if isinstance(x_forwarded_for, str) and x_forwarded_for.strip():
+                ip = x_forwarded_for.split(",", 1)[0].strip()
+            if not ip:
+                remote_addr = request.META.get("REMOTE_ADDR")
+                if isinstance(remote_addr, str) and remote_addr.strip():
+                    ip = remote_addr.strip()
+            if not ip:
+                ip = "unknown"
+            elif len(ip) > 64 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ip):
+                ip = hashlib.sha256(ip.encode("utf-8", errors="ignore")).hexdigest()
 
             redis_key = f"ip_limit:{action_name}:{ip}"
-            
+
+            if redis_client is None:
+                logger.error("IP rate limit store unavailable (redis_client is None)")
+                return JsonResponse({
+                    "success": False,
+                    "data": None,
+                    "error": "Rate limiting service temporarily unavailable.",
+                }, status=503)
+
             try:
                 current = redis_client.incr(redis_key)
-                if current == 1:
-                    redis_client.expire(redis_key, period_seconds)
-                
-                if current > limit:
+            except Exception as exc:
+                logger.error("IP rate limit store unavailable (%s)", type(exc).__name__)
+                return JsonResponse({
+                    "success": False,
+                    "data": None,
+                    "error": "Rate limiting service temporarily unavailable.",
+                }, status=503)
+
+            if current == 1:
+                try:
+                    redis_client.expire(redis_key, safe_period)
+                except Exception as exc:
+                    logger.error("IP rate limit store unavailable (%s)", type(exc).__name__)
+                    try:
+                        redis_client.delete(redis_key)
+                    except Exception as cleanup_exc:
+                        logger.warning("IP rate limit cleanup DELETE failed (%s)", type(cleanup_exc).__name__)
                     return JsonResponse({
                         "success": False,
-                        "error": "Too many requests. Please try again later.",
-                        "data": {
-                            "action": action_name,
-                            "retry_after_seconds": redis_client.ttl(redis_key)
-                        }
-                    }, status=429)
-            except Exception as e:
-                # Fail open to avoid blocking application if Redis is temporarily offline
-                print(f"[RateLimit] Redis error: {e}", flush=True)
+                        "data": None,
+                        "error": "Rate limiting service temporarily unavailable.",
+                    }, status=503)
+
+            if current > limit:
+                retry_after = safe_period
+                try:
+                    ttl_val = redis_client.ttl(redis_key)
+                    if isinstance(ttl_val, (int, float)) and not isinstance(ttl_val, bool) and ttl_val > 0:
+                        retry_after = int(ttl_val)
+                except Exception as exc:
+                    logger.warning("IP rate limit TTL lookup failed (%s)", type(exc).__name__)
+                    retry_after = safe_period
+                return JsonResponse({
+                    "success": False,
+                    "error": "Too many requests. Please try again later.",
+                    "data": {
+                        "action": action_name,
+                        "retry_after_seconds": retry_after,
+                    }
+                }, status=429)
 
             return view_func(request, *args, **kwargs)
         return _wrapped_view
@@ -650,7 +763,7 @@ def require_admin_jwt(view_func):
         token = ""
         auth_header = request.headers.get("Authorization", "")
         if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ")[1]
+            token = auth_header.split(" ", 1)[1].strip()
         else:
             token = request.GET.get("token", "")
             if not token:

@@ -229,7 +229,8 @@ def _resolve_assignable_recruiter(
             )
         return admin_user, normalize_email(admin_user.email)
 
-    bootstrap_admin = normalize_email(os.getenv("ADMIN_EMAIL", ""))
+    from api.apps import normalize_admin_email
+    bootstrap_admin = normalize_admin_email(os.getenv("ADMIN_EMAIL"))
     if (
         bootstrap_admin
         and norm_email == bootstrap_admin

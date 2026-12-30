@@ -12,6 +12,10 @@ from api.models import Company, APIKey
 from api.decorators import require_recruiter_jwt, JWT_SECRET, JWT_ALGORITHM, redis_client, rate_limit_ip
 from models.schemas import success_response, error_response
 from api.services.email_service import send_welcome_email
+from api.services.private_documents import (
+    sanitize_public_branding_value,
+    validate_profile_branding_value,
+)
 
 import logging
 logger = logging.getLogger(__name__)
@@ -206,7 +210,7 @@ def login(request):
             "tier": company.tier,
             "email_verified": company.email_verified,
             "phone_verified": company.phone_verified,
-            "logo_path": company.logo_path,
+            "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
             "industry": company.industry,
             "about": company.about,
             "website_url": company.website_url,
@@ -244,8 +248,13 @@ def update_profile(request):
             company.company_size = data["company_size"]
         if "founded_year" in data:
             company.founded_year = data["founded_year"]
-        if "logo_path" in data and data["logo_path"] is not None:
-            company.logo_path = data["logo_path"]
+        if "logo_path" in data:
+            ok, normalized_logo = validate_profile_branding_value(
+                data.get("logo_path"), "companies", company.id
+            )
+            if not ok:
+                return JsonResponse(error_response("Invalid logo_path format"), status=400)
+            company.logo_path = normalized_logo if normalized_logo else None
 
         company.save()
 
@@ -264,7 +273,7 @@ def update_profile(request):
             "hq_location": company.hq_location,
             "company_size": company.company_size,
             "founded_year": getattr(company, "founded_year", None),
-            "logo_path": company.logo_path,
+            "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
         }))
     except Exception as e:
         logger.error("recruiter update_profile failed (%s)", type(e).__name__)
@@ -375,7 +384,7 @@ def me(request):
         "tier": effective_tier,
         "email_verified": request.company.email_verified,
         "phone_verified": request.company.phone_verified,
-        "logo_path": request.company.logo_path,
+        "logo_path": sanitize_public_branding_value(request.company.logo_path, "companies") or None,
         "industry": request.company.industry,
         "hq_location": request.company.hq_location,
         "about": request.company.about,
@@ -474,8 +483,9 @@ def logout(request):
         if not auth_header:
             auth_header = request.META.get("HTTP_AUTHORIZATION", "")
         if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ", 1)[1]
-            redis_client.setex(f"blacklist:{token}", 7 * 24 * 3600, "blacklisted")
+            token = auth_header.split(" ", 1)[1].strip()
+            if token:
+                redis_client.setex(f"blacklist:{token}", 7 * 24 * 3600, "blacklisted")
     except Exception:
         pass
     return JsonResponse(success_response({"message": "Successfully logged out"}))
@@ -526,8 +536,12 @@ def update_profile(request):
             company.email = email
 
         if "logo_path" in data:
-            logo_val = data.get("logo_path")
-            company.logo_path = logo_val if logo_val else None
+            ok, normalized_logo = validate_profile_branding_value(
+                data.get("logo_path"), "companies", company.id
+            )
+            if not ok:
+                return JsonResponse(error_response("Invalid logo_path format"), status=400)
+            company.logo_path = normalized_logo if normalized_logo else None
 
         if "industry" in data:
             company.industry = data.get("industry")
@@ -556,7 +570,7 @@ def update_profile(request):
             "name": company.name,
             "email": company.email,
             "tier": company.tier,
-            "logo_path": company.logo_path,
+            "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
             "industry": company.industry,
             "hq_location": company.hq_location,
             "about": company.about,
@@ -862,7 +876,7 @@ def cross_portal_login(request):
                 "tier": getattr(dev, "tier", "free"),
                 "company_name": getattr(dev, "company_name", "") or email.split("@")[0].capitalize(),
                 "full_name": getattr(dev, "full_name", "") or getattr(dev, "company_name", ""),
-                "avatar_path": getattr(dev, "avatar_path", "") or "",
+                "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
                 "is_verified": getattr(dev, "is_verified", True),
             }))
 

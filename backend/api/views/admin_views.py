@@ -44,7 +44,7 @@ def log_admin_action(request, action: str, target_type: str = "", target_id: str
     try:
         ip = request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip() or request.META.get('REMOTE_ADDR', 'unknown')
         AdminAuditLog.objects.create(
-            admin_email=getattr(request, 'admin_email', 'admin@between.com'),
+            admin_email=getattr(request, 'admin_email', None) or 'unknown',
             admin_role=getattr(request, 'admin_role', 'super_admin'),
             action=action,
             target_type=target_type,
@@ -64,41 +64,63 @@ def admin_login(request):
         data, err_resp = _parse_json_object(request)
         if err_resp is not None:
             return err_resp
-        email = (data.get("email") or "").strip().lower()
+        raw_email = data.get("email")
         password = data.get("password")
+        if not isinstance(raw_email, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = raw_email.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
-        # Combined IP + email rate limiting
+        # Combined IP + email rate limiting (fail closed if Redis unavailable)
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0].strip()
+            ip = x_forwarded_for.split(',')[0].strip() or request.META.get('REMOTE_ADDR', 'unknown')
         else:
             ip = request.META.get('REMOTE_ADDR', 'unknown')
 
         redis_key = f"rl:admin_login:{ip}:{email}"
+        if redis_client is None:
+            logger.error("Redis rate limit store unavailable in admin_login (redis_client is None)")
+            return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
         try:
             current = redis_client.incr(redis_key)
-            if current == 1:
-                redis_client.expire(redis_key, 60)
-            if current > 5:
-                # Mask email for safe logging/debugging: show first 2 chars + domain
-                parts = email.split('@') if '@' in email else [email, '']
-                masked_email = parts[0][:2] + '***@' + parts[1] if parts[1] else parts[0][:2] + '***'
-                return JsonResponse({
-                    "success": False,
-                    "error": "Too many requests. Please try again later.",
-                    "data": {
-                        "action": "admin_login",
-                        "retry_after_seconds": redis_client.ttl(redis_key),
-                        "identifier": masked_email
-                    }
-                }, status=429)
         except Exception as rl_err:
-            logger.warning("Redis rate limit error in admin_login (%s)", type(rl_err).__name__)
+            logger.error("Redis rate limit error in admin_login (%s)", type(rl_err).__name__)
+            return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
+        if current == 1:
+            try:
+                redis_client.expire(redis_key, 60)
+            except Exception as rl_err:
+                logger.error("Redis rate limit error in admin_login (%s)", type(rl_err).__name__)
+                try:
+                    redis_client.delete(redis_key)
+                except Exception as cleanup_err:
+                    logger.warning("Redis rate limit cleanup failed in admin_login (%s)", type(cleanup_err).__name__)
+                return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
+        if current > 5:
+            try:
+                raw_ttl = redis_client.ttl(redis_key)
+                retry_after = int(raw_ttl) if not isinstance(raw_ttl, bool) and int(raw_ttl) > 0 else 60
+            except Exception:
+                retry_after = 60
+            # Mask email for safe logging/debugging: show first 2 chars + domain
+            parts = email.split('@') if '@' in email else [email, '']
+            masked_email = parts[0][:2] + '***@' + parts[1] if parts[1] else parts[0][:2] + '***'
+            return JsonResponse({
+                "success": False,
+                "error": "Too many requests. Please try again later.",
+                "data": {
+                    "action": "admin_login",
+                    "retry_after_seconds": retry_after,
+                    "identifier": masked_email
+                }
+            }, status=429)
 
-        admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
-        admin_password = os.getenv("ADMIN_PASSWORD") or ""
+        from api.apps import normalize_admin_email, normalize_admin_password
+
+        admin_email = normalize_admin_email(os.getenv("ADMIN_EMAIL"))
+        admin_password = normalize_admin_password(os.getenv("ADMIN_PASSWORD"))
 
         if not admin_email or not admin_password:
             logger.error("[SECURITY_ALERT] Bootstrap admin login blocked: ADMIN_EMAIL or ADMIN_PASSWORD is not configured.")
@@ -238,8 +260,10 @@ def ban_unban_user(request):
         should_ban = (action == "ban")
 
         # Prevent self-ban using verified JWT identity (and explicitly configured bootstrap email only).
+        from api.apps import normalize_admin_email
+
         actor_email = (getattr(request, "admin_email", None) or "").strip().lower()
-        configured_admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+        configured_admin_email = normalize_admin_email(os.getenv("ADMIN_EMAIL"))
         protected_emails = {e for e in (actor_email, configured_admin_email) if e}
 
         from django.db import transaction
@@ -296,7 +320,7 @@ def ban_unban_user(request):
 
         # Audit Log
         AdminBanLog.objects.create(
-            admin_email=getattr(request, 'admin_email', 'admin@between.com'),
+            admin_email=getattr(request, 'admin_email', None) or 'unknown',
             target_type=user_type,
             target_id=user_id,
             action=action
@@ -331,7 +355,7 @@ def resolve_support_ticket(request):
 
         ticket.status = "resolved"
         ticket.resolved_at = timezone.now()
-        ticket.resolved_by = getattr(request, 'admin_email', 'admin@between.com')
+        ticket.resolved_by = getattr(request, 'admin_email', None) or 'unknown'
         ticket.save(update_fields=['status', 'resolved_at', 'resolved_by'])
 
         return JsonResponse(success_response({
@@ -358,33 +382,50 @@ def create_support_ticket(request):
         if not all([name, email, message]):
             return JsonResponse(error_response("Name, email, and message are required"), status=400)
 
-        # Combined IP + email rate limiting
+        # Combined IP + email rate limiting (fail closed if Redis unavailable)
         x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
         if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0].strip()
+            ip = x_forwarded_for.split(',')[0].strip() or request.META.get('REMOTE_ADDR', 'unknown')
         else:
             ip = request.META.get('REMOTE_ADDR', 'unknown')
 
         redis_key = f"rl:create_ticket:{ip}:{email}"
+        if redis_client is None:
+            logger.error("Redis rate limit error in create_support_ticket (NoneType)")
+            return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
         try:
             current = redis_client.incr(redis_key)
-            if current == 1:
-                redis_client.expire(redis_key, 60)
-            if current > 5:
-                # Mask email for safe logging/debugging: show first 2 chars + domain
-                parts = email.split('@') if '@' in email else [email, '']
-                masked_email = parts[0][:2] + '***@' + parts[1] if parts[1] else parts[0][:2] + '***'
-                return JsonResponse({
-                    "success": False,
-                    "error": "Too many requests. Please try again later.",
-                    "data": {
-                        "action": "create_support_ticket",
-                        "retry_after_seconds": redis_client.ttl(redis_key),
-                        "identifier": masked_email
-                    }
-                }, status=429)
         except Exception as rl_err:
-            logger.warning("Redis rate limit error in admin_login (%s)", type(rl_err).__name__)
+            logger.error("Redis rate limit error in create_support_ticket (%s)", type(rl_err).__name__)
+            return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
+        if current == 1:
+            try:
+                redis_client.expire(redis_key, 60)
+            except Exception as rl_err:
+                logger.error("Redis rate limit error in create_support_ticket (%s)", type(rl_err).__name__)
+                try:
+                    redis_client.delete(redis_key)
+                except Exception as cleanup_err:
+                    logger.warning("Redis rate limit cleanup failed in create_support_ticket (%s)", type(cleanup_err).__name__)
+                return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
+        if current > 5:
+            try:
+                raw_ttl = redis_client.ttl(redis_key)
+                retry_after = int(raw_ttl) if not isinstance(raw_ttl, bool) and int(raw_ttl) > 0 else 60
+            except Exception:
+                retry_after = 60
+            # Mask email for safe logging/debugging: show first 2 chars + domain
+            parts = email.split('@') if '@' in email else [email, '']
+            masked_email = parts[0][:2] + '***@' + parts[1] if parts[1] else parts[0][:2] + '***'
+            return JsonResponse({
+                "success": False,
+                "error": "Too many requests. Please try again later.",
+                "data": {
+                    "action": "create_support_ticket",
+                    "retry_after_seconds": retry_after,
+                    "identifier": masked_email
+                }
+            }, status=429)
 
         initial_msg = {
             "sender": "user",
@@ -649,7 +690,7 @@ def admin_unban_from_ticket(request):
         ticket.messages = current_msgs
         ticket.status = "resolved"
         ticket.resolved_at = timezone.now()
-        ticket.resolved_by = getattr(request, 'admin_email', 'admin@between.com')
+        ticket.resolved_by = getattr(request, 'admin_email', None) or 'unknown'
         ticket.save()
 
         return JsonResponse(success_response({

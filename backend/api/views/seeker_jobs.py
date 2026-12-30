@@ -42,6 +42,7 @@ from api.services.email_service import (
     send_application_confirmation_to_seeker,
     send_high_match_alert_to_recruiter,
 )
+from api.services.private_documents import sanitize_public_branding_value
 from models.schemas import success_response, error_response
 
 logger = logging.getLogger(__name__)
@@ -180,7 +181,11 @@ def _session_to_job(session: Session, match_score=None, applied=False, is_saved=
         "job_title": session.job_title,
         "company_id": str(session.company.id) if session.company else None,
         "company_name": session.company.name if session.company else "Between Partner",
-        "company_logo_path": session.company.logo_path if session.company else None,
+        "company_logo_path": (
+            sanitize_public_branding_value(session.company.logo_path, "companies") or None
+            if session.company
+            else None
+        ),
         "job_description": session.job_description[:500] + "..." if len(session.job_description) > 500 else session.job_description,
         "full_description": session.job_description,
         "status": session.status,

@@ -243,10 +243,19 @@ export default function SettingsPage() {
   const activePlan = currentSub?.plan || company?.tier || tier || "free";
 
   const handleLogoChange = (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (file) {
-      if (file.size > 5 * 1024 * 1024) {
-        toast.error("Image must be smaller than 5MB");
+      const allowedTypes = ["image/png", "image/jpeg", "image/jpg", "image/webp"];
+      const allowedExts = [".png", ".jpg", ".jpeg", ".webp"];
+      const mime = (file.type || "").toLowerCase();
+      const fileName = (file.name || "").toLowerCase();
+      const isAllowed = allowedExts.some((ext) => fileName.endsWith(ext)) && (!mime || allowedTypes.includes(mime));
+      if (!isAllowed) {
+        toast.error("Please upload a PNG, JPG, JPEG, or WEBP image");
+        return;
+      }
+      if (file.size > 2 * 1024 * 1024) {
+        toast.error("File size must be under 2 MB");
         return;
       }
       setLogoFile(file);
@@ -443,12 +452,12 @@ export default function SettingsPage() {
                         <Upload size={12} className="inline mr-1.5" /> Upload Image
                         <input 
                           type="file" 
-                          accept="image/*" 
+                          accept="image/png, image/jpeg, image/webp" 
                           onChange={handleLogoChange} 
                           className="hidden" 
                         />
                       </label>
-                      <span className="text-[9px] text-gray-400 font-medium">PNG, JPG, JPEG, SVG or WEBP up to 5MB</span>
+                      <span className="text-[9px] text-gray-400 font-medium">PNG, JPG, JPEG, or WEBP up to 2 MB</span>
                     </div>
                   </div>
                 </div>

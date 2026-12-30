@@ -8,11 +8,16 @@ export default function DragDropAvatarUploader({ currentAvatar, fullName, onUplo
 
   const handleFile = (file) => {
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      return toast.error("Please upload an image file (PNG, JPG, WEBP)");
+    const allowedTypes = ["image/png", "image/jpeg", "image/jpg", "image/webp"];
+    const allowedExts = [".png", ".jpg", ".jpeg", ".webp"];
+    const mime = (file.type || "").toLowerCase();
+    const fileName = (file.name || "").toLowerCase();
+    const isAllowed = allowedExts.some((ext) => fileName.endsWith(ext)) && (!mime || allowedTypes.includes(mime));
+    if (!isAllowed) {
+      return toast.error("Please upload a PNG, JPG, JPEG, or WEBP image");
     }
-    if (file.size > 5 * 1024 * 1024) {
-      return toast.error("File size must be under 5 MB");
+    if (file.size > 2 * 1024 * 1024) {
+      return toast.error("File size must be under 2 MB");
     }
 
     // Instant local preview
@@ -68,7 +73,7 @@ export default function DragDropAvatarUploader({ currentAvatar, fullName, onUplo
       <div className="flex-1 text-center sm:text-left space-y-1">
         <h4 className="text-sm font-bold text-gray-900 dark:text-gray-100">Profile Avatar Photo</h4>
         <p className="text-xs text-gray-500 dark:text-gray-400">
-          Drag and drop an image here, or click to browse. Max 5MB (PNG, JPG, WEBP).
+          Drag and drop an image here, or click to browse. Max 2 MB (PNG, JPG, JPEG, WEBP).
         </p>
         <div className="pt-2 flex items-center justify-center sm:justify-start gap-3">
           <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-xs font-bold text-gray-800 dark:text-gray-200 cursor-pointer transition-colors">

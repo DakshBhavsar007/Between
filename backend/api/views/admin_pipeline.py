@@ -149,7 +149,8 @@ def pipeline_meta(request):
             role__in=sorted(ELIGIBLE_ASSIGNEE_ROLES),
         ).order_by("full_name", "email")
     ]
-    bootstrap_admin = normalize_email(os.getenv("ADMIN_EMAIL", ""))
+    from api.apps import normalize_admin_email
+    bootstrap_admin = normalize_admin_email(os.getenv("ADMIN_EMAIL"))
     if (
         bootstrap_admin
         and email

@@ -10,6 +10,10 @@ from api.models import DeveloperAccount, DeveloperAPIKey, BillingSubscription, C
 from api.decorators import require_developer_jwt, JWT_SECRET, JWT_ALGORITHM, rate_limit_ip
 from models.schemas import success_response, error_response
 from api.services.email_service import send_welcome_email
+from api.services.private_documents import (
+    sanitize_public_branding_value,
+    validate_profile_branding_value,
+)
 
 import logging
 logger = logging.getLogger(__name__)
@@ -179,7 +183,7 @@ def login(request):
             "company_name": getattr(dev, "company_name", ""),
             "email": dev.email,
             "tier": dev.tier,
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
             "website_url": getattr(dev, "website_url", "") or "",
             "is_verified": getattr(dev, "is_verified", True),
             "email_verified": getattr(dev, "email_verified", True),
@@ -201,7 +205,7 @@ def get_me(request):
             "full_name": getattr(dev, "full_name", "") or getattr(dev, "company_name", ""),
             "company_name": getattr(dev, "company_name", ""),
             "email": getattr(dev, "email", ""),
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
             "tier": getattr(dev, "tier", "free"),
             "is_verified": getattr(dev, "is_verified", False),
             "phone_verified": getattr(dev, "phone_verified", False),
@@ -232,8 +236,13 @@ def patch_me(request):
             dev.website_url = data["website_url"]
         if "allowed_domains" in data and data["allowed_domains"] is not None:
             dev.allowed_domains = data["allowed_domains"]
-        if "avatar_path" in data and data["avatar_path"] is not None:
-            dev.avatar_path = data["avatar_path"]
+        if "avatar_path" in data:
+            ok, normalized_avatar = validate_profile_branding_value(
+                data.get("avatar_path"), "developers", dev.id
+            )
+            if not ok:
+                return JsonResponse(error_response("Invalid avatar_path format"), status=400)
+            dev.avatar_path = normalized_avatar if normalized_avatar else ""
 
         dev.save()
 
@@ -241,7 +250,7 @@ def patch_me(request):
             "message": "Profile updated",
             "full_name": getattr(dev, "full_name", "") or dev.company_name,
             "company_name": dev.company_name,
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
             "website_url": dev.website_url,
             "allowed_domains": dev.allowed_domains
         }))

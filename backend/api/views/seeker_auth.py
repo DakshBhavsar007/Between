@@ -135,12 +135,15 @@ def _seeker_dict(seeker: JobSeekerAccount) -> dict:
     hired_app = seeker.applications.filter(status="hired", accepted_terms=True).first() if hasattr(seeker, "applications") else None
     hired_by = hired_app.session.company.name if hired_app and hired_app.session.company else None
 
+    from api.services.private_documents import sanitize_public_branding_value
+    safe_avatar = sanitize_public_branding_value(seeker.avatar_path, "seekers") or None
+
     return {
         "id": str(seeker.id),
         "full_name": seeker.full_name,
         "email": seeker.email,
-        "avatar_path": seeker.avatar_path,
-        "avatar_url": seeker.avatar_path,
+        "avatar_path": safe_avatar,
+        "avatar_url": safe_avatar,
         "phone": seeker.phone,
         "location": seeker.location,
         "headline": seeker.headline,

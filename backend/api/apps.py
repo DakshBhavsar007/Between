@@ -1,12 +1,31 @@
 from django.apps import AppConfig
 from django.db.models.signals import post_migrate
 
+def _strip_paired_quotes(value) -> str:
+    s = (value or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def normalize_admin_email(value) -> str:
+    return _strip_paired_quotes(value).lower()
+
+
+def normalize_admin_password(value) -> str:
+    return _strip_paired_quotes(value)
+
+
+def normalize_admin_username(value, default: str = "admin") -> str:
+    return _strip_paired_quotes(value) or default
+
+
 def ensure_default_superuser(sender=None, **kwargs):
     import os
     try:
-        admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().strip('"\'').lower()
-        admin_password = (os.getenv("ADMIN_PASSWORD") or "").strip().strip('"\'')
-        username = (os.getenv("ADMIN_USERNAME") or "admin").strip().strip('"\'')
+        admin_email = normalize_admin_email(os.getenv("ADMIN_EMAIL"))
+        admin_password = normalize_admin_password(os.getenv("ADMIN_PASSWORD"))
+        username = normalize_admin_username(os.getenv("ADMIN_USERNAME"))
 
         # Fail closed: never activate hardcoded credentials or touch existing accounts when unset.
         if not admin_email or not admin_password:

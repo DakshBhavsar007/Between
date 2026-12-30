@@ -5,6 +5,7 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from api.models import Company, Session, JobApplication, Notification, JobSeekerAccount, Review
 from api.views.seeker_auth import require_seeker_jwt
+from api.services.private_documents import sanitize_public_branding_value
 from models.schemas import success_response, error_response
 from django.db.models import Avg, Count
 
@@ -64,7 +65,7 @@ def _serialize_company(company, is_following=False, active_sessions=None, follow
         "company_size": company.company_size or "50-200",
         "founded_year": company.founded_year or 2020,
         "website_url": company.website_url or "https://example.com",
-        "logo_path": company.logo_path,
+        "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
         "openings": len(open_jobs),
         "open_jobs": open_jobs,
         "is_following": is_following,

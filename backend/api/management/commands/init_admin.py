@@ -1,17 +1,23 @@
 import os
 import logging
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.contrib.auth.models import User
 
 logger = logging.getLogger(__name__)
 
 class Command(BaseCommand):
-    help = 'Creates or updates the Django admin superuser automatically from environment variables.'
+    help = 'Creates the Django admin superuser from environment variables without overwriting existing accounts.'
 
     def handle(self, *args, **options):
-        username = (os.getenv("ADMIN_USERNAME") or "admin").strip().strip('"\'')
-        email = (os.getenv("ADMIN_EMAIL") or "").strip().strip('"\'').lower()
-        password = (os.getenv("ADMIN_PASSWORD") or "").strip().strip('"\'')
+        from api.apps import (
+            normalize_admin_email,
+            normalize_admin_password,
+            normalize_admin_username,
+        )
+
+        username = normalize_admin_username(os.getenv("ADMIN_USERNAME"))
+        email = normalize_admin_email(os.getenv("ADMIN_EMAIL"))
+        password = normalize_admin_password(os.getenv("ADMIN_PASSWORD"))
 
         # Fail closed: never activate hardcoded credentials when bootstrap env vars are unset.
         if not email or not password:
@@ -35,5 +41,5 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.NOTICE(msg))
                 logger.info("Superuser '%s' already exists; skipped password reset.", user.username)
         except Exception as e:
-            self.stdout.write(self.style.ERROR("Error initializing superuser."))
             logger.error("Error initializing superuser (%s).", type(e).__name__)
+            raise CommandError("Error initializing superuser.") from None

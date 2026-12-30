@@ -45,18 +45,37 @@ _VALID_TYPES = {c[0] for c in RecruitmentEmailTemplateType.choices}
 
 
 def _check_admin_mail_rate_limit(admin_email: str, bucket: str, limit: int, window_seconds: int):
-    """Redis rate limit returning (allowed, retry_after). Fails open cleanly if Redis is down."""
+    """Redis rate limit returning (state, retry_after) where state in {'ok', 'limited', 'unavailable'}.
+
+    Fails closed when Redis is unavailable so bulk/test email sending cannot bypass throttling.
+    """
     key = f"rl:admin_mail:{bucket}:{admin_email}"
+    if redis_client is None:
+        logger.error("Admin mail rate limit unavailable (%s): redis_client is None", bucket)
+        return "unavailable", window_seconds
     try:
         current = redis_client.incr(key)
-        if current == 1:
-            redis_client.expire(key, window_seconds)
-        if current > limit:
-            ttl = redis_client.ttl(key)
-            return False, max(1, int(ttl)) if ttl and ttl > 0 else window_seconds
     except Exception as exc:
-        logger.warning("Admin mail rate limit unavailable (%s): %s", bucket, type(exc).__name__)
-    return True, 0
+        logger.error("Admin mail rate limit unavailable (%s): %s", bucket, type(exc).__name__)
+        return "unavailable", window_seconds
+    if current == 1:
+        try:
+            redis_client.expire(key, window_seconds)
+        except Exception as exc:
+            logger.error("Admin mail rate limit unavailable (%s): %s", bucket, type(exc).__name__)
+            try:
+                redis_client.delete(key)
+            except Exception as cleanup_exc:
+                logger.warning("Admin mail rate limit cleanup failed (%s): %s", bucket, type(cleanup_exc).__name__)
+            return "unavailable", window_seconds
+    if current > limit:
+        try:
+            raw_ttl = redis_client.ttl(key)
+            retry_after = max(1, int(raw_ttl)) if not isinstance(raw_ttl, bool) and int(raw_ttl) > 0 else window_seconds
+        except Exception:
+            retry_after = window_seconds
+        return "limited", retry_after
+    return "ok", 0
 
 
 def _resolve_template_payload(data: dict) -> dict:
@@ -317,9 +336,11 @@ def recruitment_mail_send_test(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
-    admin_email = getattr(request, "admin_email", "admin@between.com")
-    allowed, retry_after = _check_admin_mail_rate_limit(admin_email, "test_send", limit=10, window_seconds=300)
-    if not allowed:
+    admin_email = getattr(request, "admin_email", None) or "unknown"
+    rl_state, retry_after = _check_admin_mail_rate_limit(admin_email, "test_send", limit=10, window_seconds=300)
+    if rl_state == "unavailable":
+        return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
+    if rl_state == "limited":
         return JsonResponse(
             {
                 "success": False,
@@ -391,9 +412,11 @@ def recruitment_mail_send(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
-    admin_email = getattr(request, "admin_email", "admin@between.com")
-    allowed, retry_after = _check_admin_mail_rate_limit(admin_email, "bulk_send", limit=5, window_seconds=300)
-    if not allowed:
+    admin_email = getattr(request, "admin_email", None) or "unknown"
+    rl_state, retry_after = _check_admin_mail_rate_limit(admin_email, "bulk_send", limit=5, window_seconds=300)
+    if rl_state == "unavailable":
+        return JsonResponse(error_response("Rate limiting service temporarily unavailable."), status=503)
+    if rl_state == "limited":
         return JsonResponse(
             {
                 "success": False,

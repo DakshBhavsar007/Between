@@ -18,6 +18,7 @@ import binascii
 import hashlib
 import hmac
 import os
+import re
 import time
 import uuid
 from typing import Optional, Set
@@ -32,6 +33,129 @@ _BRANDING_EXT_TO_MIME = {
 }
 
 _ALLOWED_BRANDING_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+
+_BRANDING_ENTITY_PREFIX = {
+    "companies": "logo",
+    "developers": "avatar",
+    "seekers": "avatar",
+}
+
+_UUID_LOWER_PAT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_BRANDING_UPLOAD_PATH_RE = re.compile(
+    rf"^/uploads/(companies|developers|seekers)/({_UUID_LOWER_PAT})/(logo|avatar)_([0-9a-f]{{32}})\.(png|jpg|jpeg|webp)$"
+)
+
+_MAX_BRANDING_DATA_URI_LEN = ((MAX_BRANDING_IMAGE_BYTES + 2) // 3) * 4 + 4 + 64
+
+
+def is_valid_branding_upload_path(
+    value: Optional[str],
+    expected_entity_type: Optional[str] = None,
+    expected_entity_id=None,
+) -> bool:
+    """Strictly validate an application branding upload path.
+
+    Accepts ONLY:
+      /uploads/(companies|developers|seekers)/<lowercase-uuid>/(logo|avatar)_<32-lowercase-hex>.(png|jpg|jpeg|webp)
+    Enforces exact entity<->prefix mapping and optional owner binding.
+    """
+    if not value or not isinstance(value, str):
+        return False
+    match = _BRANDING_UPLOAD_PATH_RE.fullmatch(value)
+    if not match:
+        return False
+
+    entity_type, entity_id, file_prefix, _file_hex, _ext = match.groups()
+    if _BRANDING_ENTITY_PREFIX.get(entity_type) != file_prefix:
+        return False
+
+    if expected_entity_type is not None:
+        norm_expected_type = str(expected_entity_type).strip().lower()
+        if norm_expected_type not in _BRANDING_ENTITY_PREFIX or entity_type != norm_expected_type:
+            return False
+
+    if expected_entity_id is not None:
+        try:
+            norm_expected_id = str(uuid.UUID(str(expected_entity_id)))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        if entity_id != norm_expected_id:
+            return False
+
+    return True
+
+
+def validate_profile_branding_value(
+    value,
+    expected_entity_type: str,
+    expected_entity_id,
+) -> tuple[bool, Optional[str]]:
+    """Validate a profile PATCH/PUT branding image value (logo_path / avatar_path).
+
+    Returns (ok, normalized_value_or_none):
+    - None -> (True, None)
+    - "" -> (True, "")
+    - Own-account /uploads/... branding path -> (True, stripped_path)
+    - Strictly validated data:image/(png|jpeg|jpg|webp);base64,... -> (True, stripped_uri)
+    - Everything else (external URLs, GIF/SVG/HTML, traversal, malformed, cross-account,
+      control chars, oversized, non-strings) -> (False, None)
+    """
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    if value == "":
+        return True, ""
+    if len(value) > _MAX_BRANDING_DATA_URI_LEN:
+        return False, None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False, None
+
+    stripped = value.strip()
+    if not stripped:
+        return False, None
+
+    if is_valid_branding_upload_path(
+        stripped,
+        expected_entity_type=expected_entity_type,
+        expected_entity_id=expected_entity_id,
+    ):
+        return True, stripped
+
+    if decode_and_validate_base64_image(stripped) is not None:
+        return True, stripped
+
+    return False, None
+
+
+def sanitize_public_branding_value(
+    value,
+    expected_entity_type: Optional[str] = None,
+) -> str:
+    """Sanitize a stored branding image reference for public/read API responses.
+
+    Allows only strict application /uploads/... branding paths (matching
+    expected_entity_type when supplied) and validated PNG/JPEG/WEBP base64 URIs.
+    Returns "" for empty or unsafe values.
+    """
+    if not value or not isinstance(value, str):
+        return ""
+    if len(value) > _MAX_BRANDING_DATA_URI_LEN:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return ""
+
+    stripped = value.strip()
+    if not stripped:
+        return ""
+
+    if is_valid_branding_upload_path(stripped, expected_entity_type=expected_entity_type):
+        return stripped
+
+    if decode_and_validate_base64_image(stripped) is not None:
+        return stripped
+
+    return ""
 
 
 def detect_branding_image_mime(raw_bytes: Optional[bytes]) -> Optional[str]:

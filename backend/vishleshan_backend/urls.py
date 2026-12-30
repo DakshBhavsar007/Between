@@ -1,11 +1,12 @@
+import errno
 import os
 import re
+import stat
 import uuid
 import logging
 from django.contrib import admin
 from django.urls import path, include, re_path
-from django.views.static import serve
-from django.http import HttpResponse, JsonResponse
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -78,37 +79,96 @@ def custom_serve_uploads(request, path, document_root=None, **kwargs):
         )
 
     safe_root = os.path.realpath(os.path.abspath(document_root))
-    candidate_path = os.path.join(safe_root, *norm_rel.split("/"))
-    if os.path.islink(candidate_path):
+    parts = norm_rel.split("/")
+    if len(parts) != 3:
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied."},
+            status=403,
+        )
+
+    try:
+        current = safe_root
+        for part in parts:
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return JsonResponse(
+                    {"success": False, "data": None, "error": "Access denied."},
+                    status=403,
+                )
+        candidate_path = current
+        abs_candidate = os.path.abspath(candidate_path)
+        real_candidate = os.path.realpath(candidate_path)
+        expected_dir = os.path.join(safe_root, parts[0], parts[1])
+        if (
+            os.path.normcase(real_candidate) != os.path.normcase(abs_candidate)
+            or os.path.commonpath([os.path.normcase(safe_root), os.path.normcase(real_candidate)]) != os.path.normcase(safe_root)
+            or os.path.commonpath([os.path.normcase(expected_dir), os.path.normcase(real_candidate)]) != os.path.normcase(expected_dir)
+            or os.path.normcase(os.path.dirname(real_candidate)) != os.path.normcase(expected_dir)
+        ):
+            return JsonResponse(
+                {"success": False, "data": None, "error": "Access denied."},
+                status=403,
+            )
+    except (ValueError, OSError):
         return JsonResponse(
             {"success": False, "data": None, "error": "Access denied."},
             status=403,
         )
 
     safe_path = resolve_contained_path(norm_rel, document_root, IMAGE_EXTENSIONS)
-    if not safe_path:
+    if not safe_path or os.path.normcase(safe_path) != os.path.normcase(real_candidate):
         return JsonResponse(
             {"success": False, "data": None, "error": "Access denied."},
             status=403,
         )
 
     claimed_ext = f".{ext_name.lower()}"
-    if os.path.isfile(safe_path):
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = None
+    try:
+        fd = os.open(safe_path, open_flags)
+    except FileNotFoundError:
+        fd = None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+            return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
+        logger.warning("Public branding image open failed (%s)", type(exc).__name__)
+        return _svg_placeholder_response()
+
+    if fd is not None:
+        fh = None
         try:
-            file_size = os.path.getsize(safe_path)
-            if file_size <= 0 or file_size > MAX_BRANDING_IMAGE_BYTES:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
-            with open(safe_path, "rb") as fh:
-                head = fh.read(16)
-            if not validate_branding_image_bytes(head, claimed_ext, max_bytes=MAX_BRANDING_IMAGE_BYTES):
+            if st.st_size <= 0 or st.st_size > MAX_BRANDING_IMAGE_BYTES:
                 return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
-            resp = serve(request, norm_rel, document_root=safe_root, **kwargs)
+            fh = os.fdopen(fd, "rb")
+            fd = None
+            head = fh.read(16)
+            detected_mime = validate_branding_image_bytes(head, claimed_ext, max_bytes=MAX_BRANDING_IMAGE_BYTES)
+            if not detected_mime:
+                return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
+            fh.seek(0)
+            resp = FileResponse(fh, content_type=detected_mime)
+            resp["Content-Length"] = str(st.st_size)
             resp["X-Content-Type-Options"] = "nosniff"
             resp["Cache-Control"] = "public, max-age=300"
+            fh = None
             return resp
         except Exception as e:
             logger.warning("Public branding image serve failed (%s)", type(e).__name__)
             return _svg_placeholder_response()
+        finally:
+            if fh is not None:
+                fh.close()
+            elif fd is not None:
+                os.close(fd)
 
     # Dynamic DB base64 reconstruction ONLY for strictly validated branding images
     etype_lower = entity_type.lower()
