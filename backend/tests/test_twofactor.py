@@ -82,7 +82,8 @@ class TwoFactorTest(TestCase):
 
         res = twofactor_service.verify_otp("session-12345", "111111")
         self.assertFalse(res["success"])
-        self.assertEqual(res["error"], "OTP Mismatch")
+        self.assertEqual(res["error"], "Invalid verification code")
+        self.assertNotIn("OTP Mismatch", res["error"])
 
     @patch("httpx.get")
     def test_verify_otp_expired_session(self, mock_get):
@@ -97,7 +98,8 @@ class TwoFactorTest(TestCase):
 
         res = twofactor_service.verify_otp("expired-session-id", "123456")
         self.assertFalse(res["success"])
-        self.assertEqual(res["error"], "Invalid API / SessionId Combination - No Entry Exists")
+        self.assertEqual(res["error"], "Invalid verification code")
+        self.assertNotIn("Invalid API / SessionId Combination", res["error"])
 
     @patch("httpx.get")
     def test_send_otp_api_failure_fallback_triggered(self, mock_get):
@@ -119,7 +121,12 @@ class TwoFactorTest(TestCase):
             data=json.dumps(data),
             content_type="application/json"
         )
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 503)
         res_json = response.json()
-        self.assertTrue(res_json["success"])
-        self.assertIn("Simulated OTP", res_json["data"]["message"])
+        self.assertFalse(res_json["success"])
+        body_text = response.content.decode("utf-8")
+        self.assertNotIn("Simulated OTP", body_text)
+        self.assertNotIn("Internal Server Error", body_text)
+        self.assertIsNone(cache.get("phone_otp:seeker:dakshbhavsar2712@gmail.com"))
+        self.assertIsNone(cache.get("phone_otp:seeker:+918849538117"))
+        self.assertIsNone(cache.get("twofactor_session:seeker:+918849538117"))

@@ -9,6 +9,7 @@ import tempfile
 from datetime import timedelta
 from functools import wraps
 
+from django.db import transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -78,6 +79,7 @@ def require_test_token(view_func):
 # ─── COMPANY SIDE ENDPOINTS ───────────────────────────────────────────────────
 
 @csrf_exempt
+@require_api_key
 def recommend_rounds(request, session_id):
     """
     POST /api/v1/sessions/<session_id>/recommend-rounds
@@ -91,21 +93,24 @@ def recommend_rounds(request, session_id):
             data = json.loads(request.body)
             job_title = data.get("job_title", "")
             job_description = data.get("job_description", "")
-        except Exception as e:
+        except Exception:
             return JsonResponse(error_response("Invalid JSON"), status=400)
-        
+
         agent = RoundRecommendationAgent()
         recommendation = agent.recommend(job_title, job_description)
         return JsonResponse(success_response(recommendation))
+
+    try:
+        uuid.UUID(str(session_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid session ID"), status=400)
 
     session = Session.objects.filter(id=session_id).first()
     if not session:
         return JsonResponse(error_response("Session not found"), status=404)
 
-    # Verify ownership if request.company is set via API key
-    if hasattr(request, "company") and request.company:
-        if str(session.company_id) != str(request.company.id):
-            return JsonResponse(error_response("Permission denied"), status=403)
+    if str(session.company_id) != str(request.company.id):
+        return JsonResponse(error_response("Permission denied"), status=403)
 
     agent = RoundRecommendationAgent()
     recommendation = agent.recommend(session.job_title, session.job_description)
@@ -519,10 +524,10 @@ def generate_interview_questions(request, session_id, round_id):
     except Exception as e:
         return JsonResponse(error_response(f"Invalid JSON: {str(e)}"), status=400)
 
-    # Resolve candidate resume context if candidate_id is provided
+    # Resolve candidate resume context strictly within this session
     candidate_resume = {}
     if candidate_id:
-        candidate = Candidate.objects.filter(id=candidate_id).first()
+        candidate = Candidate.objects.filter(id=candidate_id, session=session).first()
         if candidate:
             candidate_resume = candidate.raw_resume_data or {}
 
@@ -934,6 +939,15 @@ def run_code(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    from api.services.piston_sandbox import (
+        SANDBOX_UNAVAILABLE_MSG,
+        SandboxUnavailableError,
+        _is_external_execution_enabled,
+        execute_in_piston,
+    )
+    if not _is_external_execution_enabled():
+        return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
+
     try:
         data = json.loads(request.body)
         code = data.get("code")
@@ -975,15 +989,25 @@ def run_code(request):
 
     call_override = PROBLEM_CALL_MAPPING.get(slug, {}).get(language)
 
-    from api.services.piston_sandbox import execute_in_piston
-    all_passed, run_results, user_stdout, user_stderr, elapsed_seconds, peak_memory_kb = execute_in_piston(
-        code=code,
-        language=language,
-        test_cases=test_cases,
-        func_name=func_name,
-        call_code_override=call_override,
-        is_custom_run=is_custom_run
+    from api.services.piston_sandbox import (
+        SANDBOX_UNAVAILABLE_MSG,
+        SandboxUnavailableError,
+        _is_external_execution_enabled,
+        execute_in_piston,
     )
+    if not _is_external_execution_enabled():
+        return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
+    try:
+        all_passed, run_results, user_stdout, user_stderr, elapsed_seconds, peak_memory_kb = execute_in_piston(
+            code=code,
+            language=language,
+            test_cases=test_cases,
+            func_name=func_name,
+            call_code_override=call_override,
+            is_custom_run=is_custom_run
+        )
+    except SandboxUnavailableError:
+        return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
 
     return JsonResponse(success_response({
         "all_passed": all_passed,
@@ -1140,7 +1164,9 @@ def get_interview_questions(request):
 def submit_interview_answer(request):
     """
     POST /api/v1/test/submit-interview-answer
-    Submits a single transcribed answer and evaluates it in real-time.
+    Submits a single transcribed answer and evaluates it server-side.
+    Enforces round_type, row lock, submitted check, and HEAD time limit
+    (started_at + time_limit_minutes). Never returns evaluation scores.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -1148,17 +1174,32 @@ def submit_interview_answer(request):
     attempt = request.attempt
     sr = request.round
 
+    if sr.round_type != "interview":
+        return JsonResponse(error_response("This endpoint is only valid for interview rounds"), status=403)
+
     try:
         data = json.loads(request.body)
         q_idx = int(data.get("question_index"))
         answer_text = data.get("answer_text", "")
         audio_path = data.get("audio_path", "")
-    except Exception as e:
+    except Exception:
         return JsonResponse(error_response("Invalid JSON"), status=400)
 
-    questions = sr.interview_questions
+    questions = sr.interview_questions or []
     if q_idx < 0 or q_idx >= len(questions):
         return JsonResponse(error_response("Invalid question index"), status=400)
+
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().select_related("round", "round__session").get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        if locked.started_at is not None and time_limit > 0:
+            if timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+                return JsonResponse(
+                    {"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."},
+                    status=403,
+                )
 
     question_obj = questions[q_idx]
     expected_keywords = question_obj.get("expected_keywords", [])
@@ -1171,15 +1212,7 @@ def submit_interview_answer(request):
         job_title=sr.session.job_title
     )
 
-    # Save to candidate attempt transcript
-    transcript = attempt.interview_transcript or []
-    # Replace if index already answered (e.g. retry) or append
-    existing_idx = None
-    for i, t in enumerate(transcript):
-        if t.get("question_index") == q_idx:
-            existing_idx = i
-            break
-
+    now_iso = timezone.now().isoformat()
     answer_record = {
         "question_index": q_idx,
         "q": question_obj.get("q"),
@@ -1191,19 +1224,32 @@ def submit_interview_answer(request):
         "keywords_hit": eval_res.get("keywords_hit", []),
         "keywords_missed": eval_res.get("keywords_missed", []),
         "feedback": eval_res.get("feedback"),
-        "asked_at": timezone.now().isoformat(),  # simplified timestamps
-        "answered_at": timezone.now().isoformat()
+        "asked_at": now_iso,
+        "answered_at": now_iso,
     }
 
-    if existing_idx is not None:
-        transcript[existing_idx] = answer_record
-    else:
-        transcript.append(answer_record)
+    with transaction.atomic():
+        locked = ApplicantRoundAttempt.objects.select_for_update().get(id=attempt.id)
+        if locked.status in ("submitted", "evaluated", "completed") or locked.submitted_at is not None:
+            return JsonResponse(error_response("This attempt has already been submitted."), status=409)
+        transcript = list(locked.interview_transcript or [])
+        existing_idx = None
+        for i, t in enumerate(transcript):
+            if t.get("question_index") == q_idx:
+                existing_idx = i
+                break
+        if existing_idx is not None:
+            transcript[existing_idx] = answer_record
+        else:
+            transcript.append(answer_record)
+        locked.interview_transcript = transcript
+        locked.save(update_fields=["interview_transcript"])
 
-    attempt.interview_transcript = transcript
-    attempt.save()
-
-    return JsonResponse(success_response(eval_res))
+    return JsonResponse(success_response({
+        "saved": True,
+        "question_index": q_idx,
+        "feedback": "Thank you for your response. Let's continue.",
+    }))
 
 
 @csrf_exempt
@@ -1342,6 +1388,7 @@ def save_proctoring_flag(request):
 
 
 @csrf_exempt
+@require_api_key
 def upload_question_paper(request):
     """
     POST /api/v1/sessions/upload-question-paper
@@ -1361,8 +1408,19 @@ def upload_question_paper(request):
         if ext not in ["pdf", "docx", "doc", "txt"]:
             return JsonResponse(error_response("Only PDF, DOCX, and TXT files are supported"), status=400)
 
+        session_id = (request.POST.get("session_id") or "").strip() or None
+        if session_id:
+            try:
+                uuid.UUID(session_id)
+            except (ValueError, TypeError, AttributeError):
+                return JsonResponse(error_response("Invalid session ID"), status=400)
+            session = Session.objects.filter(id=session_id).first()
+            if not session:
+                return JsonResponse(error_response("Session not found"), status=404)
+            if str(session.company_id) != str(request.company.id):
+                return JsonResponse(error_response("Permission denied"), status=403)
+
         file_bytes = uploaded_file.read()
-        session_id = request.POST.get("session_id", None)
         category = request.POST.get("category", "general")
         round_type = request.POST.get("round_type", "mcq")
 
@@ -1560,6 +1618,13 @@ def seeker_mock_run_code(request):
     def _inner(request):
         if request.method != "POST":
             return JsonResponse(error_response("Method not allowed"), status=405)
+        from api.services.piston_sandbox import (
+            SANDBOX_UNAVAILABLE_MSG,
+            SandboxUnavailableError,
+            _is_external_execution_enabled,
+        )
+        if not _is_external_execution_enabled():
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
         try:
             data = json.loads(request.body)
             code = data.get("code", "")
@@ -1577,12 +1642,22 @@ def seeker_mock_run_code(request):
         if not problem:
             return JsonResponse(error_response("Problem not found"), status=404)
 
-        all_passed, run_results, user_stdout, user_stderr, elapsed, memory = execute_problem_code(
-            problem=problem,
-            code=code,
-            language=language,
-            custom_input_raw=custom_input
+        from api.services.piston_sandbox import (
+            SANDBOX_UNAVAILABLE_MSG,
+            SandboxUnavailableError,
+            _is_external_execution_enabled,
         )
+        if not _is_external_execution_enabled():
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
+        try:
+            all_passed, run_results, user_stdout, user_stderr, elapsed, memory = execute_problem_code(
+                problem=problem,
+                code=code,
+                language=language,
+                custom_input_raw=custom_input
+            )
+        except SandboxUnavailableError:
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
 
         return JsonResponse(success_response({
             "all_passed": all_passed,
@@ -1984,6 +2059,14 @@ def seeker_run_code(request):
         if request.method != "POST":
             return JsonResponse(error_response("Method not allowed"), status=405)
 
+        from api.services.piston_sandbox import (
+            SANDBOX_UNAVAILABLE_MSG,
+            SandboxUnavailableError,
+            _is_external_execution_enabled,
+        )
+        if not _is_external_execution_enabled():
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
+
         try:
             data = json.loads(request.body)
             code = data.get("code")
@@ -1998,10 +2081,19 @@ def seeker_run_code(request):
         if not problem:
             return JsonResponse(error_response("Problem not found"), status=404)
 
+        from api.services.piston_sandbox import (
+            SANDBOX_UNAVAILABLE_MSG,
+            SandboxUnavailableError,
+            _is_external_execution_enabled,
+        )
+        if not _is_external_execution_enabled():
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
         try:
             all_passed, run_results, user_stdout, user_stderr, elapsed_seconds, peak_memory_kb = execute_problem_code(
                 problem, code, language, custom_input_raw
             )
+        except SandboxUnavailableError:
+            return JsonResponse(error_response(SANDBOX_UNAVAILABLE_MSG), status=503)
         except ValueError as ve:
             return JsonResponse(error_response(str(ve)), status=400)
 

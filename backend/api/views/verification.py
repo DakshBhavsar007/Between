@@ -1,3 +1,4 @@
+import hmac
 import json
 import random
 import logging
@@ -89,8 +90,8 @@ def send_email_otp(request):
         return JsonResponse({'success': True, 'data': {'message': 'Verification code sent successfully to your email.'}})
         
     except Exception as e:
-        logger.error("Failed to send email OTP: %s", e)
-        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+        logger.error("Failed to send email OTP (%s)", type(e).__name__)
+        return JsonResponse({'success': False, 'error': 'Unable to process verification request.'}, status=500)
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "otp_verify")
@@ -113,7 +114,9 @@ def verify_email_otp(request):
         if not saved_otp:
             return JsonResponse({'success': False, 'error': 'Verification code has expired. Please request a new one.'}, status=400)
 
-        if saved_otp != otp_submitted:
+        if not saved_otp or not hmac.compare_digest(
+            str(saved_otp).encode("utf-8"), str(otp_submitted).strip().encode("utf-8")
+        ):
             return JsonResponse({'success': False, 'error': 'Invalid verification code.'}, status=400)
 
         # Mark verified if user exists
@@ -136,8 +139,8 @@ def verify_email_otp(request):
         })
         
     except Exception as e:
-        logger.error("Failed to verify email OTP: %s", e)
-        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+        logger.error("Failed to verify email OTP (%s)", type(e).__name__)
+        return JsonResponse({'success': False, 'error': 'Unable to process verification request.'}, status=500)
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "otp_send")
@@ -216,9 +219,9 @@ def send_phone_otp(request):
                 sms_sent = True
                 session_id = res.get("session_id")
             else:
-                logger.warning("2Factor API failed to send OTP (%s) to %s: %s", method, masked, res.get("error"))
+                logger.warning("2Factor OTP send failed (role=%s, method=%s)", role, method)
         except Exception as e:
-            logger.warning("2Factor send exception (%s), falling back to simulated screen code: %s", method, e)
+            logger.warning("2Factor OTP send exception (role=%s, method=%s, error=%s)", role, method, type(e).__name__)
 
         if sms_sent:
             # Store session_id in cache against phone number (with a 5 minute timeout)
@@ -229,36 +232,25 @@ def send_phone_otp(request):
             cache.set(cache_key_60s, True, timeout=60)
             cache.set(cache_key_daily, daily_count + 1, timeout=86400)
 
-            logger.info("2Factor OTP verification code dispatched to %s via %s. Session ID: %s", masked, method.upper(), session_id)
+            logger.info("2Factor OTP verification code dispatched (role=%s, method=%s)", role, method)
             channel_name = "SMS" if method == "sms" else "Voice Call"
             return JsonResponse({
                 'success': True,
                 'data': {
-                    'message': f'Verification code sent successfully to {normalized_phone} via {channel_name}.',
+                    'message': f'Verification code sent successfully via {channel_name}.',
                 }
             })
-        
-        # Fallback to simulated code on screen (free tier/no credentials/API failure)
-        otp = str(random.randint(100000, 999999))
-        key_identifier = user_email or phone
-        cache_key = f"phone_otp:{role}:{key_identifier}"
-        cache.set(cache_key, otp, timeout=300)  # 5 minutes
 
-        # Apply Rate Limits for simulated OTP as well
-        cache.set(cache_key_60s, True, timeout=60)
-        cache.set(cache_key_daily, daily_count + 1, timeout=86400)
-
-        logger.info("Fallback triggered: Simulated OTP code generated for %s (Demo code: %s)", masked, otp)
+        # Fail closed: never expose simulated/demo OTP codes on SMS failure.
+        logger.warning("Phone OTP unavailable; SMS dispatch failed (role=%s, method=%s)", role, method)
         return JsonResponse({
-            'success': True,
-            'data': {
-                'message': f'Simulated OTP sent to your phone. (Demo code: {otp})',
-            }
-        })
-        
+            'success': False,
+            'error': 'SMS verification service is temporarily unavailable. Please try again later.'
+        }, status=503)
+
     except Exception as e:
-        logger.error("Failed to send phone OTP: %s", e)
-        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+        logger.error("Failed to send phone OTP (%s)", type(e).__name__)
+        return JsonResponse({'success': False, 'error': 'Unable to process verification request.'}, status=500)
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "otp_verify")
@@ -312,24 +304,17 @@ def verify_phone_otp(request):
                 if res.get("success"):
                     verified = True
                     cache.delete(session_cache_key)
-                    logger.info("2Factor OTP verification successful for %s", masked)
+                    logger.info("2Factor OTP verification successful (role=%s)", role)
                 else:
-                    logger.warning("2Factor OTP verification failed for %s: %s", masked, res.get("error"))
-                    return JsonResponse({'success': False, 'error': res.get("error") or 'Invalid verification code.'}, status=400)
+                    logger.warning("2Factor OTP verification failed (role=%s)", role)
+                    return JsonResponse({'success': False, 'error': 'Invalid verification code.'}, status=400)
             except Exception as e:
-                logger.warning("2Factor Verification check failed for %s, trying fallback: %s", masked, e)
+                logger.warning("2Factor OTP verification exception (role=%s, error=%s)", role, type(e).__name__)
+                return JsonResponse({'success': False, 'error': 'Verification service unavailable.'}, status=503)
 
-        # Fallback to local memory cache check
-        if not verified and not session_id:
-            cache_key = f"phone_otp:{role}:{key_identifier}"
-            saved_otp = cache.get(cache_key)
-            if saved_otp and otp_submitted == saved_otp:
-                verified = True
-                cache.delete(cache_key)
-                logger.info("Simulated OTP verification successful for %s", masked)
-
+        # Fallback disabled: fail closed when no active 2Factor session exists.
         if not verified:
-            logger.warning("Invalid OTP verification attempt for %s", masked)
+            logger.warning("Invalid phone OTP verification attempt (role=%s)", role)
             return JsonResponse({'success': False, 'error': 'Invalid or expired verification code.'}, status=400)
         
         # Look up user and mark phone as verified IF they exist
@@ -352,5 +337,5 @@ def verify_phone_otp(request):
         })
         
     except Exception as e:
-        logger.error("Failed to verify phone OTP: %s", e)
-        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+        logger.error("Failed to verify phone OTP (%s)", type(e).__name__)
+        return JsonResponse({'success': False, 'error': 'Unable to process verification request.'}, status=500)

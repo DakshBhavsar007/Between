@@ -107,6 +107,19 @@ def compare_output(actual: Any, expected: Any) -> bool:
     return False
 
 
+SANDBOX_UNAVAILABLE_MSG = "Code execution is temporarily unavailable."
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when sandboxed code execution is disabled or unavailable."""
+
+
+def _is_external_execution_enabled() -> bool:
+    """Strictly opt-in: unset or invalid = disabled (fails closed)."""
+    raw = str(os.environ.get("ENABLE_EXTERNAL_CODE_EXECUTION", "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def _local_python_fallback(
     code: str,
     test_cases: List[Dict[str, Any]],
@@ -114,77 +127,8 @@ def _local_python_fallback(
     call_code_override: str = None,
     is_custom_run: bool = False
 ) -> Tuple[bool, List[Dict[str, Any]], str, str, float, int]:
-    """
-    In-memory Python execution engine. Runs when external OCI sandbox services
-    (Piston/Wandbox) encounter container resource limit errors (crun: clone: Resource temporarily unavailable).
-    """
-    logger.info("Executing Python solution via local engine fallback...")
-    start_t = time.perf_counter()
-
-    safe_globals = {
-        "__builtins__": {
-            "len": len, "range": range, "enumerate": enumerate, "zip": zip,
-            "int": int, "float": float, "str": str, "bool": bool, "list": list,
-            "dict": dict, "set": set, "tuple": tuple, "min": min, "max": max,
-            "sum": sum, "abs": abs, "sorted": sorted, "reversed": reversed,
-            "map": map, "filter": filter, "any": any, "all": all, "isinstance": isinstance,
-            "print": lambda *args, **kwargs: None
-        }
-    }
-    local_vars = {}
-
-    try:
-        exec(code, safe_globals, local_vars)
-    except Exception as e:
-        err_msg = f"Runtime Error: {type(e).__name__}: {str(e)}"
-        return False, [{"passed": False, "error": err_msg}], "", err_msg, round(time.perf_counter() - start_t, 3), 0
-
-    target_func = None
-    if func_name and func_name in local_vars:
-        target_func = local_vars[func_name]
-    else:
-        for obj in list(local_vars.values()):
-            if callable(obj):
-                target_func = obj
-                break
-
-    if not target_func:
-        err_msg = f"Function '{func_name or 'solution'}' not found."
-        return False, [{"passed": False, "error": err_msg}], "", err_msg, round(time.perf_counter() - start_t, 3), 0
-
-    run_results = []
-    all_passed = True
-
-    for idx, tc in enumerate(test_cases):
-        inp = tc.get("input")
-        expected = tc.get("expected_output")
-        try:
-            if isinstance(inp, dict):
-                actual = target_func(**inp)
-            elif isinstance(inp, list):
-                actual = target_func(inp)
-            elif inp is not None:
-                actual = target_func(inp)
-            else:
-                actual = target_func()
-
-            if is_custom_run:
-                run_results.append({"passed": True, "input": inp, "expected": None, "actual": actual})
-            else:
-                passed = compare_output(actual, expected)
-                run_results.append({"passed": passed, "input": inp, "expected": expected, "actual": actual})
-                if not passed:
-                    all_passed = False
-        except Exception as e:
-            all_passed = False
-            run_results.append({
-                "passed": False,
-                "input": inp,
-                "expected": expected,
-                "error": f"{type(e).__name__}: {str(e)}"
-            })
-
-    return all_passed, run_results, "", "", round(time.perf_counter() - start_t, 3), 0
+    """Disabled: untrusted candidate code must never execute inside the Django host."""
+    raise SandboxUnavailableError(SANDBOX_UNAVAILABLE_MSG)
 
 
 def _local_js_fallback(
@@ -192,50 +136,8 @@ def _local_js_fallback(
     test_cases: List[Dict[str, Any]],
     is_custom_run: bool = False
 ) -> Tuple[bool, List[Dict[str, Any]], str, str, float, int]:
-    """
-    Local Node.js execution engine. Runs when external OCI sandbox services fail.
-    """
-    logger.info("Executing JavaScript solution via local Node.js engine fallback...")
-    start_t = time.perf_counter()
-    try:
-        res = subprocess.run(
-            ["node", "-e", runner_script],
-            capture_output=True,
-            text=True,
-            timeout=5.0
-        )
-        stdout = res.stdout or ""
-        stderr = res.stderr or ""
-
-        if "___TEST_RESULTS___" in stdout:
-            parts = stdout.split("___TEST_RESULTS___")
-            user_stdout = parts[0].strip()
-            result_payload = json.loads(parts[1].strip())
-            outputs = result_payload.get("results", [])
-            run_results = []
-            all_passed = True
-
-            for idx, out in enumerate(outputs):
-                tc = test_cases[idx] if idx < len(test_cases) else {}
-                expected = tc.get("expected_output")
-                if out.get("success"):
-                    actual = out.get("output")
-                    if is_custom_run:
-                        run_results.append({"passed": True, "input": tc.get("input"), "expected": None, "actual": actual})
-                    else:
-                        passed = compare_output(actual, expected)
-                        run_results.append({"passed": passed, "input": tc.get("input"), "expected": expected, "actual": actual})
-                        if not passed:
-                            all_passed = False
-                else:
-                    all_passed = False
-                    run_results.append({"passed": False, "input": tc.get("input"), "expected": expected, "error": out.get("error")})
-
-            return all_passed, run_results, user_stdout, stderr, round(time.perf_counter() - start_t, 3), 0
-    except Exception as err:
-        logger.warning("Local JS fallback error: %s", err)
-
-    return False, [{"passed": False, "error": "Execution unavailable."}], "", "Execution error", 0.0, 0
+    """Disabled: untrusted candidate code must never execute inside the Django host."""
+    raise SandboxUnavailableError(SANDBOX_UNAVAILABLE_MSG)
 
 
 def execute_in_piston(
@@ -256,6 +158,10 @@ def execute_in_piston(
     lang_key = language.lower()
     if lang_key not in LANGUAGE_VERSIONS:
         return False, [{"passed": False, "error": f"Unsupported language '{language}'"}], "", "", 0.0, 0
+
+    if not _is_external_execution_enabled():
+        logger.warning("External code execution is disabled; failing closed.")
+        return False, [{"passed": False, "error": SANDBOX_UNAVAILABLE_MSG}], "", SANDBOX_UNAVAILABLE_MSG, 0.0, 0
 
     if not test_cases:
         return True, [], "", "", 0.0, 0
@@ -366,23 +272,10 @@ console.log(JSON.stringify({{results: results, peak_memory_bytes: 0}}));
         if wand_ok and "___TEST_RESULTS___" in stdout and "OCI runtime error" not in stderr and "Resource temporarily unavailable" not in stderr:
             resp_success = True
 
-    # If external container sandboxes failed (due to OCI crun/clone limits on public servers), use Local Fallback Engine
+    # Never fall back to local host execution; fail closed when external sandboxes are unavailable.
     if not resp_success:
-        logger.warning("External sandboxes unavailable or exhausted — activating Local Engine Fallback")
-        if lang_key == "python":
-            return _local_python_fallback(
-                code,
-                test_cases,
-                func_name=func_name,
-                call_code_override=call_code_override,
-                is_custom_run=is_custom_run
-            )
-        elif lang_key in ["javascript", "js"]:
-            return _local_js_fallback(
-                runner_script,
-                test_cases,
-                is_custom_run=is_custom_run
-            )
+        logger.warning("External sandboxes unavailable; failing closed (local fallback disabled).")
+        return False, [{"passed": False, "error": SANDBOX_UNAVAILABLE_MSG}], "", SANDBOX_UNAVAILABLE_MSG, 0.0, 0
 
     elapsed_seconds = time.perf_counter() - start_time
 

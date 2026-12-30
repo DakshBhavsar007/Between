@@ -1072,52 +1072,58 @@ def debug_project_relevance(request):
     """
     POST /api/debug/project-relevance
     Debug endpoint for inspecting the new project relevance scoring logic.
+    Returns 404 when DEBUG=False; requires admin JWT when DEBUG=True.
     """
     from django.conf import settings
     from django.http import Http404
+    from api.decorators import require_admin_jwt
     if not settings.DEBUG:
         raise Http404("Not Found")
 
-    if request.method != "POST":
-        return JsonResponse(error_response("Method not allowed"), status=405)
-        
-    try:
-        body = json.loads(request.body)
-        resume_input = body.get("resume")
-        jd_text = body.get("job_description", "")
-        
-        parsed_data = {}
-        resume_text = ""
-        
-        if isinstance(resume_input, dict):
-            parsed_data = resume_input
-        elif isinstance(resume_input, list):
-            parsed_data = {"projects": resume_input}
-        elif isinstance(resume_input, str):
-            resume_text = resume_input
-            try:
-                parsed_data = json.loads(resume_input)
-                resume_text = ""
-            except Exception:
-                pass
-                
-        agent = AtsCompatibilityAgent()
-        report = agent.analyze(resume_text, parsed_data, jd_text)
-        
-        pr = report.get("detailed_breakdown", {}).get("project_relevance", {})
-        
-        output = {
-            "projects_found": pr.get("projects_found", []),
-            "keywords_extracted": pr.get("project_keywords", []),
-            "semantic_similarity": pr.get("semantic_similarity", 0.0),
-            "technology_overlap": pr.get("technology_overlap", 0.0),
-            "responsibility_overlap": pr.get("responsibility_overlap", 0.0),
-            "final_project_score": pr.get("score", 0.0),
-            "reasoning": [pr.get("reason", "")]
-        }
-        
-        return JsonResponse(success_response(output))
-    except Exception as e:
-        logger.error("Error in debug project relevance endpoint: %s", e)
-        return JsonResponse(error_response(f"Debug failed: {e}"), status=500)
+    @require_admin_jwt
+    def _inner(request):
+        if request.method != "POST":
+            return JsonResponse(error_response("Method not allowed"), status=405)
+
+        try:
+            body = json.loads(request.body)
+            resume_input = body.get("resume")
+            jd_text = body.get("job_description", "")
+
+            parsed_data = {}
+            resume_text = ""
+
+            if isinstance(resume_input, dict):
+                parsed_data = resume_input
+            elif isinstance(resume_input, list):
+                parsed_data = {"projects": resume_input}
+            elif isinstance(resume_input, str):
+                resume_text = resume_input
+                try:
+                    parsed_data = json.loads(resume_input)
+                    resume_text = ""
+                except Exception:
+                    pass
+
+            agent = AtsCompatibilityAgent()
+            report = agent.analyze(resume_text, parsed_data, jd_text)
+
+            pr = report.get("detailed_breakdown", {}).get("project_relevance", {})
+
+            output = {
+                "projects_found": pr.get("projects_found", []),
+                "keywords_extracted": pr.get("project_keywords", []),
+                "semantic_similarity": pr.get("semantic_similarity", 0.0),
+                "technology_overlap": pr.get("technology_overlap", 0.0),
+                "responsibility_overlap": pr.get("responsibility_overlap", 0.0),
+                "final_project_score": pr.get("score", 0.0),
+                "reasoning": [pr.get("reason", "")]
+            }
+
+            return JsonResponse(success_response(output))
+        except Exception as e:
+            logger.error("debug_project_relevance failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("Debug request failed."), status=500)
+
+    return _inner(request)
 

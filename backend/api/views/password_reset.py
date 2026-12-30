@@ -12,7 +12,8 @@ from django.views.decorators.csrf import csrf_exempt
 from passlib.context import CryptContext
 from jose import jwt
 
-from api.models import Company, JobSeekerAccount
+import html
+from api.models import Company, JobSeekerAccount, DeveloperAccount
 from api.decorators import JWT_SECRET, JWT_ALGORITHM, rate_limit_ip
 from api.services.email_service import send_email, build_between_email_html
 from models.schemas import success_response, error_response
@@ -216,17 +217,19 @@ def forgot_password_developer(request):
         if not email:
             return JsonResponse(error_response("Email is required"), status=400)
 
-        company = Company.objects.filter(email=email).first()
-        if company:
-            token = _make_reset_token(company.id, "developer")
+        dev = DeveloperAccount.objects.filter(email=email, is_banned=False).first()
+        if dev:
+            token = _make_reset_token(dev.id, "developer")
             frontend_url = os.getenv("FRONTEND_URL", "https://between.indevs.in")
             reset_link = f"{frontend_url}/developer/reset-password?token={token}&type=developer"
             try:
+                dev_name = dev.full_name or dev.company_name or "Developer"
+                safe_dev_name = html.escape(str(dev_name), quote=True)
                 html_body = build_between_email_html(
                     title="Reset Your Password",
-                    subtitle=f"Developer Account: {company.name}",
+                    subtitle=f"Developer Account: {safe_dev_name}",
                     body_content_html=f"""
-                    <p>Hi <strong>{company.name}</strong>,</p>
+                    <p>Hi <strong>{safe_dev_name}</strong>,</p>
                     <p>We received a request to reset your password for your Between Developer Portal account. Click the button below to set a new password:</p>
                     <p style="font-size: 13px; color: #64748b;">This reset link expires in <strong>{RESET_TOKEN_EXPIRE_MINUTES} minutes</strong>. If you did not request this, you can safely ignore this email.</p>
                     """,
@@ -238,16 +241,17 @@ def forgot_password_developer(request):
                     to_email=email,
                     subject="Reset Your Password — Between Developer Portal",
                     html_body=html_body,
-                    text_body=f"Hi {company.name},\n\nReset your password: {reset_link}\n\n— Between AI Platform"
+                    text_body=f"Hi {dev_name},\n\nReset your password: {reset_link}\n\n— Between AI Platform"
                 )
             except Exception as email_err:
-                logger.warning("Failed to send developer reset email: %s", email_err)
+                logger.warning("Failed to send developer reset email (%s)", type(email_err).__name__)
 
         return JsonResponse(success_response({
             "message": "If an account exists with that email, a reset link has been sent."
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("Developer forgot-password failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -270,13 +274,14 @@ def reset_password_developer(request):
         if not user_id:
             return JsonResponse(error_response("Invalid or expired reset token"), status=400)
 
-        company = Company.objects.filter(id=user_id).first()
-        if not company:
+        dev = DeveloperAccount.objects.filter(id=user_id, is_banned=False).first()
+        if not dev:
             return JsonResponse(error_response("Account not found"), status=404)
 
-        company.password_hash = pwd_context.hash(new_password[:72])
-        company.save(update_fields=["password_hash"])
+        dev.password_hash = pwd_context.hash(new_password[:72])
+        dev.save(update_fields=["password_hash"])
 
         return JsonResponse(success_response({"message": "Password reset successfully. You can now log in."}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("Developer reset-password failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

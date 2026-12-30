@@ -1,13 +1,20 @@
 import json
 import secrets
-import httpx
+import logging
 from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
 from api.models import Webhook, WebhookDeliveryLog
 from api.decorators import require_developer_jwt
+from api.services.ssrf_guard import (
+    SSRFBlockedError,
+    deliver_webhook_safe,
+    validate_outbound_https_url,
+)
 from models.schemas import success_response, error_response
+
+logger = logging.getLogger(__name__)
 
 VALID_EVENTS = [
     "resume.parsed",
@@ -67,11 +74,17 @@ def webhooks_root(request):
             if invalid:
                 return JsonResponse(error_response(f"Invalid events: {', '.join(invalid)}. Valid: {', '.join(VALID_EVENTS)}"), status=400)
 
+            # Validate URL against SSRF policy (HTTPS + public global IP only)
+            try:
+                clean_url, _host, _port, _ips = validate_outbound_https_url(url)
+            except SSRFBlockedError as ssrf_err:
+                return JsonResponse(error_response(str(ssrf_err)), status=400)
+
             secret = secrets.token_hex(32)
 
             webhook = Webhook.objects.create(
                 developer=dev,
-                url=url,
+                url=clean_url,
                 events=events,
                 secret=secret,
                 is_active=True
@@ -102,7 +115,11 @@ def webhook_operations(request, webhook_id):
         if request.method == "PATCH":
             data = json.loads(request.body)
             if "url" in data and data["url"] is not None:
-                webhook.url = data["url"]
+                try:
+                    clean_url, _host, _port, _ips = validate_outbound_https_url(data["url"])
+                except SSRFBlockedError as ssrf_err:
+                    return JsonResponse(error_response(str(ssrf_err)), status=400)
+                webhook.url = clean_url
             if "events" in data and data["events"] is not None:
                 invalid = [e for e in data["events"] if e not in VALID_EVENTS]
                 if invalid:
@@ -149,32 +166,20 @@ def test_webhook(request, webhook_id):
             }
         }
 
-        status_code = None
-        response_body = None
-        error_msg = None
-
-        try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.post(webhook.url, json=test_payload)
-                status_code = resp.status_code
-                response_body = resp.text[:500]
-        except Exception as e:
-            error_msg = str(e)
-            status_code = 0
+        status_code, error_msg = deliver_webhook_safe(webhook, "test", test_payload)
 
         WebhookDeliveryLog.objects.create(
             webhook=webhook,
             event_type="test",
             payload=test_payload,
             status_code=status_code,
-            response_body=response_body,
+            response_body=None,
             error=error_msg
         )
 
         return JsonResponse(success_response({
             "delivered": status_code is not None and 200 <= status_code < 300,
             "status_code": status_code,
-            "response_body": response_body,
             "error": error_msg
         }))
     except Exception as e:
@@ -199,7 +204,7 @@ def webhook_logs(request, webhook_id):
                 "id": str(l.id),
                 "event_type": l.event_type,
                 "status_code": l.status_code,
-                "response_body": l.response_body,
+                "response_body": None,
                 "error": l.error,
                 "created_at": l.created_at.isoformat() if l.created_at else None
             }
