@@ -14,6 +14,8 @@
  */
 
 const VIDEO_MIME_CANDIDATES = [
+  "video/webm;codecs=vp8,opus",
+  "video/webm;codecs=vp9,opus",
   "video/webm;codecs=vp8",
   "video/webm",
   "video/mp4",
@@ -708,6 +710,22 @@ export class ProctoringRecorderController {
       const videoOnlyStream = this.consents.camera ? wrapSingleKindStream(rawVideo, "video") : null;
       const audioOnlyStream = this.consents.microphone ? wrapSingleKindStream(rawAudio, "audio") : null;
 
+      // Mux video + audio tracks together inside the video recorder when both consents
+      // are granted so Admin Camera Review plays synced video + audio in one player,
+      // while keeping the separate audio-only recorder as an independent track/backup.
+      let muxedVideoStream = videoOnlyStream;
+      if (videoOnlyStream && audioOnlyStream && this.consents.camera && this.consents.microphone) {
+        const vTracks = typeof videoOnlyStream.getVideoTracks === "function" ? videoOnlyStream.getVideoTracks() : [];
+        const aTracks = typeof audioOnlyStream.getAudioTracks === "function" ? audioOnlyStream.getAudioTracks() : [];
+        if (vTracks.length > 0 && aTracks.length > 0 && typeof MediaStream !== "undefined") {
+          try {
+            muxedVideoStream = new MediaStream([...vTracks, ...aTracks]);
+          } catch {
+            muxedVideoStream = videoOnlyStream;
+          }
+        }
+      }
+
       if (!MR) {
         this._emitState({
           recorderAvailable: false,
@@ -719,8 +737,8 @@ export class ProctoringRecorderController {
         });
         await this._emitEvent("recorder_unavailable", { reason: "MediaRecorder undefined" });
       } else {
-        if (videoOnlyStream) {
-          this._startKindRecorder("video", videoOnlyStream);
+        if (muxedVideoStream) {
+          this._startKindRecorder("video", muxedVideoStream);
         } else if (this.consents.camera) {
           this._emitState({ cameraState: "unavailable" });
         }

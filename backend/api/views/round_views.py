@@ -1018,13 +1018,20 @@ def get_mcq_questions(request):
         count = sr.mcq_question_count or 10
         # Check if session-specific custom questions exist
         session_id = str(sr.session.id)
-        session_questions = list(MCQQuestion.objects.filter(tags__contains=session_id))
+        from django.db import connection as _db_conn
+        if _db_conn.vendor == "postgresql":
+            session_questions = list(MCQQuestion.objects.filter(tags__contains=session_id))
+        else:
+            session_questions = [q for q in MCQQuestion.objects.all() if session_id in (q.tags or [])]
         
         if session_questions:
             questions = session_questions
         else:
             # Fallback to general pool questions
-            questions = list(MCQQuestion.objects.exclude(tags__contains=session_id))
+            if _db_conn.vendor == "postgresql":
+                questions = list(MCQQuestion.objects.exclude(tags__contains=session_id))
+            else:
+                questions = [q for q in MCQQuestion.objects.all() if session_id not in (q.tags or [])]
             if not questions:
                 questions = list(MCQQuestion.objects.all())
 
