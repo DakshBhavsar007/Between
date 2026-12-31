@@ -654,3 +654,127 @@ class Phase3KContinuousProctoringTests(TestCase):
         chunk.refresh_from_db()
         self.assertEqual(chunk.object_key, "")
 
+    def test_08_phase3m_streaming_integrity_for_range_large_and_errors(self):
+        """Phase 3M: verify SHA-256 before serving 200, 206 Range, >25 MB, corrupted, and missing checksums."""
+        import hashlib
+        import io
+        from api.models import AdminAuditLog
+
+        self._grant_consents()
+        self._post_json("/api/v1/test/proctoring/session/init", {}, self._cand_hdr())
+        self._post_json("/api/v1/test/proctoring/session/start", {}, self._cand_hdr())
+        self.assertEqual(
+            self._upload_chunk(self.raw_tok_a, "video", 0, WEBM_BYTES, "video/webm", "p3m-v0").status_code,
+            201,
+        )
+        chunk = ProctoringRecordingChunk.objects.get(idempotency_key="p3m-v0")
+        ev_url = f"/api/v1/admin/recruitment/proctoring/evidence/{chunk.id}"
+        auth_hdr = self._admin_hdr(role="hiring_manager")
+
+        # 1. Valid full (200) and partial Range (206)
+        r_full = self.client.get(ev_url, **auth_hdr)
+        self.assertEqual(r_full.status_code, 200)
+        body_full = b"".join(r_full.streaming_content) if getattr(r_full, "streaming", False) else r_full.content
+        self.assertEqual(body_full, WEBM_BYTES)
+        r_full.close()
+
+        r_part = self.client.get(ev_url, HTTP_RANGE="bytes=2-9", **auth_hdr)
+        self.assertEqual(r_part.status_code, 206)
+        self.assertEqual(r_part["Content-Range"], f"bytes 2-9/{len(WEBM_BYTES)}")
+        body_part = b"".join(r_part.streaming_content) if getattr(r_part, "streaming", False) else r_part.content
+        self.assertEqual(body_part, WEBM_BYTES[2:10])
+        r_part.close()
+
+        # 2. Invalid / unsatisfiable Range -> 416
+        r_416 = self.client.get(ev_url, HTTP_RANGE="bytes=99999-100000", **auth_hdr)
+        self.assertEqual(r_416.status_code, 416)
+        self.assertEqual(r_416["Content-Range"], f"bytes */{len(WEBM_BYTES)}")
+
+        # 3. Corrupted chunk via Range (206 attempt) AND full (200 attempt) -> 422 chunk_corrupted, zero bytes
+        tampered_bytes = WEBM_BYTES[:-1] + bytes([WEBM_BYTES[-1] ^ 0xFF])
+        self.mem_storage.put_chunk(chunk.object_key, tampered_bytes, "video/webm")
+
+        for rng in ("", "bytes=0-3"):
+            hdrs = dict(auth_hdr)
+            if rng:
+                hdrs["HTTP_RANGE"] = rng
+            r_bad = self.client.get(ev_url, **hdrs)
+            self.assertEqual(r_bad.status_code, 422)
+            payload = json.loads(r_bad.content)
+            self.assertEqual(payload["data"]["code"], "chunk_corrupted")
+            self.assertNotIn(tampered_bytes[:4].decode("latin1"), r_bad.content.decode("latin1"))
+            self.assertEqual(r_bad["Cache-Control"], "private, no-store")
+            self.assertEqual(r_bad["X-Content-Type-Options"], "nosniff")
+
+        self.assertGreaterEqual(
+            AdminAuditLog.objects.filter(action="stream_proctoring_evidence_corrupted", target_id=str(chunk.id)).count(),
+            2,
+        )
+
+        # 4. Missing/blank sha256_checksum fails closed -> 422
+        self.mem_storage.put_chunk(chunk.object_key, WEBM_BYTES, "video/webm")
+        orig_sha = chunk.sha256_checksum
+        chunk.sha256_checksum = ""
+        chunk.save(update_fields=["sha256_checksum"])
+        r_missing_sha = self.client.get(ev_url, HTTP_RANGE="bytes=0-3", **auth_hdr)
+        self.assertEqual(r_missing_sha.status_code, 422)
+        self.assertEqual(json.loads(r_missing_sha.content)["data"]["code"], "chunk_corrupted")
+        chunk.sha256_checksum = orig_sha
+        chunk.save(update_fields=["sha256_checksum"])
+
+        # 5. Large payload (>25 MB) verified via constant-memory streaming (valid & corrupted)
+        large_size = 26 * 1024 * 1024
+        class _FakeLargeStream:
+            def __init__(self, total, byte_val):
+                self._total = total
+                self._pos = 0
+                self._byte = byte_val
+            def seekable(self):
+                return True
+            def seek(self, pos):
+                self._pos = pos
+            def read(self, n=-1):
+                if self._pos >= self._total:
+                    return b""
+                count = (self._total - self._pos) if n is None or n < 0 else min(n, self._total - self._pos)
+                self._pos += count
+                return self._byte * count
+            def close(self):
+                pass
+
+        large_hasher = hashlib.sha256()
+        rem = large_size
+        block = b"A" * 65536
+        while rem > 0:
+            take = min(rem, len(block))
+            large_hasher.update(block[:take])
+            rem -= take
+        chunk.sha256_checksum = large_hasher.hexdigest()
+        chunk.size_bytes = large_size
+        chunk.save(update_fields=["sha256_checksum", "size_bytes"])
+
+        large_storage = MagicMock()
+        large_storage.open_chunk.side_effect = lambda _k: (_FakeLargeStream(large_size, b"A"), large_size)
+        with patch("api.views.admin_proctoring.get_proctoring_storage", return_value=large_storage):
+            r_large_ok = self.client.get(ev_url, HTTP_RANGE="bytes=0-15", **auth_hdr)
+            self.assertEqual(r_large_ok.status_code, 206)
+            large_body = b"".join(r_large_ok.streaming_content) if getattr(r_large_ok, "streaming", False) else r_large_ok.content
+            self.assertEqual(large_body, b"A" * 16)
+            r_large_ok.close()
+
+        large_corrupt = MagicMock()
+        large_corrupt.open_chunk.side_effect = lambda _k: (_FakeLargeStream(large_size, b"B"), large_size)
+        with patch("api.views.admin_proctoring.get_proctoring_storage", return_value=large_corrupt):
+            r_large_bad = self.client.get(ev_url, HTTP_RANGE="bytes=0-15", **auth_hdr)
+            self.assertEqual(r_large_bad.status_code, 422)
+            self.assertEqual(json.loads(r_large_bad.content)["data"]["code"], "chunk_corrupted")
+
+        # 6. Storage error -> generic 500 with no internal path leaked
+        err_storage = MagicMock()
+        err_storage.open_chunk.side_effect = RuntimeError("/secret/internal/bucket/path")
+        with patch("api.views.admin_proctoring.get_proctoring_storage", return_value=err_storage):
+            r_err = self.client.get(ev_url, **auth_hdr)
+            self.assertEqual(r_err.status_code, 500)
+            self.assertNotIn("/secret/internal", r_err.content.decode("utf-8"))
+
+

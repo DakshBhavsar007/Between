@@ -267,7 +267,6 @@ export function useVoiceInterview({ token, onTranscriptReady, micConsented = fal
               if (silenceStart === null) {
                 silenceStart = Date.now();
               } else if (Date.now() - silenceStart > 6000) {
-                console.log("Generous Silence Auto-Stop triggered (6s).");
                 recorder.stop();
                 stream.getTracks().forEach((track) => track.stop());
               }
@@ -276,7 +275,6 @@ export function useVoiceInterview({ token, onTranscriptReady, micConsented = fal
             }
           } else if (Date.now() - startTimer > 35000) {
             // Safety grace period: 35 seconds if user hasn't started speaking yet
-            console.log("Silence Auto-Stop: 35s Grace period expired.");
             recorder.stop();
             stream.getTracks().forEach((track) => track.stop());
           }

@@ -403,7 +403,7 @@ def recruitment_mail_send_test(request):
             session_id=data.get("session_id"),
             round_id=data.get("round_id"),
             attempt_id=data.get("attempt_id"),
-            allow_missing_action_url=(data.get("allow_missing_action_url") is True),
+            allow_missing_action_url=False,
         )
     except RecruitmentEmailError as exc:
         return JsonResponse({"success": False, "error": exc.message, "data": {"code": exc.code}}, status=exc.status_code)
@@ -475,7 +475,6 @@ def recruitment_mail_send(request):
 
     max_recipients = int(getattr(settings, "RECRUITMENT_BULK_MAX_RECIPIENTS", 50))
     raw_items = data.get("items")
-    allow_missing_action_url = data.get("allow_missing_action_url") is True
 
     if raw_items is not None:
         if not isinstance(raw_items, list) or len(raw_items) == 0:
@@ -543,7 +542,7 @@ def recruitment_mail_send(request):
             attempt_id=data.get("attempt_id"),
             idempotency_key=data.get("idempotency_key"),
             items=raw_items,
-            allow_missing_action_url=allow_missing_action_url,
+            allow_missing_action_url=False,
         )
     except RecruitmentEmailError as exc:
         return JsonResponse({"success": False, "error": exc.message, "data": {"code": exc.code}}, status=exc.status_code)

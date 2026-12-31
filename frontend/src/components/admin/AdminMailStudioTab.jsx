@@ -683,7 +683,6 @@ export default function AdminMailStudioTab({
           variables: inviteBatch ? { ...variables, action_url: '' } : variables,
           cta_label: variables.action_label,
           cta_url: activeCtaUrl,
-          allow_missing_action_url: !activeCtaUrl && isAssessmentTemplate,
           test_email: testEmail.trim(),
         },
         adminToken

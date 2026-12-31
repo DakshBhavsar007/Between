@@ -493,3 +493,98 @@ class Phase1DatabaseAndAPITests(unittest.TestCase):
         self.assertEqual(payload["location_mode"], "required_gps")
         self.assertTrue(payload["location_purpose"])
         self.assertTrue(payload["location_alternative"])
+
+    @patch("api.views.admin_mail_studio.redis_client")
+    @patch("api.services.recruitment_email_service.send_email_with_metadata")
+    def test_phase3m_allow_missing_action_url_override_blocked(self, mock_send, mock_redis):
+        """Phase 3M: client-supplied allow_missing_action_url cannot bypass assessment URL guards."""
+        mock_redis.incr.return_value = 1
+        mock_send.return_value = {
+            "ok": True,
+            "outcome": "sent",
+            "provider": "brevo",
+            "provider_request_id": "p3m-req",
+            "error": "",
+        }
+
+        # 1. Missing URL on send-bulk assessment template fails even with allow_missing_action_url=True
+        r_bulk_missing = admin_mail_studio.recruitment_mail_send(
+            self._auth_request(
+                "POST",
+                "/api/v1/admin/recruitment/mail/send",
+                {
+                    "template_slug": "aptitude",
+                    "confirmed": True,
+                    "recipients": ["alice@example.com"],
+                    "allow_missing_action_url": True,
+                },
+            )
+        )
+        self.assertEqual(r_bulk_missing.status_code, 400)
+        self.assertEqual(json.loads(r_bulk_missing.content)["data"]["code"], "missing_action_url")
+
+        # 2. Missing URL on send-test assessment template also fails even with allow_missing_action_url=True
+        r_test_missing = admin_mail_studio.recruitment_mail_send_test(
+            self._auth_request(
+                "POST",
+                "/api/v1/admin/recruitment/mail/send-test",
+                {
+                    "template_slug": "coding",
+                    "test_email": "owner@between.com",
+                    "allow_missing_action_url": True,
+                },
+            )
+        )
+        self.assertEqual(r_test_missing.status_code, 400)
+        self.assertEqual(json.loads(r_test_missing.content)["data"]["code"], "missing_action_url")
+
+        # 3. Shared token URL across 2 recipients fails
+        r_shared = admin_mail_studio.recruitment_mail_send(
+            self._auth_request(
+                "POST",
+                "/api/v1/admin/recruitment/mail/send",
+                {
+                    "template_slug": "aptitude",
+                    "confirmed": True,
+                    "items": [
+                        {"name": "A", "email": "a@example.com", "cta_url": "https://between.indevs.in/test/entry?token=sameTok123"},
+                        {"name": "B", "email": "b@example.com", "cta_url": "https://between.indevs.in/test/entry?token=sameTok123"},
+                    ],
+                },
+            )
+        )
+        self.assertEqual(r_shared.status_code, 400)
+        self.assertEqual(json.loads(r_shared.content)["data"]["code"], "shared_token_url_forbidden")
+
+        # 4. Valid unique per-recipient URLs succeed
+        r_unique = admin_mail_studio.recruitment_mail_send(
+            self._auth_request(
+                "POST",
+                "/api/v1/admin/recruitment/mail/send",
+                {
+                    "template_slug": "aptitude",
+                    "confirmed": True,
+                    "items": [
+                        {"name": "A", "email": "a@example.com", "cta_url": "https://between.indevs.in/test/entry?token=tokA123"},
+                        {"name": "B", "email": "b@example.com", "cta_url": "https://between.indevs.in/test/entry?token=tokB456"},
+                    ],
+                },
+            )
+        )
+        self.assertEqual(r_unique.status_code, 200)
+        self.assertEqual(json.loads(r_unique.content)["data"]["sent_count"], 2)
+
+        # 5. Non-invitation template without CTA continues to work
+        r_non_inv = admin_mail_studio.recruitment_mail_send(
+            self._auth_request(
+                "POST",
+                "/api/v1/admin/recruitment/mail/send",
+                {
+                    "template_slug": "shortlisting",
+                    "confirmed": True,
+                    "recipients": [{"name": "Carol", "email": "carol@example.com"}],
+                },
+            )
+        )
+        self.assertEqual(r_non_inv.status_code, 200)
+        self.assertEqual(json.loads(r_non_inv.content)["data"]["sent_count"], 1)

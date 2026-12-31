@@ -23,6 +23,8 @@ Privacy & Security Invariants:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -684,25 +686,109 @@ def _iter_stream_full(fh):
                 pass
 
 
-def _open_storage_object(storage, object_key: str, range_header: str, known_size: int):
+def _close_quietly(fh) -> None:
+    closer = getattr(fh, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
+
+
+def _is_seekable_handle(fh) -> bool:
+    seekable_fn = getattr(fh, "seekable", None)
+    if not callable(seekable_fn) or not hasattr(fh, "seek"):
+        return False
+    try:
+        return bool(seekable_fn())
+    except Exception:
+        return False
+
+
+def _stream_hash_sha256(fh) -> Tuple[str, int]:
+    """Compute SHA-256 over a file-like stream in constant O(1) memory."""
+    hasher = hashlib.sha256()
+    bytes_read = 0
+    while True:
+        piece = fh.read(STREAM_CHUNK_BYTES)
+        if not piece:
+            break
+        hasher.update(piece)
+        bytes_read += len(piece)
+    return hasher.hexdigest(), bytes_read
+
+
+def _verify_and_prepare_stream(storage, object_key: str, fh, expected_sha256: str):
+    """
+    Stream-verify a stored chunk's SHA-256 in constant O(1) memory BEFORE
+    returning any byte (applies to 200 full, 206 partial Range, and >25 MB).
+
+    Returns (verified: bool, stream_handle_or_None).
+    On failure, closes the handle and returns (False, None).
+    """
+    expected_norm = (expected_sha256 or "").strip().lower()
+    if not expected_norm or len(expected_norm) != 64:
+        _close_quietly(fh)
+        return False, None
+    try:
+        int(expected_norm, 16)
+    except ValueError:
+        _close_quietly(fh)
+        return False, None
+
+    is_seekable = _is_seekable_handle(fh)
+    try:
+        if is_seekable:
+            fh.seek(0)
+        actual_hex, _ = _stream_hash_sha256(fh)
+    except Exception:
+        _close_quietly(fh)
+        raise
+
+    if not hmac.compare_digest(actual_hex, expected_norm):
+        _close_quietly(fh)
+        return False, None
+
+    if is_seekable:
+        try:
+            fh.seek(0)
+            return True, fh
+        except Exception:
+            _close_quietly(fh)
+            is_seekable = False
+
+    _close_quietly(fh)
+    fh2, _ = storage.open_chunk(object_key)
+    return True, fh2
+
+
+def _open_storage_object(
+    storage,
+    object_key: str,
+    range_header: str,
+    known_size: int,
+    expected_sha256: str = "",
+):
     """
     Open an evidence object via ProctoringStorageBackend.open_chunk(object_key),
-    supporting single byte-range HTTP 206 responses while always closing handles.
+    verify SHA-256 via constant-memory streaming BEFORE serving any byte (200,
+    partial 206 Range, or large payloads), and always close handles.
 
     Returns (status_code, total_size, start, end, iterator_or_bytes).
+    status_code == 422 indicates integrity verification failure (fail closed).
     Raises StorageNotConfiguredError, StorageValidationError, or FileNotFoundError.
     """
     fh, reported_size = storage.open_chunk(object_key)
     total_size = int(reported_size) if isinstance(reported_size, int) and reported_size >= 0 else max(0, int(known_size or 0))
     range_status, start, end = _parse_single_byte_range(range_header, total_size)
     if range_status == "invalid":
-        closer = getattr(fh, "close", None)
-        if callable(closer):
-            try:
-                closer()
-            except Exception:
-                pass
+        _close_quietly(fh)
         return 416, total_size, 0, 0, b""
+
+    ok, verified_fh = _verify_and_prepare_stream(storage, object_key, fh, expected_sha256)
+    if not ok or verified_fh is None:
+        return 422, total_size, 0, 0, b""
+    fh = verified_fh
 
     if range_status == "ok":
         return 206, total_size, start, end, _iter_stream_range(fh, start, end - start + 1)
@@ -1730,6 +1816,7 @@ def stream_proctoring_evidence(request, chunk_id):
         return JsonResponse(error_response("Evidence chunk is not available."), status=404)
 
     range_header = request.META.get("HTTP_RANGE", "")
+    expected_sha256 = (chunk.sha256_checksum or "").strip()
     try:
         storage = get_proctoring_storage()
         status_code, total_size, start, end, body = _open_storage_object(
@@ -1737,6 +1824,7 @@ def stream_proctoring_evidence(request, chunk_id):
             chunk.object_key,
             range_header,
             int(chunk.size_bytes or 0),
+            expected_sha256=expected_sha256,
         )
     except StorageNotConfiguredError:
         return JsonResponse(error_response("Proctoring media storage is not configured."), status=503)
@@ -1757,6 +1845,37 @@ def stream_proctoring_evidence(request, chunk_id):
         resp["Referrer-Policy"] = "no-referrer"
         return resp
 
+    if status_code == 422:
+        logger.warning("Proctoring chunk failed SHA-256 verification (chunk_id=%s)", norm_chunk_id)
+        _audit(
+            request,
+            action="stream_proctoring_evidence_corrupted",
+            target_type="proctoring_chunk",
+            target_id=norm_chunk_id,
+            details={
+                "attempt_id": str(recording.attempt_id),
+                "recording_id": str(recording.id),
+                "media_kind": chunk.media_kind,
+                "chunk_index": chunk.chunk_index,
+                "status_code": 422,
+                "auth_mode": "signed_url" if using_signed_url else "bearer_jwt",
+            },
+            actor_email=audit_email,
+            actor_role=audit_role,
+        )
+        err_resp = JsonResponse(
+            {
+                "success": False,
+                "data": {"code": "chunk_corrupted"},
+                "error": "Evidence chunk failed integrity verification.",
+            },
+            status=422,
+        )
+        err_resp["X-Content-Type-Options"] = "nosniff"
+        err_resp["Cache-Control"] = "private, no-store"
+        err_resp["Referrer-Policy"] = "no-referrer"
+        return err_resp
+
     content_type = _safe_media_mime(chunk.mime_type, chunk.media_kind)
     ext_map = {
         "video/mp4": "mp4",
@@ -1767,83 +1886,6 @@ def stream_proctoring_evidence(request, chunk_id):
     }
     ext = ext_map.get(content_type, "webm")
     safe_filename = f"{chunk.media_kind}_{chunk.chunk_index}.{ext}"
-
-    is_full_chunk_response = (status_code == 200) or (
-        status_code == 206 and start == 0 and total_size > 0 and end == total_size - 1
-    )
-    expected_sha256 = (chunk.sha256_checksum or "").strip()
-    if is_full_chunk_response and expected_sha256 and total_size <= MAX_INTEGRITY_VERIFY_BYTES:
-        if isinstance(body, (bytes, bytearray)):
-            buffered = bytes(body)
-            over_cap = len(buffered) > MAX_INTEGRITY_VERIFY_BYTES
-        else:
-            parts: List[bytes] = []
-            read_total = 0
-            over_cap = False
-            try:
-                for piece in body:
-                    if not piece:
-                        continue
-                    read_total += len(piece)
-                    if read_total > MAX_INTEGRITY_VERIFY_BYTES:
-                        over_cap = True
-                        break
-                    parts.append(piece)
-            finally:
-                close_iter = getattr(body, "close", None)
-                if callable(close_iter):
-                    try:
-                        close_iter()
-                    except Exception:
-                        pass
-            buffered = b"".join(parts) if not over_cap else b""
-
-        if over_cap:
-            logger.warning("Proctoring chunk exceeded integrity verify cap (chunk_id=%s)", norm_chunk_id)
-            err_resp = JsonResponse(
-                {
-                    "success": False,
-                    "data": {"code": "chunk_corrupted"},
-                    "error": "Evidence chunk failed integrity verification.",
-                },
-                status=422,
-            )
-            err_resp["X-Content-Type-Options"] = "nosniff"
-            err_resp["Cache-Control"] = "private, no-store"
-            err_resp["Referrer-Policy"] = "no-referrer"
-            return err_resp
-
-        if not verify_chunk_sha256(buffered, expected_sha256):
-            logger.warning("Proctoring chunk failed SHA-256 verification (chunk_id=%s)", norm_chunk_id)
-            _audit(
-                request,
-                action="stream_proctoring_evidence_corrupted",
-                target_type="proctoring_chunk",
-                target_id=norm_chunk_id,
-                details={
-                    "attempt_id": str(recording.attempt_id),
-                    "recording_id": str(recording.id),
-                    "media_kind": chunk.media_kind,
-                    "chunk_index": chunk.chunk_index,
-                    "status_code": 422,
-                    "auth_mode": "signed_url" if using_signed_url else "bearer_jwt",
-                },
-                actor_email=audit_email,
-                actor_role=audit_role,
-            )
-            err_resp = JsonResponse(
-                {
-                    "success": False,
-                    "data": {"code": "chunk_corrupted"},
-                    "error": "Evidence chunk failed integrity verification.",
-                },
-                status=422,
-            )
-            err_resp["X-Content-Type-Options"] = "nosniff"
-            err_resp["Cache-Control"] = "private, no-store"
-            err_resp["Referrer-Policy"] = "no-referrer"
-            return err_resp
-        body = buffered
 
     if isinstance(body, (bytes, bytearray)):
         resp = HttpResponse(bytes(body), status=status_code, content_type=content_type)
