@@ -1,29 +1,16 @@
 import React from 'react';
 import { toast } from 'react-hot-toast';
+import {
+  getActiveApiBase,
+  getActiveBackendOrigin,
+  fetchWithBackendFailover,
+} from './backendResolver';
 
-export const getApiBase = () => {
-  if (typeof window !== "undefined") {
-    let viteApiUrl = import.meta.env?.VITE_API_URL;
-    if (viteApiUrl) {
-      viteApiUrl = viteApiUrl.replace(/\/+$/, "");
-      if (!viteApiUrl.endsWith("/api/v1")) {
-        viteApiUrl += "/api/v1";
-      }
-      return viteApiUrl;
-    }
+export const getApiBase = () => getActiveApiBase();
 
-    const host = window.location.origin.replace(/\/+$/, "");
-    if (host.includes("localhost") || host.includes("127.0.0.1")) {
-      return "http://127.0.0.1:8000/api/v1";
-    }
-    return `${host}/api/v1`;
-  }
-  return "http://127.0.0.1:8000/api/v1";
-};
+export const BASE = getActiveApiBase();
 
-export const BASE = getApiBase();
-
-export const API_HOST = BASE.replace("/api/v1", "");
+export const API_HOST = getActiveBackendOrigin();
 
 function getHeaders(isFile=false) {
   const h = {};
@@ -60,7 +47,7 @@ async function req(method, path, body=null, isFile=false) {
   
   let res;
   try {
-    res = await fetch(BASE + path, opts);
+    res = await fetchWithBackendFailover(`/api/v1${path}`, opts);
   } catch (err) {
     clearTimeout(timeoutId);
     if (err.name === 'AbortError') {
@@ -387,7 +374,7 @@ async function seekerReq(method, path, body = null, isFile = false) {
     headers: getSeekerHeaders(isFile),
     body: body ? (isFile ? body : JSON.stringify(body)) : undefined,
   };
-  const res = await fetch(`${API_HOST}${path}`, opts);
+  const res = await fetchWithBackendFailover(path, opts);
   const data = await res.json();
   if (res.status === 401) {
     localStorage.removeItem('vish_seeker_token');
@@ -603,7 +590,7 @@ async function publicReq(method, path) {
     method,
     headers,
   };
-  const res = await fetch(`${API_HOST}${path}`, opts);
+  const res = await fetchWithBackendFailover(path, opts);
   const data = await res.json();
   if (!data.success) throw new Error(data.error || 'Request failed');
   return data.data;
@@ -687,7 +674,7 @@ async function testReq(method, path, body = null, isFile = false, timeoutMs = 25
   };
   let res;
   try {
-    res = await fetch(`${API_HOST}/api/v1/test${path}`, opts);
+    res = await fetchWithBackendFailover(`/api/v1/test${path}`, opts);
   } catch (fetchErr) {
     if (timer) clearTimeout(timer);
     if (fetchErr?.name === "AbortError") {
@@ -817,7 +804,7 @@ async function adminReq(method, path, body = null, tokenOverride = '') {
   if (tokenOverride) {
     headers['Authorization'] = `Bearer ${String(tokenOverride).replace(/[^\x20-\x7E]/g, "")}`;
   }
-  const res = await fetch(`${API_HOST}${path}`, {
+  const res = await fetchWithBackendFailover(path, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,

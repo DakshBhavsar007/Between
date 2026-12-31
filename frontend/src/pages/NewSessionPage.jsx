@@ -660,7 +660,8 @@ export default function NewSessionPage() {
         };
         
         if (type === "mcq") {
-          rPayload.mcq_question_count = 20;
+          const parsedMcqCount = parseInt(round.mcq_question_count, 10);
+          rPayload.mcq_question_count = Number.isFinite(parsedMcqCount) && parsedMcqCount > 0 ? parsedMcqCount : 20;
           if (round.custom_question_ids) {
             rPayload.custom_question_ids = round.custom_question_ids;
           }
@@ -1265,6 +1266,28 @@ export default function NewSessionPage() {
                           className="w-16 p-1.5 border border-gray-200 rounded-lg text-xs text-charcoal focus:border-[#2563EB] focus:outline-none text-center"
                         />
                       </div>
+
+                      {(() => {
+                        const nameLower = (round.name || "").toLowerCase();
+                        const isMcq = nameLower.includes('aptitude') || nameLower.includes('mcq');
+                        if (!isMcq) return null;
+                        return (
+                          <div className="flex items-center gap-2">
+                            <label className="text-xs font-semibold text-gray-500 whitespace-nowrap">Questions:</label>
+                            <input
+                              type="number" min="1" max="500"
+                              value={round.mcq_question_count !== undefined && round.mcq_question_count !== null ? round.mcq_question_count : 20}
+                              onChange={(e) => {
+                                const newRounds = [...formData.rounds];
+                                const val = parseInt(e.target.value, 10);
+                                newRounds[idx].mcq_question_count = Number.isFinite(val) ? Math.max(1, Math.min(500, val)) : "";
+                                setFormData({...formData, rounds: newRounds});
+                              }}
+                              className="w-16 p-1.5 border border-gray-200 rounded-lg text-xs text-charcoal focus:border-[#2563EB] focus:outline-none text-center"
+                            />
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Custom Question Upload - MCQ and Coding rounds */}

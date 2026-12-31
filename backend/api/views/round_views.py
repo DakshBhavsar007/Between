@@ -1036,10 +1036,9 @@ def get_mcq_questions(request):
                 questions = list(MCQQuestion.objects.all())
 
         import random
-        # Seed shuffle if seed is set
-        if sr.mcq_shuffle_seed is not None:
-            random.seed(sr.mcq_shuffle_seed)
-        random.shuffle(questions)
+        # Use local RNG so concurrent/repeated attempts don't pollute global random state.
+        rng = random.Random(sr.mcq_shuffle_seed) if sr.mcq_shuffle_seed is not None else random.Random()
+        rng.shuffle(questions)
         selected_questions = questions[:count]
         attempt.mcq_questions_served = [str(q.id) for q in selected_questions]
         attempt.save()
@@ -1219,7 +1218,9 @@ def get_coding_problems(request):
         attempt.save()
 
     slugs = [p.get("slug") for p in sr.coding_problems if p.get("slug")]
-    problems = CodingProblem.objects.filter(slug__in=slugs)
+    problems = list(CodingProblem.objects.filter(slug__in=slugs))
+    import random as _rnd
+    _rnd.Random().shuffle(problems)
     
     data = []
     for p in problems:

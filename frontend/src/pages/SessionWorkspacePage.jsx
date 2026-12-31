@@ -1722,6 +1722,26 @@ export default function SessionWorkspacePage() {
                             className="w-16 text-xs p-2 border border-gray-200 bg-white rounded-lg focus:border-accent focus:outline-none font-bold text-center"
                           />
                         </div>
+                        {round.round_type === 'mcq' && (
+                          <div className="flex items-center gap-2">
+                            <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
+                              Questions:
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="500"
+                              value={round.mcq_question_count !== undefined && round.mcq_question_count !== null ? round.mcq_question_count : 20}
+                              onChange={e => {
+                                const updated = [...editRounds];
+                                const val = parseInt(e.target.value, 10);
+                                updated[idx].mcq_question_count = e.target.value === "" ? "" : (Number.isFinite(val) ? Math.max(1, Math.min(500, val)) : 20);
+                                setEditRounds(updated);
+                              }}
+                              className="w-16 text-xs p-2 border border-gray-200 bg-white rounded-lg focus:border-accent focus:outline-none font-bold text-center"
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
