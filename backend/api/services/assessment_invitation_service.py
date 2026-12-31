@@ -24,7 +24,7 @@ import hmac
 import json
 import os
 import secrets
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urlparse
 import uuid
 
@@ -39,6 +39,7 @@ from api.models import (
     ProctoringConsent,
     ProctoringRecording,
     RoundType,
+    Session,
     SessionRound,
 )
 
@@ -111,6 +112,25 @@ def _parse_attempt_uuid(attempt_id) -> uuid.UUID:
         return uuid.UUID(str(attempt_id or "").strip())
     except (ValueError, TypeError, AttributeError):
         raise InvitationServiceError("Invalid attempt_id.", 400, "invalid_uuid")
+
+
+def _parse_service_uuid(raw_id, field_name: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(raw_id or "").strip())
+    except (ValueError, TypeError, AttributeError):
+        raise InvitationServiceError(f"Invalid {field_name}.", 400, "invalid_uuid")
+
+
+def _round_question_count(session_round: SessionRound) -> int:
+    if session_round.round_type == RoundType.MCQ:
+        return int(session_round.mcq_question_count or 0)
+    if session_round.round_type == RoundType.CODING:
+        problems = session_round.coding_problems
+        return len(problems) if isinstance(problems, list) else 0
+    if session_round.round_type == RoundType.INTERVIEW:
+        questions = session_round.interview_questions
+        return len(questions) if isinstance(questions, list) else 0
+    return 0
 
 
 def _parse_bool_flag(value) -> bool:
@@ -256,6 +276,179 @@ def revoke_invitation(attempt: ApplicantRoundAttempt, reason: str = "") -> Appli
     return attempt
 
 
+def issue_bulk_round_invitations(
+    candidate_ids: Sequence,
+    *,
+    session_id,
+    round_id,
+    expires_in_days: int = DEFAULT_INVITATION_EXPIRY_DAYS,
+    rotate_existing: bool = False,
+    actor_email: str = "",
+) -> List[Dict[str, object]]:
+    """
+    Issue (or selectively rotate) round invitations for multiple candidates in a
+    single session.
+
+    - Validates session_id, round_id, and every candidate_id UUID; dedups
+      candidate_ids while preserving input order.
+    - Rejects cross-session rounds (400) and `human_interview` rounds (400).
+    - Reuses `issue_round_invitation` for new attempts.
+    - Calls `resend_round_invitation` ONLY when `rotate_existing=True` and the
+      existing attempt is pending (`invited`), `revoked`, or `expired` — NEVER
+      rotates `submitted`, locked, or `in_progress` attempts.
+    - Returns a list of per-candidate dicts carrying one-time `assessment_url`
+      ONLY when newly issued or rotated. Never logs raw tokens.
+    """
+    session_uuid = _parse_service_uuid(session_id, "session_id")
+    round_uuid = _parse_service_uuid(round_id, "round_id")
+    days = validate_expiry_days(expires_in_days, default=DEFAULT_INVITATION_EXPIRY_DAYS)
+
+    if not isinstance(candidate_ids, (list, tuple)) or len(candidate_ids) == 0:
+        raise InvitationServiceError(
+            "candidate_ids must be a non-empty list of candidate UUIDs.",
+            400,
+            "missing_field",
+        )
+
+    deduped_ids: List[uuid.UUID] = []
+    seen_ids = set()
+    for raw_cid in candidate_ids:
+        cid = _parse_service_uuid(raw_cid, "candidate_id")
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            deduped_ids.append(cid)
+
+    session = Session.objects.filter(id=session_uuid).first()
+    if session is None:
+        raise InvitationServiceError("Session not found.", 404, "session_not_found")
+
+    session_round = (
+        SessionRound.objects.select_related("session")
+        .filter(id=round_uuid)
+        .first()
+    )
+    if session_round is None:
+        raise InvitationServiceError("Session round not found.", 404, "round_not_found")
+
+    if str(session_round.session_id) != str(session.id):
+        raise InvitationServiceError(
+            "Round does not belong to the specified session.",
+            400,
+            "session_mismatch",
+        )
+
+    if session_round.round_type == RoundType.HUMAN_INTERVIEW:
+        raise InvitationServiceError(
+            "Human interview rounds use Interview scheduling rather than assessment invitation links.",
+            400,
+            "unsupported_round_type",
+        )
+
+    duration_minutes = int(session_round.time_limit_minutes or 0)
+    question_count = _round_question_count(session_round)
+    passing_score = session_round.passing_score
+    instructions = session_round.instructions or ""
+    base_policy = (
+        dict(session_round.proctoring_policy)
+        if isinstance(session_round.proctoring_policy, dict)
+        else {}
+    )
+    round_id_str = str(session_round.id)
+    round_name = session_round.name or ""
+    round_type = session_round.round_type or ""
+    should_rotate = rotate_existing is True
+    clean_actor = (actor_email or "").strip()[:255]
+
+    candidates_by_id = {
+        cand.id: cand
+        for cand in Candidate.objects.filter(id__in=deduped_ids, deleted_at__isnull=True)
+    }
+
+    results: List[Dict[str, object]] = []
+    for cid in deduped_ids:
+        candidate = candidates_by_id.get(cid)
+        base_entry: Dict[str, object] = {
+            "candidate_id": str(cid),
+            "name": "",
+            "email": "",
+            "attempt_id": None,
+            "round_id": round_id_str,
+            "round_name": round_name,
+            "round_type": round_type,
+            "token_prefix": "",
+            "token_expires_at": None,
+            "invitation_status": "skipped",
+            "already_issued": False,
+            "rotated": False,
+            "skipped_reason": "",
+            "assessment_url": None,
+            "duration_minutes": duration_minutes,
+            "question_count": question_count,
+            "passing_score": passing_score,
+            "instructions": instructions,
+            "proctoring_policy": dict(base_policy),
+        }
+
+        if candidate is None:
+            base_entry["invitation_status"] = "missing"
+            base_entry["skipped_reason"] = "candidate_not_found"
+            results.append(base_entry)
+            continue
+
+        base_entry["name"] = candidate.name or ""
+        base_entry["email"] = (candidate.normalized_email or candidate.email or "").strip().lower()
+
+        if str(candidate.session_id) != str(session.id):
+            base_entry["skipped_reason"] = "session_mismatch"
+            results.append(base_entry)
+            continue
+
+        attempt, raw_token_once, created = issue_round_invitation(
+            candidate, session_round, expires_in_days=days
+        )
+        assessment_url: Optional[str] = None
+        already_issued = not created
+        rotated = False
+        skipped_reason = ""
+
+        if created and raw_token_once:
+            assessment_url = build_assessment_url(raw_token_once)
+        else:
+            inv_status = get_invitation_status(attempt)
+            if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
+                skipped_reason = "attempt_locked"
+            elif inv_status == "in_progress":
+                skipped_reason = "attempt_in_progress"
+            elif should_rotate and inv_status in ("invited", "revoked", "expired"):
+                try:
+                    attempt, _rotated_raw, rotated_url = resend_round_invitation(
+                        attempt.id,
+                        expires_in_days=days,
+                        reason="Bulk invitation rotation",
+                        actor_email=clean_actor,
+                    )
+                    rotated = True
+                    assessment_url = rotated_url
+                except InvitationServiceError as exc:
+                    skipped_reason = exc.code
+            else:
+                skipped_reason = "already_issued"
+
+        base_entry.update({
+            "attempt_id": str(attempt.id),
+            "token_prefix": attempt.token_prefix or "",
+            "token_expires_at": attempt.token_expires_at.isoformat() if attempt.token_expires_at else None,
+            "invitation_status": get_invitation_status(attempt),
+            "already_issued": already_issued,
+            "rotated": rotated,
+            "skipped_reason": skipped_reason,
+            "assessment_url": assessment_url,
+        })
+        results.append(base_entry)
+
+    return results
+
+
 def build_invitation_payload(
     attempt: ApplicantRoundAttempt,
     include_raw_token: Optional[str] = None,
@@ -271,6 +464,11 @@ def build_invitation_payload(
         "attempt_id": str(attempt.id),
         "candidate_id": str(attempt.candidate_id),
         "candidate_name": (candidate.name or "") if candidate is not None else "",
+        "candidate_email": (
+            (candidate.normalized_email or candidate.email or "").strip().lower()
+            if candidate is not None
+            else ""
+        ),
         "session_id": str(session_round.session_id) if session_round is not None else "",
         "round_id": str(attempt.round_id),
         "round_name": session_round.name if session_round is not None else "",
@@ -280,6 +478,8 @@ def build_invitation_payload(
         "token_expires_at": attempt.token_expires_at.isoformat() if attempt.token_expires_at else None,
         "token_revoked_at": attempt.token_revoked_at.isoformat() if attempt.token_revoked_at else None,
         "token_revoked_reason": attempt.token_revoked_reason or "",
+        "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+        "deadline_at": attempt.deadline_at.isoformat() if attempt.deadline_at else None,
         "submitted_at": attempt.submitted_at.isoformat() if attempt.submitted_at else None,
         "locked_at": attempt.locked_at.isoformat() if attempt.locked_at else None,
         "status": attempt.status,

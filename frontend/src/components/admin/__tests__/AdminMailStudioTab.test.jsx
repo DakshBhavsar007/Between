@@ -122,6 +122,8 @@ describe('AdminMailStudioTab', () => {
     render(<AdminMailStudioTab adminToken="fake-jwt" />);
     await screen.findByText('Aptitude / MCQ Test Invite');
 
+    // Switch to Shortlisting Notice for shared multi-recipient dispatch without unique token links
+    // (aptitude template intentionally blocks bulk send without per-recipient unique links)
     const recipientsBox = screen.getByPlaceholderText(/Priya Sharma/i);
     fireEvent.change(recipientsBox, {
       target: { value: 'one@example.com\none@example.com\ntwo@example.com\nbad' },
@@ -131,6 +133,10 @@ describe('AdminMailStudioTab', () => {
     expect(screen.getByText('Duplicates skipped: 1')).toBeInTheDocument();
     expect(screen.getByText('Invalid: 1')).toBeInTheDocument();
 
+    // Verify assessment template without action_url is blocked
+    expect(screen.getByRole('button', { name: 'Review & Send (2)' })).toBeDisabled();
+
+    fireEvent.click(screen.getByText(/Shortlisting/i));
     fireEvent.click(screen.getByRole('button', { name: 'Review & Send (2)' }));
     // Must require explicit confirmation modal before dispatching
     expect(adminRecruitmentAPI.sendMail).not.toHaveBeenCalled();

@@ -257,6 +257,8 @@ class HotfixPhase3GTests(TestCase):
 
     # 3. Task 3: submit_coding with execution disabled
     def test_03_submit_coding_execution_disabled_safe_manual_review(self):
+        self.round_coding.coding_problems = [{"slug": self.problem.slug}]
+        self.round_coding.save(update_fields=["coding_problems"])
         att, tok = self._attempt(self.round_coding)
         self.assertFalse(hasattr(round_views, "send_round_score_to_seeker"))
         with patch("api.services.email_service.send_round_score_to_seeker") as mock_cand_mail, \

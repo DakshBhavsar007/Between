@@ -21,6 +21,9 @@ import {
   WifiOff,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  ClipboardCheck,
 } from 'lucide-react';
 import { API_HOST, adminProctoringAPI } from '../../lib/api';
 
@@ -43,6 +46,17 @@ const RECORDING_STATUS_OPTIONS = [
   { value: 'corrupted', label: 'Corrupted' },
   { value: 'failed', label: 'Failed' },
   { value: 'deleted', label: 'Deleted' },
+];
+
+const SESSION_STATE_OPTIONS = [
+  { value: 'not_started', label: 'Not Started' },
+  { value: 'active', label: 'Active' },
+  { value: 'interrupted', label: 'Interrupted' },
+  { value: 'finalizing', label: 'Finalizing' },
+  { value: 'completed', label: 'Completed' },
+  { value: 'incomplete', label: 'Incomplete' },
+  { value: 'terminated', label: 'Terminated' },
+  { value: 'withdrawn', label: 'Consent Withdrawn' },
 ];
 
 const REVIEW_BADGE = {
@@ -151,6 +165,176 @@ function fmtDurationMs(ms) {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+}
+
+function fmtDurationSeconds(seconds) {
+  const n = Number(seconds);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  const totalSec = Math.round(n);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+function truncateHash(hash, len = 12) {
+  if (!hash || typeof hash !== 'string') return '';
+  const trimmed = hash.trim();
+  if (!trimmed) return '';
+  return trimmed.length > len ? `${trimmed.slice(0, len)}…` : trimmed;
+}
+
+function parseTimelineMs(evt) {
+  const raw = evt?.occurred_at || evt?.timestamp || evt?.created_at;
+  if (!raw) return null;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isSignedUrlExpired(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const u = new URL(rawUrl, 'https://placeholder.local');
+    const exp = Number(u.searchParams.get('exp'));
+    if (!Number.isFinite(exp) || exp <= 0) return false;
+    return exp * 1000 <= Date.now();
+  } catch {
+    return false;
+  }
+}
+
+const MEDIA_ERROR_LABELS = {
+  1: 'MEDIA_ERR_ABORTED (code 1): Playback aborted before completion.',
+  2: 'MEDIA_ERR_NETWORK (code 2): Network error while fetching this segment.',
+  3: 'MEDIA_ERR_DECODE (code 3): Browser failed to decode this media stream.',
+  4: 'MEDIA_ERR_SRC_NOT_SUPPORTED (code 4): Unsupported codec, container, or inaccessible stream.',
+};
+
+function classifyPlaybackErrorFromMediaEvent(mediaError, rawUrl, evidenceObj, mediaLabel) {
+  if (evidenceObj?.is_deleted) {
+    return {
+      kind: 'deleted',
+      code: '410',
+      message: `This ${mediaLabel} recording has been deleted (HTTP 410). Media is no longer available.`,
+      canRefresh: false,
+    };
+  }
+  if (evidenceObj?.retention_expired) {
+    return {
+      kind: 'deleted',
+      code: '410',
+      message: `Retention period for this ${mediaLabel} recording has expired (HTTP 410). Media is no longer available.`,
+      canRefresh: false,
+    };
+  }
+  if (isSignedUrlExpired(rawUrl)) {
+    return {
+      kind: 'expired',
+      code: '403',
+      message: `The signed playback link for this ${mediaLabel} segment has expired. Refresh the link to continue playback.`,
+      canRefresh: true,
+    };
+  }
+  const code = Number(mediaError?.code);
+  if (code === 3) {
+    return {
+      kind: 'codec',
+      code: '3',
+      message: MEDIA_ERROR_LABELS[3],
+      canRefresh: false,
+    };
+  }
+  if (code === 2) {
+    return {
+      kind: 'network',
+      code: '2',
+      message: MEDIA_ERROR_LABELS[2],
+      canRefresh: true,
+    };
+  }
+  if (code === 4) {
+    return {
+      kind: 'codec',
+      code: '4',
+      message: MEDIA_ERROR_LABELS[4],
+      canRefresh: true,
+    };
+  }
+  if (code === 1) {
+    return {
+      kind: 'generic',
+      code: '1',
+      message: MEDIA_ERROR_LABELS[1],
+      canRefresh: false,
+    };
+  }
+  return {
+    kind: 'generic',
+    code: '',
+    message: `Unable to play this ${mediaLabel} segment. The signed URL may have expired, storage may be unconfigured, or the browser cannot decode this format.`,
+    canRefresh: true,
+  };
+}
+
+function interleaveChunksAndGaps(chunks, gaps) {
+  const presentIndices = new Set();
+  const entries = chunks.map((chunk) => {
+    const idx = Number(chunk?.chunk_index);
+    const normIdx = Number.isFinite(idx) ? idx : 0;
+    presentIndices.add(normIdx);
+    return {
+      kind: 'chunk',
+      chunk_index: normIdx,
+      chunk,
+      key: `chunk-${chunk?.id ?? normIdx}`,
+    };
+  });
+
+  if (Array.isArray(gaps)) {
+    gaps.forEach((g, i) => {
+      if (typeof g === 'number' || (typeof g === 'string' && g.trim() !== '' && Number.isFinite(Number(g)))) {
+        const gIdx = Number(g);
+        if (!presentIndices.has(gIdx)) {
+          presentIndices.add(gIdx);
+          entries.push({
+            kind: 'gap',
+            chunk_index: gIdx,
+            end_index: gIdx,
+            gap: g,
+            key: `gap-${gIdx}-${i}`,
+          });
+        }
+        return;
+      }
+      if (g && typeof g === 'object') {
+        const startRaw = g.start_index ?? g.chunk_index ?? g.expected_index;
+        const endRaw = g.end_index ?? startRaw;
+        const startIdx = Number(startRaw);
+        const endIdx = Number(endRaw);
+        if (Number.isFinite(startIdx)) {
+          const isSingle = !Number.isFinite(endIdx) || endIdx === startIdx;
+          if (isSingle && presentIndices.has(startIdx)) {
+            return;
+          }
+          entries.push({
+            kind: 'gap',
+            chunk_index: startIdx,
+            end_index: Number.isFinite(endIdx) ? endIdx : startIdx,
+            gap: g,
+            key: `gap-${startIdx}-${Number.isFinite(endIdx) ? endIdx : startIdx}-${i}`,
+          });
+        }
+      }
+    });
+  }
+
+  return entries.sort((a, b) => {
+    if (a.chunk_index !== b.chunk_index) return a.chunk_index - b.chunk_index;
+    if (a.kind === b.kind) return 0;
+    return a.kind === 'chunk' ? -1 : 1;
+  });
 }
 
 function fmtMeters(m) {
@@ -292,8 +476,10 @@ function ConsentStatusPill({ label, granted }) {
 }
 
 function ConsentSnapshotCard({ consentSnapshot }) {
+  const [historyOpen, setHistoryOpen] = useState(false);
   const latest = consentSnapshot?.latest || null;
-  const historyCount = Array.isArray(consentSnapshot?.history) ? consentSnapshot.history.length : 0;
+  const history = Array.isArray(consentSnapshot?.history) ? consentSnapshot.history : [];
+  const historyCount = history.length;
 
   return (
     <div
@@ -324,11 +510,23 @@ function ConsentSnapshotCard({ consentSnapshot }) {
               </span>
             )}
           </div>
-          {latest?.accepted_at && (
-            <span className="text-[10px] text-slate-500 dark:text-zinc-400">
-              Accepted: {fmtDate(latest.accepted_at)}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {latest?.accepted_at && (
+              <span className="text-[10px] text-slate-500 dark:text-zinc-400">
+                Accepted: {fmtDate(latest.accepted_at)}
+              </span>
+            )}
+            {historyCount > 1 && (
+              <button
+                type="button"
+                onClick={() => setHistoryOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-[10px] font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-700 transition"
+              >
+                {historyOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                {historyOpen ? 'Hide consent history' : `Show consent history (${historyCount})`}
+              </button>
+            )}
+          </div>
         </div>
 
         {!latest ? (
@@ -368,7 +566,196 @@ function ConsentSnapshotCard({ consentSnapshot }) {
                 )}
               </div>
             )}
+
+            {historyOpen && historyCount > 1 && (
+              <div className="pt-2 mt-2 border-t border-slate-200 dark:border-zinc-800 space-y-1.5 max-h-40 overflow-y-auto">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Prior Consent History ({historyCount})
+                </div>
+                {history.map((entry, idx) => (
+                  <div
+                    key={entry?.id || `consent-hist-${idx}`}
+                    className="p-2 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 text-[10px] space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200">
+                        {entry?.policy_version || '—'} · {humanizeToken(entry?.location_mode)}
+                      </span>
+                      <span className="text-slate-500 dark:text-zinc-400">
+                        Accepted: {fmtDate(entry?.accepted_at)}
+                        {entry?.withdrawn_at ? ` · Withdrawn: ${fmtDate(entry.withdrawn_at)}` : ''}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 text-slate-600 dark:text-zinc-300">
+                      <span>Cam: {entry?.consent_camera ? 'Yes' : 'No'}</span>
+                      <span>Mic: {entry?.consent_microphone ? 'Yes' : 'No'}</span>
+                      <span>Loc: {entry?.consent_location ? 'Yes' : 'No'}</span>
+                      {typeof entry?.consent_recording === 'boolean' && (
+                        <span>Rec: {entry.consent_recording ? 'Yes' : 'No'}</span>
+                      )}
+                      {entry?.alternative_requested && (
+                        <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                          Alternative Requested
+                        </span>
+                      )}
+                    </div>
+                    {entry?.accommodation_note && (
+                      <div className="text-slate-600 dark:text-zinc-300 whitespace-pre-wrap">
+                        Note: {entry.accommodation_note}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SessionMetadataCard({ detail }) {
+  const attempt = detail?.attempt || {};
+  const rec = detail?.recording || detail || {};
+  const invitationStatus = detail?.invitation_status || attempt?.invitation_status || '';
+  const isDeleted = Boolean(rec.is_deleted);
+  const isExpired = Boolean(rec.retention_expired);
+
+  return (
+    <div
+      aria-label="Session Metadata"
+      className="px-4 py-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-50/40 dark:bg-[#0f0f15] space-y-2 text-[11px]"
+    >
+      {(isDeleted || isExpired) && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-[11px] text-red-800 dark:text-red-200 flex items-center gap-2 font-semibold"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            {isDeleted
+              ? 'Recording deleted — media segments and location samples are no longer available.'
+              : 'Retention period expired — media segments and location samples are no longer available.'}
+          </span>
+        </div>
+      )}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[10px]">
+        <div className="px-2.5 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/50">
+          <div className="text-slate-400 uppercase font-bold">Invitation</div>
+          <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5">
+            {invitationStatus ? humanizeToken(invitationStatus) : '—'}
+          </div>
+        </div>
+        <div className="px-2.5 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/50">
+          <div className="text-slate-400 uppercase font-bold">Attempt</div>
+          <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5">
+            {attempt.status ? humanizeToken(attempt.status) : '—'}
+          </div>
+        </div>
+        <div className="px-2.5 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/50">
+          <div className="text-slate-400 uppercase font-bold">Started</div>
+          <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5 truncate" title={fmtDate(attempt.started_at)}>
+            {attempt.started_at ? fmtDate(attempt.started_at) : '—'}
+          </div>
+        </div>
+        <div className="px-2.5 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/50">
+          <div className="text-slate-400 uppercase font-bold">Submitted</div>
+          <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5 truncate" title={fmtDate(attempt.submitted_at)}>
+            {attempt.submitted_at ? fmtDate(attempt.submitted_at) : '—'}
+          </div>
+        </div>
+        <div className="px-2.5 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/50">
+          <div className="text-slate-400 uppercase font-bold">Duration</div>
+          <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5">
+            {attempt.total_time_seconds !== null && attempt.total_time_seconds !== undefined
+              ? fmtDurationSeconds(attempt.total_time_seconds)
+              : '—'}
+          </div>
+        </div>
+        <div className="px-2.5 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/50">
+          <div className="text-slate-400 uppercase font-bold">Retention Expires</div>
+          <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5 truncate" title={fmtDate(rec.retention_expires_at)}>
+            {rec.retention_expires_at ? fmtDate(rec.retention_expires_at) : '—'}
+          </div>
+        </div>
+      </div>
+      {rec.sha256_manifest && (
+        <div className="text-[10px] text-slate-500 dark:text-zinc-400 font-mono" title={rec.sha256_manifest}>
+          Manifest SHA-256: {truncateHash(rec.sha256_manifest, 16)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AssessmentSummaryCard({ summary, candidateId, onOpenReviews }) {
+  if (!summary) return null;
+  const hasScore = summary.score !== null && summary.score !== undefined;
+  return (
+    <div
+      aria-label="Assessment Results Summary"
+      className="rounded-xl border border-dashed border-indigo-300 dark:border-indigo-800 bg-indigo-50/40 dark:bg-indigo-950/20 p-3.5 space-y-2.5 text-[11px]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+            <ClipboardCheck className="w-4 h-4 text-indigo-500" />
+            Assessment Results
+          </span>
+          <span className="px-2 py-0.5 rounded-full border border-indigo-200 dark:border-indigo-800 bg-indigo-100/80 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 text-[10px] font-bold">
+            Separate from Proctoring Review
+          </span>
+        </div>
+        {onOpenReviews && candidateId && (
+          <button
+            type="button"
+            onClick={() => onOpenReviews(candidateId)}
+            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 transition"
+          >
+            Open in Assessment Reviews <ExternalLink className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        <span className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300">
+          Round Type: <strong className="uppercase">{summary.round_type || '—'}</strong>
+        </span>
+        <span className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300">
+          Completion: <strong>{humanizeToken(summary.completion_state || '—')}</strong>
+        </span>
+        <span className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300">
+          Release State: <strong>{humanizeToken(summary.release_state || '—')}</strong>
+        </span>
+        <span
+          className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+            summary.result_released
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+              : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700'
+          }`}
+        >
+          {summary.result_released ? 'Released to Candidate' : 'Not Released'}
+        </span>
+        <span className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300">
+          Score:{' '}
+          <strong>
+            {hasScore ? `${summary.score}%` : 'Pending / Unverified'}
+          </strong>
+          {summary.passing_score !== null && summary.passing_score !== undefined
+            ? ` (pass: ${summary.passing_score}%)`
+            : ''}
+        </span>
+        {typeof summary.coding_verified === 'boolean' && (
+          <span
+            className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
+              summary.coding_verified
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+                : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900'
+            }`}
+          >
+            {summary.coding_verified ? 'Coding Verified' : 'Coding Unverified'}
+          </span>
         )}
       </div>
     </div>
@@ -689,6 +1076,7 @@ export default function AdminProctoringTab({
   adminToken,
   initialAttemptId = '',
   initialSearch = '',
+  onOpenReviews = null,
 }) {
   const [sessions, setSessions] = useState([]);
   const [total, setTotal] = useState(0);
@@ -710,6 +1098,7 @@ export default function AdminProctoringTab({
   }
   const [reviewStatusFilter, setReviewStatusFilter] = useState('');
   const [recordingStatusFilter, setRecordingStatusFilter] = useState('');
+  const [sessionStateFilter, setSessionStateFilter] = useState('');
 
   // Detail drawer state
   const [selectedAttemptId, setSelectedAttemptId] = useState(null);
@@ -724,9 +1113,13 @@ export default function AdminProctoringTab({
 
   // Media player selection & error tracking
   const [selectedVideoChunkId, setSelectedVideoChunkId] = useState(null);
-  const [videoPlaybackError, setVideoPlaybackError] = useState('');
+  const [videoPlaybackError, setVideoPlaybackError] = useState(null);
+  const [videoAutoAdvance, setVideoAutoAdvance] = useState(false);
+  const [refreshingVideoLink, setRefreshingVideoLink] = useState(false);
   const [selectedAudioChunkId, setSelectedAudioChunkId] = useState(null);
-  const [audioPlaybackError, setAudioPlaybackError] = useState('');
+  const [audioPlaybackError, setAudioPlaybackError] = useState(null);
+  const [audioAutoAdvance, setAudioAutoAdvance] = useState(false);
+  const [refreshingAudioLink, setRefreshingAudioLink] = useState(false);
 
   // Location plot selection
   const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
@@ -749,9 +1142,14 @@ export default function AdminProctoringTab({
   const [submittingReview, setSubmittingReview] = useState(false);
 
   const listReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
+  const mediaProbeReqIdRef = useRef({ video: 0, audio: 0 });
   const [prevInitialAttemptId, setPrevInitialAttemptId] = useState('');
 
   const clearSensitiveState = useCallback(() => {
+    detailReqIdRef.current += 1;
+    mediaProbeReqIdRef.current.video += 1;
+    mediaProbeReqIdRef.current.audio += 1;
     setSessions([]);
     setTotal(0);
     setStorageStatus(null);
@@ -764,8 +1162,10 @@ export default function AdminProctoringTab({
     setAudioEvidence(null);
     setLocationEvidence(null);
     setTimelineEvents([]);
-    setVideoPlaybackError('');
-    setAudioPlaybackError('');
+    setVideoPlaybackError(null);
+    setVideoAutoAdvance(false);
+    setAudioPlaybackError(null);
+    setAudioAutoAdvance(false);
     setAckTargetId(null);
     setAckNote('');
   }, []);
@@ -777,12 +1177,13 @@ export default function AdminProctoringTab({
           q: search.trim(),
           review_status: reviewStatusFilter,
           recording_status: recordingStatusFilter,
+          session_state: sessionStateFilter,
           page,
           page_size: DEFAULT_PAGE_SIZE,
         },
         adminToken
       ),
-    [search, reviewStatusFilter, recordingStatusFilter, page, adminToken]
+    [search, reviewStatusFilter, recordingStatusFilter, sessionStateFilter, page, adminToken]
   );
 
   const applySessionsResponse = useCallback((data) => {
@@ -938,12 +1339,17 @@ export default function AdminProctoringTab({
   const openSession = useCallback(
     async (attemptId, keepTab = false) => {
       if (!attemptId) return;
+      const reqId = ++detailReqIdRef.current;
+      mediaProbeReqIdRef.current.video += 1;
+      mediaProbeReqIdRef.current.audio += 1;
       setSelectedAttemptId(attemptId);
       if (!keepTab) setActivePanelTab('camera');
       setDetailLoading(true);
       setDetailError('');
-      setVideoPlaybackError('');
-      setAudioPlaybackError('');
+      setVideoPlaybackError(null);
+      setVideoAutoAdvance(false);
+      setAudioPlaybackError(null);
+      setAudioAutoAdvance(false);
       setAckTargetId(null);
       setAckNote('');
 
@@ -955,12 +1361,77 @@ export default function AdminProctoringTab({
           adminProctoringAPI.getLocationEvidence(attemptId, adminToken),
           adminProctoringAPI.getTimeline(attemptId, adminToken),
         ]);
-        applySessionBundle(results, keepTab);
+        if (reqId === detailReqIdRef.current) {
+          applySessionBundle(results, keepTab);
+        }
       } finally {
-        setDetailLoading(false);
+        if (reqId === detailReqIdRef.current) {
+          setDetailLoading(false);
+        }
       }
     },
     [adminToken, applySessionBundle]
+  );
+
+  const loadTrackEvidence = useCallback(
+    async (attemptId, kind) => {
+      if (!attemptId) return;
+      const isVideo = kind === 'video';
+      const reqId = detailReqIdRef.current;
+      if (isVideo) {
+        setRefreshingVideoLink(true);
+        setVideoPlaybackError(null);
+      } else {
+        setRefreshingAudioLink(true);
+        setAudioPlaybackError(null);
+      }
+      mediaProbeReqIdRef.current[kind] += 1;
+
+      try {
+        const data = isVideo
+          ? await adminProctoringAPI.getVideoEvidence(attemptId, adminToken)
+          : await adminProctoringAPI.getAudioEvidence(attemptId, adminToken);
+        if (reqId !== detailReqIdRef.current) return;
+        const sorted = [...(data?.chunks || [])].sort(
+          (a, b) => (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
+        );
+        const firstPlayable = sorted.find((c) => buildSafeMediaUrl(getChunkRawUrl(c))) || sorted[0];
+        if (isVideo) {
+          setVideoEvidence(data);
+          if (data?.storage_status) setStorageStatus(data.storage_status);
+          setSelectedVideoChunkId((prev) =>
+            prev && sorted.some((c) => (c.id ?? c.chunk_index) === prev)
+              ? prev
+              : firstPlayable
+                ? firstPlayable.id ?? firstPlayable.chunk_index
+                : null
+          );
+          setVideoAutoAdvance(false);
+        } else {
+          setAudioEvidence(data);
+          setSelectedAudioChunkId((prev) =>
+            prev && sorted.some((c) => (c.id ?? c.chunk_index) === prev)
+              ? prev
+              : firstPlayable
+                ? firstPlayable.id ?? firstPlayable.chunk_index
+                : null
+          );
+          setAudioAutoAdvance(false);
+        }
+      } catch (err) {
+        if (reqId !== detailReqIdRef.current) return;
+        if (err?.status === 401 || err?.status === 403) {
+          setPermissionDenied(true);
+          clearSensitiveState();
+        } else {
+          toast.error(err?.message || `Failed to refresh ${kind} playback link.`);
+        }
+      } finally {
+        if (isVideo) setRefreshingVideoLink(false);
+        else setRefreshingAudioLink(false);
+      }
+    },
+    [adminToken, clearSensitiveState]
   );
 
   if (initialAttemptId && initialAttemptId !== prevInitialAttemptId) {
@@ -969,15 +1440,17 @@ export default function AdminProctoringTab({
     setActivePanelTab('camera');
     setDetailLoading(true);
     setDetailError('');
-    setVideoPlaybackError('');
-    setAudioPlaybackError('');
+    setVideoPlaybackError(null);
+    setVideoAutoAdvance(false);
+    setAudioPlaybackError(null);
+    setAudioAutoAdvance(false);
     setAckTargetId(null);
     setAckNote('');
   }
 
   useEffect(() => {
     if (!initialAttemptId) return;
-    let cancelled = false;
+    const reqId = ++detailReqIdRef.current;
     Promise.allSettled([
       adminProctoringAPI.getSessionDetail(initialAttemptId, adminToken),
       adminProctoringAPI.getVideoEvidence(initialAttemptId, adminToken),
@@ -986,13 +1459,13 @@ export default function AdminProctoringTab({
       adminProctoringAPI.getTimeline(initialAttemptId, adminToken),
     ])
       .then((results) => {
-        if (!cancelled) applySessionBundle(results, false);
+        if (reqId === detailReqIdRef.current) applySessionBundle(results, false);
       })
       .finally(() => {
-        if (!cancelled) setDetailLoading(false);
+        if (reqId === detailReqIdRef.current) setDetailLoading(false);
       });
     return () => {
-      cancelled = true;
+      detailReqIdRef.current += 1;
     };
   }, [initialAttemptId, adminToken, applySessionBundle]);
 
@@ -1033,11 +1506,133 @@ export default function AdminProctoringTab({
   const audioFailedCount =
     Number(audioEvidence?.gap_summary?.failed_count ?? audioEvidence?.failed_count ?? 0) || 0;
 
+  const videoGaps = useMemo(
+    () => videoEvidence?.gap_summary?.missing_indices ?? videoEvidence?.gap_summary?.gaps ?? videoEvidence?.gaps ?? [],
+    [videoEvidence]
+  );
+  const audioGaps = useMemo(
+    () => audioEvidence?.gap_summary?.missing_indices ?? audioEvidence?.gap_summary?.gaps ?? audioEvidence?.gaps ?? [],
+    [audioEvidence]
+  );
+
+  const videoTimelineItems = useMemo(
+    () => interleaveChunksAndGaps(videoChunks, videoGaps),
+    [videoChunks, videoGaps]
+  );
+  const audioTimelineItems = useMemo(
+    () => interleaveChunksAndGaps(audioChunks, audioGaps),
+    [audioChunks, audioGaps]
+  );
+
+  const selectedVideoIndex = useMemo(
+    () => videoChunks.findIndex((c) => (c.id ?? c.chunk_index) === selectedVideoChunkId),
+    [videoChunks, selectedVideoChunkId]
+  );
+  const selectedAudioIndex = useMemo(
+    () => audioChunks.findIndex((c) => (c.id ?? c.chunk_index) === selectedAudioChunkId),
+    [audioChunks, selectedAudioChunkId]
+  );
+
+  const stepTrackSegment = useCallback(
+    (kind, delta, autoPlayNext = false) => {
+      const chunks = kind === 'video' ? videoChunks : audioChunks;
+      const currentIdx = kind === 'video' ? selectedVideoIndex : selectedAudioIndex;
+      if (chunks.length === 0) return;
+      let nextIdx = currentIdx + delta;
+      if (autoPlayNext) {
+        while (nextIdx >= 0 && nextIdx < chunks.length) {
+          if (buildSafeMediaUrl(getChunkRawUrl(chunks[nextIdx]))) break;
+          nextIdx += delta;
+        }
+      }
+      if (nextIdx < 0 || nextIdx >= chunks.length) {
+        if (kind === 'video') setVideoAutoAdvance(false);
+        else setAudioAutoAdvance(false);
+        return;
+      }
+      const nextChunk = chunks[nextIdx];
+      const nextId = nextChunk.id ?? nextChunk.chunk_index;
+      mediaProbeReqIdRef.current[kind] += 1;
+      if (kind === 'video') {
+        setSelectedVideoChunkId(nextId);
+        setVideoPlaybackError(null);
+        setVideoAutoAdvance(autoPlayNext);
+      } else {
+        setSelectedAudioChunkId(nextId);
+        setAudioPlaybackError(null);
+        setAudioAutoAdvance(autoPlayNext);
+      }
+    },
+    [videoChunks, audioChunks, selectedVideoIndex, selectedAudioIndex]
+  );
+
+  const handleMediaError = useCallback(
+    (kind, mediaEvent, rawUrl, safeUrl, evidenceObj) => {
+      const mediaError = mediaEvent?.currentTarget?.error || null;
+      const initial = classifyPlaybackErrorFromMediaEvent(mediaError, rawUrl, evidenceObj, kind);
+      const setErr = kind === 'video' ? setVideoPlaybackError : setAudioPlaybackError;
+      const probeId = ++mediaProbeReqIdRef.current[kind];
+      setErr(initial);
+      if (kind === 'video') setVideoAutoAdvance(false);
+      else setAudioAutoAdvance(false);
+
+      if (initial.kind === 'deleted' || initial.kind === 'expired' || !safeUrl || typeof fetch !== 'function') {
+        return;
+      }
+
+      fetch(safeUrl, { method: 'GET', headers: { Range: 'bytes=0-0' } })
+        .then(async (res) => {
+          if (probeId !== mediaProbeReqIdRef.current[kind]) return;
+          if (res.status === 410) {
+            let msg = `This ${kind} segment has been deleted or its retention period expired (HTTP 410).`;
+            try {
+              const payload = await res.json();
+              if (payload?.error) msg = `${payload.error} (HTTP 410)`;
+            } catch {
+              // ignore non-JSON body
+            }
+            setErr({ kind: 'deleted', code: '410', message: msg, canRefresh: false });
+          } else if (res.status === 422) {
+            let code = 'chunk_corrupted';
+            try {
+              const payload = await res.json();
+              if (payload?.data?.code) code = payload.data.code;
+            } catch {
+              // ignore non-JSON body
+            }
+            setErr({
+              kind: 'corrupted',
+              code: '422',
+              message: `Integrity check failed (HTTP 422 · ${code}). This ${kind} segment failed SHA-256 verification and cannot be played.`,
+              canRefresh: false,
+            });
+          } else if (res.status === 403) {
+            setErr({
+              kind: 'expired',
+              code: '403',
+              message: `The signed playback link for this ${kind} segment has expired or been rejected (HTTP 403). Refresh the link to try again.`,
+              canRefresh: true,
+            });
+          }
+        })
+        .catch(() => {
+          // Keep MediaError classification if network probe is unavailable.
+        });
+    },
+    []
+  );
+
   const sortedTimeline = useMemo(() => {
     return [...timelineEvents].sort((a, b) => {
-      const ta = new Date(a?.occurred_at || a?.timestamp || a?.created_at || 0).getTime();
-      const tb = new Date(b?.occurred_at || b?.timestamp || b?.created_at || 0).getTime();
-      return ta - tb;
+      const ta = parseTimelineMs(a);
+      const tb = parseTimelineMs(b);
+      if (ta === null && tb === null) {
+        return String(a?.id || '').localeCompare(String(b?.id || ''));
+      }
+      if (ta === null) return 1;
+      if (tb === null) return -1;
+      if (ta !== tb) return ta - tb;
+      return String(a?.id || '').localeCompare(String(b?.id || ''));
     });
   }, [timelineEvents]);
 
@@ -1053,16 +1648,12 @@ export default function AdminProctoringTab({
     return merged;
   }, [audioEvidence, sortedTimeline]);
 
-  const videoGaps = useMemo(
-    () => videoEvidence?.gap_summary?.missing_indices ?? videoEvidence?.gap_summary?.gaps ?? videoEvidence?.gaps ?? [],
-    [videoEvidence]
-  );
-  const audioGaps = useMemo(
-    () => audioEvidence?.gap_summary?.missing_indices ?? audioEvidence?.gap_summary?.gaps ?? audioEvidence?.gaps ?? [],
-    [audioEvidence]
-  );
   const locationPermissionEvents = useMemo(
     () => locationEvidence?.missing_or_unavailable_events ?? locationEvidence?.permission_events ?? [],
+    [locationEvidence]
+  );
+  const locationGaps = useMemo(
+    () => (Array.isArray(locationEvidence?.gaps) ? locationEvidence.gaps : []),
     [locationEvidence]
   );
 
@@ -1135,14 +1726,19 @@ export default function AdminProctoringTab({
   };
 
   const closeDrawer = () => {
+    detailReqIdRef.current += 1;
+    mediaProbeReqIdRef.current.video += 1;
+    mediaProbeReqIdRef.current.audio += 1;
     setSelectedAttemptId(null);
     setDetail(null);
     setVideoEvidence(null);
     setAudioEvidence(null);
     setLocationEvidence(null);
     setTimelineEvents([]);
-    setVideoPlaybackError('');
-    setAudioPlaybackError('');
+    setVideoPlaybackError(null);
+    setVideoAutoAdvance(false);
+    setAudioPlaybackError(null);
+    setAudioAutoAdvance(false);
   };
 
   if (permissionDenied) {
@@ -1159,6 +1755,7 @@ export default function AdminProctoringTab({
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const detailRec = detail?.recording || detail || {};
+  const detailCandidateId = detail?.candidate?.id || detail?.candidate_id || '';
   const detailCandidateName = detail?.candidate_name || detail?.candidate?.name || 'Candidate';
   const detailCandidateEmail = detail?.candidate_email || detail?.candidate?.email || '';
   const detailRoundName = detail?.round_name || detail?.round?.name || 'Assessment Round';
@@ -1194,7 +1791,7 @@ export default function AdminProctoringTab({
       <StorageBanner storageStatus={storageStatus} />
 
       {/* Filters */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="relative">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
           <input
@@ -1235,6 +1832,22 @@ export default function AdminProctoringTab({
         >
           <option value="">All Recording Statuses</option>
           {RECORDING_STATUS_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Filter by session state"
+          value={sessionStateFilter}
+          onChange={(e) => {
+            setSessionStateFilter(e.target.value);
+            setPage(1);
+          }}
+          className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100"
+        >
+          <option value="">All Session States</option>
+          {SESSION_STATE_OPTIONS.map((opt) => (
             <option key={opt.value} value={opt.value}>
               {opt.label}
             </option>
@@ -1447,9 +2060,15 @@ export default function AdminProctoringTab({
               </span>
             </div>
 
+            {/* Section 10A Session & Retention Metadata */}
+            {detail && <SessionMetadataCard detail={detail} />}
+
             {/* Consent Snapshot Overview */}
             {(detail || !detailLoading) && (
-              <ConsentSnapshotCard consentSnapshot={detail?.consent_snapshot} />
+              <ConsentSnapshotCard
+                key={selectedAttemptId || 'none'}
+                consentSnapshot={detail?.consent_snapshot}
+              />
             )}
 
             {/* 5 Sub-Tabs */}
@@ -1500,6 +2119,15 @@ export default function AdminProctoringTab({
                     </div>
                   )}
 
+                  {/* Section 10F Assessment Results (strictly separate from Proctoring Review) */}
+                  {detail?.assessment_summary && (
+                    <AssessmentSummaryCard
+                      summary={detail.assessment_summary}
+                      candidateId={detailCandidateId}
+                      onOpenReviews={onOpenReviews}
+                    />
+                  )}
+
                   {/* A. Camera Review */}
                   {activePanelTab === 'camera' && (
                     <div className="space-y-4">
@@ -1527,24 +2155,63 @@ export default function AdminProctoringTab({
                             <video
                               key={selectedVideoUrl}
                               controls
+                              autoPlay={videoAutoAdvance}
                               preload="metadata"
                               playsInline
                               src={selectedVideoUrl}
-                              onLoadedData={() => setVideoPlaybackError('')}
-                              onError={() =>
-                                setVideoPlaybackError(
-                                  'Unable to play this video segment. The signed URL may have expired, storage may be unconfigured, or the browser cannot decode this codec.'
+                              onLoadedData={() => setVideoPlaybackError(null)}
+                              onEnded={() => stepTrackSegment('video', 1, true)}
+                              onError={(e) =>
+                                handleMediaError(
+                                  'video',
+                                  e,
+                                  getChunkRawUrl(selectedVideoChunk),
+                                  selectedVideoUrl,
+                                  videoEvidence
                                 )
                               }
                               className="w-full max-h-[380px] rounded-lg bg-black"
                             />
                             <div className="px-2 pb-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-300">
-                              <span className="font-semibold">
-                                Segment #{selectedVideoChunk.chunk_index} ({fmtShortTime(selectedVideoChunk.started_at)} → {fmtShortTime(selectedVideoChunk.ended_at)})
-                              </span>
-                              <span className="font-mono text-zinc-400">
-                                {fmtBytes(selectedVideoChunk.size_bytes)} · {fmtDurationMs(selectedVideoChunk.duration_ms)}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold">
+                                  Segment #{selectedVideoChunk.chunk_index} ({fmtShortTime(selectedVideoChunk.started_at)} → {fmtShortTime(selectedVideoChunk.ended_at)})
+                                </span>
+                                {videoChunks.length > 0 && selectedVideoIndex >= 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 text-[10px] font-semibold">
+                                    Segment {selectedVideoIndex + 1} of {videoChunks.length}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-zinc-400">
+                                  {fmtBytes(selectedVideoChunk.size_bytes)} · {fmtDurationMs(selectedVideoChunk.duration_ms)}
+                                  {selectedVideoChunk.mime_type ? ` · ${selectedVideoChunk.mime_type}` : ''}
+                                  {selectedVideoChunk.sha256_checksum ? (
+                                    <span title={selectedVideoChunk.sha256_checksum}>
+                                      {` · SHA-256: ${truncateHash(selectedVideoChunk.sha256_checksum)}`}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={selectedVideoIndex <= 0}
+                                    onClick={() => stepTrackSegment('video', -1, false)}
+                                    className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-100 text-[10px] font-semibold inline-flex items-center gap-0.5"
+                                  >
+                                    <ChevronLeft className="w-3 h-3" /> Prev Segment
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={selectedVideoIndex < 0 || selectedVideoIndex >= videoChunks.length - 1}
+                                    onClick={() => stepTrackSegment('video', 1, false)}
+                                    className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-100 text-[10px] font-semibold inline-flex items-center gap-0.5"
+                                  >
+                                    Next Segment <ChevronRight className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
                             </div>
                           </div>
                         ) : (
@@ -1560,33 +2227,75 @@ export default function AdminProctoringTab({
                       </div>
 
                       {videoPlaybackError && (
-                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex items-start gap-2 text-[11px]">
-                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span>{videoPlaybackError}</span>
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>{videoPlaybackError.message}</span>
+                          </div>
+                          {videoPlaybackError.canRefresh && (
+                            <button
+                              type="button"
+                              disabled={refreshingVideoLink}
+                              onClick={() => loadTrackEvidence(selectedAttemptId, 'video')}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white font-semibold text-[11px] inline-flex items-center gap-1 shrink-0"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${refreshingVideoLink ? 'animate-spin' : ''}`} />
+                              Refresh Playback Link
+                            </button>
+                          )}
                         </div>
                       )}
 
-                      {/* Segment Selector */}
+                      {/* Segment Selector (interleaved chronologically with missing-chunk gaps) */}
                       <div className="space-y-2">
                         <h4 className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                           <Layers className="w-4 h-4 text-blue-500" />
                           Ordered Camera Segments ({videoChunks.length})
                         </h4>
-                        {videoChunks.length === 0 ? (
+                        {videoTimelineItems.length === 0 ? (
                           <p className="text-[11px] text-slate-500 dark:text-zinc-400">No camera chunks recorded.</p>
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            {videoChunks.map((chunk) => {
+                            {videoTimelineItems.map((entry) => {
+                              if (entry.kind === 'gap') {
+                                const gapLabel =
+                                  entry.end_index > entry.chunk_index
+                                    ? `MISSING GAP: indices ${entry.chunk_index}–${entry.end_index}`
+                                    : `MISSING GAP: index ${entry.chunk_index}`;
+                                return (
+                                  <div
+                                    key={entry.key}
+                                    data-testid={`video-gap-${entry.chunk_index}`}
+                                    className="p-3 rounded-xl border border-dashed border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/25 text-amber-800 dark:text-amber-200 space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-bold flex items-center gap-1">
+                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                        {gapLabel}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded border border-amber-300 dark:border-amber-800 text-[10px] font-semibold">
+                                        Missing
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] opacity-90">
+                                      {entry.gap?.reason || entry.gap?.message || 'Segment was not uploaded or verified.'}
+                                    </p>
+                                  </div>
+                                );
+                              }
+                              const chunk = entry.chunk;
                               const cid = chunk.id ?? chunk.chunk_index;
                               const active = cid === selectedVideoChunkId;
                               const safeUrl = buildSafeMediaUrl(getChunkRawUrl(chunk));
                               return (
                                 <button
-                                  key={cid}
+                                  key={entry.key}
                                   type="button"
                                   onClick={() => {
+                                    mediaProbeReqIdRef.current.video += 1;
                                     setSelectedVideoChunkId(cid);
-                                    setVideoPlaybackError('');
+                                    setVideoPlaybackError(null);
+                                    setVideoAutoAdvance(false);
                                   }}
                                   className={`text-left p-3 rounded-xl border transition space-y-1 ${
                                     active
@@ -1613,6 +2322,13 @@ export default function AdminProctoringTab({
                                     <span>{fmtBytes(chunk.size_bytes)} · {fmtDurationMs(chunk.duration_ms)}</span>
                                     <span>{safeUrl ? 'Playable URL' : 'No URL'}</span>
                                   </div>
+                                  {(chunk.mime_type || chunk.sha256_checksum) && (
+                                    <div className="text-[10px] text-slate-400 dark:text-zinc-500 font-mono truncate" title={chunk.sha256_checksum || ''}>
+                                      {chunk.mime_type || ''}
+                                      {chunk.mime_type && chunk.sha256_checksum ? ' · ' : ''}
+                                      {chunk.sha256_checksum ? truncateHash(chunk.sha256_checksum) : ''}
+                                    </div>
+                                  )}
                                   {chunk.error_message && (
                                     <p className="text-[10px] text-red-600 dark:text-red-400 truncate" title={chunk.error_message}>
                                       {chunk.error_message}
@@ -1686,31 +2402,70 @@ export default function AdminProctoringTab({
 
                       {/* Audio Player */}
                       <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/70 p-4 space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                            <Volume2 className="w-4 h-4 text-blue-500" />
-                            {selectedAudioChunk ? `Audio Segment #${selectedAudioChunk.chunk_index}` : 'Audio Playback'}
-                          </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                              <Volume2 className="w-4 h-4 text-blue-500" />
+                              {selectedAudioChunk ? `Audio Segment #${selectedAudioChunk.chunk_index}` : 'Audio Playback'}
+                            </span>
+                            {audioChunks.length > 0 && selectedAudioIndex >= 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200 text-[10px] font-semibold">
+                                Segment {selectedAudioIndex + 1} of {audioChunks.length}
+                              </span>
+                            )}
+                          </div>
                           {selectedAudioChunk && (
                             <span className="font-mono text-[10px] text-slate-500 dark:text-zinc-400">
                               {fmtBytes(selectedAudioChunk.size_bytes)} · {fmtDurationMs(selectedAudioChunk.duration_ms)}
+                              {selectedAudioChunk.mime_type ? ` · ${selectedAudioChunk.mime_type}` : ''}
+                              {selectedAudioChunk.sha256_checksum ? (
+                                <span title={selectedAudioChunk.sha256_checksum}>
+                                  {` · SHA-256: ${truncateHash(selectedAudioChunk.sha256_checksum)}`}
+                                </span>
+                              ) : null}
                             </span>
                           )}
                         </div>
                         {selectedAudioChunk && selectedAudioUrl ? (
-                          <audio
-                            key={selectedAudioUrl}
-                            controls
-                            preload="metadata"
-                            src={selectedAudioUrl}
-                            onLoadedData={() => setAudioPlaybackError('')}
-                            onError={() =>
-                              setAudioPlaybackError(
-                                'Unable to play this audio segment. The signed URL may have expired, storage may be unconfigured, or the browser cannot decode this audio format.'
-                              )
-                            }
-                            className="w-full"
-                          />
+                          <div className="space-y-2">
+                            <audio
+                              key={selectedAudioUrl}
+                              controls
+                              autoPlay={audioAutoAdvance}
+                              preload="metadata"
+                              src={selectedAudioUrl}
+                              onLoadedData={() => setAudioPlaybackError(null)}
+                              onEnded={() => stepTrackSegment('audio', 1, true)}
+                              onError={(e) =>
+                                handleMediaError(
+                                  'audio',
+                                  e,
+                                  getChunkRawUrl(selectedAudioChunk),
+                                  selectedAudioUrl,
+                                  audioEvidence
+                                )
+                              }
+                              className="w-full"
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                disabled={selectedAudioIndex <= 0}
+                                onClick={() => stepTrackSegment('audio', -1, false)}
+                                className="px-2 py-1 rounded border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40 text-[10px] font-semibold inline-flex items-center gap-0.5"
+                              >
+                                <ChevronLeft className="w-3 h-3" /> Prev Segment
+                              </button>
+                              <button
+                                type="button"
+                                disabled={selectedAudioIndex < 0 || selectedAudioIndex >= audioChunks.length - 1}
+                                onClick={() => stepTrackSegment('audio', 1, false)}
+                                className="px-2 py-1 rounded border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40 text-[10px] font-semibold inline-flex items-center gap-0.5"
+                              >
+                                Next Segment <ChevronRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
                         ) : (
                           <div className="py-5 text-center text-[11px] text-slate-500 dark:text-zinc-400">
                             {selectedAudioChunk
@@ -1721,32 +2476,74 @@ export default function AdminProctoringTab({
                       </div>
 
                       {audioPlaybackError && (
-                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex items-start gap-2 text-[11px]">
-                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span>{audioPlaybackError}</span>
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>{audioPlaybackError.message}</span>
+                          </div>
+                          {audioPlaybackError.canRefresh && (
+                            <button
+                              type="button"
+                              disabled={refreshingAudioLink}
+                              onClick={() => loadTrackEvidence(selectedAttemptId, 'audio')}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white font-semibold text-[11px] inline-flex items-center gap-1 shrink-0"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${refreshingAudioLink ? 'animate-spin' : ''}`} />
+                              Refresh Playback Link
+                            </button>
+                          )}
                         </div>
                       )}
 
-                      {/* Audio Segment Selector */}
+                      {/* Audio Segment Selector (interleaved chronologically with missing-chunk gaps) */}
                       <div className="space-y-2">
                         <h4 className="font-bold text-slate-900 dark:text-white">
                           Ordered Audio Segments ({audioChunks.length})
                         </h4>
-                        {audioChunks.length === 0 ? (
+                        {audioTimelineItems.length === 0 ? (
                           <p className="text-[11px] text-slate-500 dark:text-zinc-400">No audio chunks recorded.</p>
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            {audioChunks.map((chunk) => {
+                            {audioTimelineItems.map((entry) => {
+                              if (entry.kind === 'gap') {
+                                const gapLabel =
+                                  entry.end_index > entry.chunk_index
+                                    ? `MISSING GAP: indices ${entry.chunk_index}–${entry.end_index}`
+                                    : `MISSING GAP: index ${entry.chunk_index}`;
+                                return (
+                                  <div
+                                    key={entry.key}
+                                    data-testid={`audio-gap-${entry.chunk_index}`}
+                                    className="p-3 rounded-xl border border-dashed border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/25 text-amber-800 dark:text-amber-200 space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-bold flex items-center gap-1">
+                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                        {gapLabel}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded border border-amber-300 dark:border-amber-800 text-[10px] font-semibold">
+                                        Missing
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] opacity-90">
+                                      {entry.gap?.reason || entry.gap?.message || 'Segment was not uploaded or verified.'}
+                                    </p>
+                                  </div>
+                                );
+                              }
+                              const chunk = entry.chunk;
                               const cid = chunk.id ?? chunk.chunk_index;
                               const active = cid === selectedAudioChunkId;
                               const safeUrl = buildSafeMediaUrl(getChunkRawUrl(chunk));
                               return (
                                 <button
-                                  key={cid}
+                                  key={entry.key}
                                   type="button"
                                   onClick={() => {
+                                    mediaProbeReqIdRef.current.audio += 1;
                                     setSelectedAudioChunkId(cid);
-                                    setAudioPlaybackError('');
+                                    setAudioPlaybackError(null);
+                                    setAudioAutoAdvance(false);
                                   }}
                                   className={`text-left p-3 rounded-xl border transition space-y-1 ${
                                     active
@@ -1773,6 +2570,13 @@ export default function AdminProctoringTab({
                                     <span>{fmtBytes(chunk.size_bytes)} · {fmtDurationMs(chunk.duration_ms)}</span>
                                     <span>{safeUrl ? 'Playable URL' : 'No URL'}</span>
                                   </div>
+                                  {(chunk.mime_type || chunk.sha256_checksum) && (
+                                    <div className="text-[10px] text-slate-400 dark:text-zinc-500 font-mono truncate" title={chunk.sha256_checksum || ''}>
+                                      {chunk.mime_type || ''}
+                                      {chunk.mime_type && chunk.sha256_checksum ? ' · ' : ''}
+                                      {chunk.sha256_checksum ? truncateHash(chunk.sha256_checksum) : ''}
+                                    </div>
+                                  )}
                                 </button>
                               );
                             })}
@@ -2029,6 +2833,33 @@ export default function AdminProctoringTab({
                           </div>
                         )}
                       </div>
+
+                      {/* Location Sampling Gaps */}
+                      {locationGaps.length > 0 && (
+                        <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                          <h4 className="font-bold text-slate-900 dark:text-white">
+                            Location Sampling Gaps ({locationGaps.length})
+                            <span className="ml-2 text-[10px] font-normal text-slate-500 dark:text-zinc-400">
+                              Expected interval: {locationEvidence?.gps_interval_seconds ?? locationEvidence?.gps_sampling_interval_seconds ?? 60}s
+                            </span>
+                          </h4>
+                          <ul className="space-y-1.5">
+                            {locationGaps.map((g, i) => (
+                              <li
+                                key={`loc-gap-${i}`}
+                                className="px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 text-[11px] text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <span className="font-semibold">
+                                  {fmtShortTime(g.from_at)} → {fmtShortTime(g.to_at)}
+                                </span>
+                                <span>
+                                  {g.gap_seconds}s gap (~{g.expected_samples_missed ?? 1} missed sample{Number(g.expected_samples_missed ?? 1) === 1 ? '' : 's'})
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
 
                       {/* Permission / Unavailable Events */}
                       <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">

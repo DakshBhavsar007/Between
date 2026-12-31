@@ -17,6 +17,8 @@ import {
   Users,
   X,
   MessageSquare,
+  ExternalLink,
+  Video,
 } from 'lucide-react';
 import { adminPipelineAPI, adminReviewsAPI } from '../../lib/api';
 
@@ -74,7 +76,7 @@ function safeHttpUrl(raw) {
   return '';
 }
 
-export default function AdminReviewsTab({ adminToken, initialCandidateId = '' }) {
+export default function AdminReviewsTab({ adminToken, initialCandidateId = '', onOpenProctoring = null }) {
   const [items, setItems] = useState([]);
   const [bucketCounts, setBucketCounts] = useState({});
   const [sessions, setSessions] = useState([]);
@@ -573,28 +575,41 @@ export default function AdminReviewsTab({ adminToken, initialCandidateId = '' })
       {selectedId && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex justify-end">
           <div className="w-full max-w-2xl h-full bg-white dark:bg-[#0d0d11] border-l border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden">
-            <div className="p-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            <div className="p-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
                   {detail ? `${detail.candidate_name} — ${detail.round_name}` : 'Loading Review...'}
                 </h3>
                 {detail && (
-                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
                     {detail.job_title} · Submitted {fmtDate(detail.submitted_at)}
                   </p>
                 )}
               </div>
-              <button
-                onClick={() => {
-                  setSelectedId(null);
-                  setDetail(null);
-                  setConfirmAction(null);
-                }}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
-                aria-label="Close review drawer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {onOpenProctoring && detail && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenProctoring(detail.attempt_id, detail.candidate_email || '')}
+                    className="px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/40 dark:hover:bg-blue-950/70 text-blue-700 dark:text-blue-300 text-[11px] font-semibold inline-flex items-center gap-1.5 transition"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    Open Proctoring Evidence
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    setSelectedId(null);
+                    setDetail(null);
+                    setConfirmAction(null);
+                  }}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
+                  aria-label="Close review drawer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {detailLoading || !detail ? (
@@ -639,16 +654,127 @@ export default function AdminReviewsTab({ adminToken, initialCandidateId = '' })
 
                 {/* Evidence Cards */}
                 {detail.mcq && (
-                  <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 space-y-1">
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 space-y-2.5">
                     <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                       <ClipboardCheck className="w-4 h-4 text-blue-500" /> MCQ Results (Internal)
                     </div>
                     <p>Score: <strong>{detail.mcq.score !== null ? `${detail.mcq.score}%` : 'Unavailable'}</strong> (Passing threshold: {detail.passing_score}%)</p>
                     <p>Correct: {detail.mcq.correct_count ?? '—'} / {detail.mcq.total_served} · Answered: {detail.mcq.answers_count}</p>
+                    {Array.isArray(detail.mcq.questions) && detail.mcq.questions.length > 0 ? (
+                      <div className="pt-2 border-t border-slate-200 dark:border-zinc-700 space-y-2 max-h-80 overflow-y-auto">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                          Per-Question Breakdown ({detail.mcq.questions.length})
+                        </div>
+                        {detail.mcq.questions.map((q, idx) => {
+                          const selected = q?.candidate_answer ?? q?.selected_answer ?? q?.selected ?? null;
+                          const correct = q?.correct_answer ?? q?.answer ?? null;
+                          const isCorrect =
+                            typeof q?.is_correct === 'boolean'
+                              ? q.is_correct
+                              : selected !== null && correct !== null
+                                ? String(selected) === String(correct)
+                                : null;
+                          return (
+                            <div
+                              key={q?.id || `mcq-q-${idx}`}
+                              className="p-2.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 space-y-1 text-[11px]"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-semibold text-slate-900 dark:text-white whitespace-pre-wrap">
+                                  Q{idx + 1}. {q?.question_text || q?.prompt || q?.text || q?.id || 'Question'}
+                                </span>
+                                {isCorrect !== null && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${
+                                      isCorrect
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+                                        : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900'
+                                    }`}
+                                  >
+                                    {isCorrect ? 'Correct' : 'Incorrect'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-slate-600 dark:text-zinc-300">
+                                Candidate Answer: <span className="font-mono">{selected !== null && selected !== '' ? String(selected) : 'Unanswered'}</span>
+                                {correct !== null && correct !== '' ? (
+                                  <>
+                                    {' · '}Correct Answer: <span className="font-mono">{String(correct)}</span>
+                                  </>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : Array.isArray(detail.mcq.answers) && detail.mcq.answers.length > 0 ? (
+                      <div className="pt-2 border-t border-slate-200 dark:border-zinc-700 space-y-2 max-h-80 overflow-y-auto">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                          Per-Question Answers ({detail.mcq.answers.length})
+                        </div>
+                        {detail.mcq.answers.map((ans, idx) => (
+                          <div
+                            key={ans?.question_id || ans?.id || `mcq-a-${idx}`}
+                            className="p-2.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 space-y-1 text-[11px]"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-semibold text-slate-900 dark:text-white whitespace-pre-wrap">
+                                Q{idx + 1}. {ans?.question_text || ans?.prompt || ans?.question_id || 'Question'}
+                              </span>
+                              {typeof ans?.is_correct === 'boolean' && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${
+                                    ans.is_correct
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+                                      : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900'
+                                  }`}
+                                >
+                                  {ans.is_correct ? 'Correct' : 'Incorrect'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-slate-600 dark:text-zinc-300">
+                              Selected: <span className="font-mono">{ans?.selected_answer ?? ans?.answer ?? 'Unanswered'}</span>
+                              {ans?.correct_answer !== undefined && ans?.correct_answer !== null ? (
+                                <>
+                                  {' · '}Correct: <span className="font-mono">{String(ans.correct_answer)}</span>
+                                </>
+                              ) : null}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : detail.mcq.answers && typeof detail.mcq.answers === 'object' && Object.keys(detail.mcq.answers).length > 0 ? (
+                      <div className="pt-2 border-t border-slate-200 dark:border-zinc-700 space-y-1 max-h-60 overflow-y-auto">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                          Recorded Answers ({Object.keys(detail.mcq.answers).length})
+                        </div>
+                        {Object.entries(detail.mcq.answers).map(([qKey, ansVal]) => (
+                          <div
+                            key={qKey}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 text-[11px]"
+                          >
+                            <span className="font-mono text-slate-600 dark:text-zinc-300 truncate">{qKey}</span>
+                            <span className="font-semibold text-slate-900 dark:text-white font-mono">
+                              {ansVal !== null && ansVal !== undefined ? String(ansVal) : '—'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 )}
 
-                {detail.coding && (
+                {detail.coding && (() => {
+                  const rawSubmissions = Array.isArray(detail.coding.submissions)
+                    ? detail.coding.submissions
+                    : Array.isArray(detail.coding.problems)
+                      ? detail.coding.problems
+                      : [];
+                  const hasSourceCode = rawSubmissions.some(
+                    (s) => typeof (s?.code ?? s?.source_code ?? s?.solution) === 'string'
+                  );
+                  return (
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 space-y-3">
                     <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                       <Code2 className="w-4 h-4 text-indigo-500" /> Coding Verification Status
@@ -664,6 +790,66 @@ export default function AdminReviewsTab({ adminToken, initialCandidateId = '' })
                     <p className="text-slate-500 dark:text-zinc-400">
                       Submissions: {detail.coding.submission_count} · Client-reported passed: {detail.coding.client_reported_passed_count} (untrusted)
                     </p>
+
+                    {rawSubmissions.length > 0 && (
+                      <div className="pt-2 border-t border-slate-200 dark:border-zinc-700 space-y-2.5">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                          {hasSourceCode ? 'Submitted Source Code' : 'Submitted Problems'} ({rawSubmissions.length})
+                        </div>
+                        {rawSubmissions.map((sub, idx) => {
+                          const codeText =
+                            typeof sub?.code === 'string'
+                              ? sub.code
+                              : typeof sub?.source_code === 'string'
+                                ? sub.source_code
+                                : typeof sub?.solution === 'string'
+                                  ? sub.solution
+                                  : null;
+                          return (
+                            <div
+                              key={sub?.id || sub?.slug || `code-sub-${idx}`}
+                              className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/70 overflow-hidden"
+                            >
+                              <div className="px-3 py-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-slate-900 dark:text-white">
+                                    {sub?.title || sub?.slug || `Problem #${idx + 1}`}
+                                  </span>
+                                  {sub?.language && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900 text-[10px] font-mono">
+                                      {sub.language}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                  <span className="text-slate-500 dark:text-zinc-400">
+                                    Client-reported: {sub?.client_reported_all_passed ? 'All passed (untrusted)' : 'Not all passed (untrusted)'}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border font-semibold ${
+                                      sub?.verified
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+                                        : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900'
+                                    }`}
+                                  >
+                                    {sub?.verified ? 'Verified' : 'Unverified'}
+                                  </span>
+                                </div>
+                              </div>
+                              {codeText !== null ? (
+                                <pre className="p-3 text-[11px] font-mono text-slate-800 dark:text-zinc-100 bg-slate-50/70 dark:bg-[#09090d] overflow-x-auto max-h-72 whitespace-pre">
+                                  <code>{codeText || '// (empty submission)'}</code>
+                                </pre>
+                              ) : (
+                                <div className="px-3 py-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                                  Source code is not included in this summary payload.
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {codingVerifySuccess && (
                       <div className="p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px]">
@@ -749,7 +935,8 @@ export default function AdminReviewsTab({ adminToken, initialCandidateId = '' })
                         </div>
                       )}
                   </div>
-                )}
+                  );
+                })()}
 
                 {detail.human_interview && (
                   <div className="p-4 rounded-xl border border-cyan-200 dark:border-cyan-900/60 bg-cyan-50/40 dark:bg-cyan-950/20 space-y-2">

@@ -28,12 +28,23 @@ function shortStateLabel(prefix, state, extra = "") {
   return `${prefix}: ${map[state] || state}`;
 }
 
-export function ProctoringCamera({ recorderRef = null, proctoringContext = null }) {
+export function ProctoringCamera({
+  recorderRef = null,
+  proctoringContext = null,
+  onRecorderStateChange = null,
+  onConsentWithdrawn = null,
+}) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
   const controllerRef = useRef(null);
+  const activeVideoStreamRef = useRef(null);
+  const activeAudioStreamRef = useRef(null);
   const statusRef = useRef("loading");
+  const onRecorderStateChangeRef = useRef(onRecorderStateChange);
+  const onConsentWithdrawnRef = useRef(onConsentWithdrawn);
+  const notifiedWithdrawnRef = useRef(false);
+
   const [pos, setPos] = useState(() => ({ x: Math.max(12, window.innerWidth - 280), y: 88 }));
   const [dragging, setDragging] = useState(false);
   const dragOffset = useRef({ x: 0, y: 0 });
@@ -42,6 +53,17 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
   const [streamReady, setStreamReady] = useState(false);
   const [micPermissionBlocked, setMicPermissionBlocked] = useState(false);
   const [recState, setRecState] = useState(null);
+  const [consentWithdrawn, setConsentWithdrawn] = useState(false);
+  const [confirmWithdraw, setConfirmWithdraw] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+
+  useEffect(() => {
+    onRecorderStateChangeRef.current = onRecorderStateChange;
+  }, [onRecorderStateChange]);
+
+  useEffect(() => {
+    onConsentWithdrawnRef.current = onConsentWithdrawn;
+  }, [onConsentWithdrawn]);
 
   const hasContext = Boolean(proctoringContext);
   const cameraConsented = hasContext
@@ -56,11 +78,21 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
   const locationMode = proctoringContext?.location_mode || "required_gps";
   const chunkSeconds = Number(proctoringContext?.chunk_seconds) || 30;
   const gpsIntervalSeconds = Number(proctoringContext?.gps_interval_seconds) || 60;
-  const shouldRecord = hasContext && (cameraConsented || micConsented || locationConsented);
+  const shouldRecord = hasContext && !consentWithdrawn && (cameraConsented || micConsented || locationConsented);
 
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  const stopPreviewStreams = () => {
+    activeVideoStreamRef.current?.getTracks?.().forEach((t) => t.stop());
+    activeAudioStreamRef.current?.getTracks?.().forEach((t) => t.stop());
+    activeVideoStreamRef.current = null;
+    activeAudioStreamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
 
   // Camera/microphone setup & continuous recording controller lifecycle
   useEffect(() => {
@@ -70,10 +102,11 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
     let controller = null;
     let handle = null;
 
-    const shouldRequestVideo = !hasContext || cameraConsented;
+    // Fail closed: never request camera or microphone when proctoringContext is missing or unconsented.
+    const shouldRequestVideo = hasContext && !consentWithdrawn && cameraConsented;
+    const shouldRequestAudio = hasContext && !consentWithdrawn && micConsented;
 
     (async () => {
-      // Acquire video stream immediately (keeps bare <ProctoringCamera /> tests synchronous on first reject).
       if (shouldRequestVideo) {
         try {
           videoStream = await navigator.mediaDevices.getUserMedia({
@@ -84,6 +117,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
             videoStream.getTracks?.().forEach((t) => t.stop());
             return;
           }
+          activeVideoStreamRef.current = videoStream;
           if (videoRef.current) {
             videoRef.current.srcObject = videoStream;
             await videoRef.current.play?.();
@@ -114,6 +148,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
         }
       } else if (!cancelled) {
         setStatus("off");
+        setStreamReady(false);
       }
 
       if (cancelled) {
@@ -121,8 +156,8 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
         return;
       }
 
-      // Acquire separate audio stream when microphone consent is active.
-      if (shouldRecord && micConsented) {
+      // Acquire separate audio stream strictly when context + microphone consent are active.
+      if (shouldRequestAudio) {
         try {
           audioStream = await navigator.mediaDevices.getUserMedia({
             video: false,
@@ -132,6 +167,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
             audioStream.getTracks?.().forEach((t) => t.stop());
             return;
           }
+          activeAudioStreamRef.current = audioStream;
           setMicPermissionBlocked(false);
         } catch (err) {
           if (cancelled) return;
@@ -140,7 +176,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
           try {
             Promise.resolve(
               testAPI.recordProctoringEvent?.({
-                event_type: "mic_disconnected",
+                event_type: "mic_permission_denied",
                 severity: "medium",
                 occurred_at: new Date().toISOString(),
                 details: { reason: err?.name || "microphone_access_failed" },
@@ -171,19 +207,44 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
             location: locationConsented,
           },
           onStateChange: (next) => {
-            if (!cancelled) setRecState(next);
+            if (cancelled) return;
+            setRecState(next);
+            onRecorderStateChangeRef.current?.(next);
+            if (next?.sessionState === "withdrawn" && !notifiedWithdrawnRef.current) {
+              notifiedWithdrawnRef.current = true;
+              stopPreviewStreams();
+              setConsentWithdrawn(true);
+              setStatus("off");
+              setStreamReady(false);
+              onConsentWithdrawnRef.current?.(next);
+            }
           },
         });
         controllerRef.current = controller;
         handle = {
           flushAndStop: (reason = "submitted") => controller.flushAndStop(reason),
+          flushOnly: () => controller.flushOnly(),
+          withdraw: async () => {
+            notifiedWithdrawnRef.current = true;
+            stopPreviewStreams();
+            const res = await controller.withdraw();
+            if (!cancelled) {
+              setConsentWithdrawn(true);
+              setStatus("off");
+              setStreamReady(false);
+            }
+            onConsentWithdrawnRef.current?.(res);
+            return res;
+          },
           retryFailedChunks: () => controller.retryFailedChunks(),
           getState: () => controller.getState(),
         };
         if (recorderRef) {
           recorderRef.current = handle;
         }
-        setRecState(controller.getState());
+        const initialState = controller.getState();
+        setRecState(initialState);
+        onRecorderStateChangeRef.current?.(initialState);
         await controller.start({ videoStream, audioStream });
       }
     })();
@@ -194,17 +255,21 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
         recorderRef.current = null;
       }
       if (controller) {
-        controller.stop().catch(() => {});
+        // Pause locally on unmount (StrictMode-safe); never finalize server session here.
+        controller.pauseForUnmount().catch(() => {});
         if (controllerRef.current === controller) {
           controllerRef.current = null;
         }
       }
       videoStream?.getTracks?.().forEach((t) => t.stop());
       audioStream?.getTracks?.().forEach((t) => t.stop());
+      activeVideoStreamRef.current = null;
+      activeAudioStreamRef.current = null;
     };
   }, [
     hasContext,
     shouldRecord,
+    consentWithdrawn,
     cameraConsented,
     micConsented,
     locationConsented,
@@ -214,10 +279,13 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
     recorderRef,
   ]);
 
-  // Proctoring: Tab switch visibility check
+  // Proctoring: Tab switch & visibility change events
   useEffect(() => {
+    let wasHidden = Boolean(document.hidden);
     const handleVisibility = () => {
+      const occurredAt = new Date().toISOString();
       if (document.hidden) {
+        wasHidden = true;
         try {
           testAPI.saveProctoringFlag("tab_switch", "");
         } catch (e) {
@@ -228,7 +296,33 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
             testAPI.recordProctoringEvent?.({
               event_type: "tab_switch",
               severity: "low",
-              occurred_at: new Date().toISOString(),
+              occurred_at: occurredAt,
+              details: { source: "visibilitychange" },
+            })
+          ).catch(() => {});
+        } catch {
+          // optional event endpoint
+        }
+        try {
+          Promise.resolve(
+            testAPI.recordProctoringEvent?.({
+              event_type: "visibility_hidden",
+              severity: "low",
+              occurred_at: occurredAt,
+              details: { source: "visibilitychange" },
+            })
+          ).catch(() => {});
+        } catch {
+          // optional event endpoint
+        }
+      } else if (wasHidden) {
+        wasHidden = false;
+        try {
+          Promise.resolve(
+            testAPI.recordProctoringEvent?.({
+              event_type: "visibility_visible",
+              severity: "info",
+              occurred_at: occurredAt,
               details: { source: "visibilitychange" },
             })
           ).catch(() => {});
@@ -256,6 +350,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
     let prev = null;
     let cancelled = false;
     let missingStreak = 0;
+    let timerId = null;
 
     const tick = async () => {
       if (cancelled || video.readyState < 2) {
@@ -304,13 +399,14 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
       } catch {
         // ignore frame errors
       }
-      setTimeout(() => {
+      timerId = setTimeout(() => {
         if (!cancelled) requestAnimationFrame(tick);
       }, 800);
     };
     tick();
     return () => {
       cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
     };
   }, [streamReady]);
 
@@ -339,31 +435,106 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
     setDragging(true);
   };
 
-  const statusMeta = {
-    loading: { label: "Initializing", dot: "bg-gray-400" },
-    detected: { label: "Human detected", dot: "bg-green-500" },
-    missing: { label: "No face in frame", dot: "bg-amber-500" },
-    error: { label: "Camera error", dot: "bg-red-500" },
-    blocked: { label: "Camera blocked", dot: "bg-red-500" },
-    off: { label: "Camera off", dot: "bg-gray-400" },
-  }[status] || { label: "Initializing", dot: "bg-gray-400" };
+  const handleConfirmWithdraw = async () => {
+    if (withdrawing) return;
+    setWithdrawing(true);
+    try {
+      notifiedWithdrawnRef.current = true;
+      stopPreviewStreams();
+      if (controllerRef.current) {
+        const res = await controllerRef.current.withdraw();
+        setConsentWithdrawn(true);
+        setStatus("off");
+        setStreamReady(false);
+        setConfirmWithdraw(false);
+        onConsentWithdrawnRef.current?.(res);
+      } else {
+        try {
+          await testAPI.recordProctoringConsent?.({ withdraw: true });
+        } catch {
+          // ignore if endpoint unavailable
+        }
+        setConsentWithdrawn(true);
+        setStatus("off");
+        setStreamReady(false);
+        setConfirmWithdraw(false);
+        onConsentWithdrawnRef.current?.({ sessionState: "withdrawn" });
+      }
+    } finally {
+      setWithdrawing(false);
+    }
+  };
 
-  const effectiveCamState =
-    status === "blocked" ? "blocked" : recState ? recState.cameraState : status === "off" ? "off" : "idle";
-  const effectiveMicState = micPermissionBlocked
+  const statusMeta = consentWithdrawn
+    ? { label: "Consent withdrawn", dot: "bg-amber-500" }
+    : {
+        loading: { label: "Initializing", dot: "bg-gray-400" },
+        detected: { label: "Human detected", dot: "bg-green-500" },
+        missing: { label: "No face in frame", dot: "bg-amber-500" },
+        error: { label: "Camera error", dot: "bg-red-500" },
+        blocked: { label: "Camera blocked", dot: "bg-red-500" },
+        off: { label: "Camera off", dot: "bg-gray-400" },
+      }[status] || { label: "Initializing", dot: "bg-gray-400" };
+
+  const effectiveCamState = consentWithdrawn
+    ? "stopped"
+    : status === "blocked"
+    ? "blocked"
+    : recState
+    ? recState.cameraState
+    : status === "off"
+    ? "off"
+    : "idle";
+  const effectiveMicState = consentWithdrawn
+    ? "stopped"
+    : micPermissionBlocked
     ? "blocked"
     : recState
     ? recState.micState
     : micConsented
     ? "idle"
     : "off";
-  const effectiveGpsState = recState ? recState.gpsState : locationConsented ? "idle" : "off";
-  const isActivelyRecording =
-    status !== "blocked" &&
-    (recState ? recState.cameraState === "recording" || recState.micState === "recording" : streamReady);
+  const effectiveGpsState = consentWithdrawn
+    ? "stopped"
+    : recState
+    ? recState.gpsState
+    : locationConsented
+    ? "idle"
+    : "off";
+
   const recorderUnavailable = Boolean(recState && !recState.recorderAvailable && shouldRecord);
+  const storageUnavailable = Boolean(recState?.storageUnavailable);
+  const networkOffline = Boolean(recState && !recState.networkOnline);
   const pendingUploads = recState?.pendingUploads ?? 0;
   const failedUploads = recState?.failedUploads ?? 0;
+
+  const hasLiveRecording =
+    !consentWithdrawn &&
+    status !== "blocked" &&
+    status !== "off" &&
+    Boolean(recState ? recState.cameraState === "recording" || recState.micState === "recording" : streamReady);
+
+  const showHealthyRecBadge =
+    hasLiveRecording &&
+    !storageUnavailable &&
+    failedUploads === 0 &&
+    !networkOffline &&
+    !recorderUnavailable &&
+    !recState?.hasInterruptions;
+
+  const degradedBadgeLabel = consentWithdrawn
+    ? "Consent Withdrawn"
+    : storageUnavailable
+    ? "Storage Unavailable"
+    : networkOffline
+    ? "Offline"
+    : failedUploads > 0
+    ? "Upload Failed"
+    : recorderUnavailable
+    ? "Recorder Unavailable"
+    : recState?.hasInterruptions
+    ? "Degraded"
+    : "";
 
   return (
     <div
@@ -383,7 +554,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
           className="flex cursor-grab items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-2 active:cursor-grabbing"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <span className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dot} ${status === "detected" ? "animate-pulse" : ""}`} />
+            <span className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dot} ${status === "detected" && !consentWithdrawn ? "animate-pulse" : ""}`} />
             <span className="text-[11px] font-medium text-gray-800">Proctor</span>
             <span className="truncate text-[11px] text-gray-500">· {statusMeta.label}</span>
           </div>
@@ -401,7 +572,7 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
 
         {!minimized && (
           <div className="relative aspect-[4/3] bg-black">
-            {status !== "blocked" && status !== "off" ? (
+            {status !== "blocked" && status !== "off" && !consentWithdrawn ? (
               <video
                 ref={videoRef}
                 className="h-full w-full scale-x-[-1] object-cover"
@@ -414,10 +585,16 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
                   <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
                 <div className="text-[11px] font-medium">
-                  {status === "off" ? "Camera Consent Not Active" : "Camera Access Blocked"}
+                  {consentWithdrawn
+                    ? "Consent Withdrawn"
+                    : status === "off"
+                    ? "Camera Consent Not Active"
+                    : "Camera Access Blocked"}
                 </div>
                 <div className="text-[9px] text-gray-400 mt-1">
-                  {status === "off"
+                  {consentWithdrawn
+                    ? "Recording and location sampling have stopped."
+                    : status === "off"
                     ? "Video recording is disabled for this session."
                     : "Please enable webcam to continue the assessment."}
                 </div>
@@ -440,14 +617,17 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
                 />
               ))}
             </div>
-            {isActivelyRecording && (
+            {showHealthyRecBadge && (
               <div className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur">
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" /> REC
               </div>
             )}
-            {status !== "blocked" && recState?.hasInterruptions && (
-              <div className="absolute bottom-2 right-2 rounded-full bg-amber-500/90 px-2 py-0.5 text-[9px] font-semibold text-white">
-                Interrupted
+            {!showHealthyRecBadge && degradedBadgeLabel && (
+              <div
+                role="status"
+                className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-full bg-amber-600/95 px-2 py-0.5 text-[9px] font-semibold text-white"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-200" /> {degradedBadgeLabel}
               </div>
             )}
           </div>
@@ -467,6 +647,12 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
                 {shortStateLabel("GPS", effectiveGpsState, recState?.locationSamplesUploaded || "")}
               </span>
             </div>
+
+            {storageUnavailable && (
+              <div role="status" className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-[9px] text-amber-800 font-medium">
+                Storage Unavailable — recordings cannot be uploaded right now.
+              </div>
+            )}
 
             {recorderUnavailable && (
               <div role="status" className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-[9px] text-amber-800 font-medium">
@@ -495,9 +681,47 @@ export function ProctoringCamera({ recorderRef = null, proctoringContext = null 
               </div>
             )}
 
-            {recState && !recState.networkOnline && (
+            {networkOffline && (
               <div className="text-[9px] text-amber-700 font-semibold">
                 Offline — chunks queued for retry
+              </div>
+            )}
+
+            {!consentWithdrawn && (cameraConsented || micConsented || locationConsented) && (
+              <div className="pt-1 border-t border-gray-200/70">
+                {!confirmWithdraw ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmWithdraw(true)}
+                    className="w-full rounded border border-red-200 bg-white px-2 py-1 text-[9px] font-semibold text-red-700 hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-400"
+                  >
+                    Withdraw Consent
+                  </button>
+                ) : (
+                  <div className="space-y-1 rounded border border-red-200 bg-red-50 p-1.5" role="alertdialog" aria-label="Confirm consent withdrawal">
+                    <p className="text-[9px] text-red-800 leading-tight">
+                      Stop camera, mic, and GPS capture now?
+                    </p>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={handleConfirmWithdraw}
+                        disabled={withdrawing}
+                        className="flex-1 rounded bg-red-600 px-2 py-0.5 text-[9px] font-bold text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {withdrawing ? "Stopping..." : "Confirm Withdraw"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmWithdraw(false)}
+                        disabled={withdrawing}
+                        className="rounded border border-gray-300 bg-white px-2 py-0.5 text-[9px] font-semibold text-gray-700 hover:bg-gray-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

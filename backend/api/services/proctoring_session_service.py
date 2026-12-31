@@ -13,12 +13,11 @@ Server-authoritative lifecycle and evidence recording for real recruitment round
 """
 
 from datetime import timedelta
-import hmac
 import json
 import logging
 import math
 import re
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from django.db import IntegrityError, models, transaction
 from django.utils import timezone
@@ -32,6 +31,7 @@ from api.models import (
     ProctoringRecordingChunk,
 )
 from api.services.proctoring_prerequisites import (
+    check_attempt_deadline,
     evaluate_proctoring_prerequisites,
     get_round_policy_snapshot,
     parse_capture_timestamp,
@@ -44,6 +44,7 @@ from api.services.proctoring_storage import (
     compute_sha256,
     get_proctoring_storage,
     validate_media_chunk,
+    verify_chunk_sha256,
 )
 from api.services.storage_status import calculate_recording_quota
 
@@ -116,6 +117,41 @@ CLIENT_EVENT_TYPES = frozenset({
 })
 
 ALLOWED_SEVERITIES = frozenset({"info", "low", "medium", "high"})
+SERVER_EVENT_SEVERITY_MAP: Dict[str, str] = {
+    "camera_recording_started": "info",
+    "camera_recording_stopped": "info",
+    "camera_recording_interrupted": "medium",
+    "camera_disconnected": "medium",
+    "camera_permission_denied": "medium",
+    "camera_permission_revoked": "medium",
+    "mic_recording_started": "info",
+    "mic_recording_stopped": "info",
+    "mic_recording_interrupted": "medium",
+    "mic_disconnected": "medium",
+    "mic_permission_denied": "medium",
+    "mic_permission_revoked": "medium",
+    "location_permission_granted": "info",
+    "location_permission_denied": "medium",
+    "location_permission_revoked": "medium",
+    "location_unavailable": "medium",
+    "recording_resumed": "info",
+    "chunk_upload_failed": "medium",
+    "chunk_upload_retried": "info",
+    "network_interrupted": "low",
+    "network_recovered": "info",
+    "consent_recorded": "info",
+    "consent_withdrawn": "medium",
+    "session_initialized": "info",
+    "session_started": "info",
+    "session_finalized": "info",
+    "session_incomplete": "low",
+    "session_terminated": "high",
+    "tab_switch": "low",
+    "visibility_hidden": "low",
+    "visibility_visible": "info",
+    "device_error": "medium",
+    "recorder_unavailable": "medium",
+}
 ALLOWED_MEDIA_KINDS = frozenset({"video", "audio"})
 ALLOWED_LOCATION_SOURCES = frozenset({"browser_geolocation", "initial_verification"})
 LOCKED_ATTEMPT_STATUSES = frozenset({"submitted", "completed", "evaluated"})
@@ -358,9 +394,10 @@ def _is_attempt_locked(attempt) -> bool:
 
 def _is_attempt_expired(attempt, now=None, grace_seconds: int = DEADLINE_GRACE_SECONDS) -> bool:
     check_at = now or timezone.now()
-    if attempt.deadline_at is not None and check_at > attempt.deadline_at + timedelta(seconds=grace_seconds):
-        return True
-    return False
+    round_grace = max(0, int(getattr(getattr(attempt, "round", None), "late_grace_seconds", 0) or 0))
+    extra_grace = max(0, int(grace_seconds or 0) - round_grace)
+    expired, _ = check_attempt_deadline(attempt, now=check_at, extra_grace_seconds=extra_grace)
+    return expired
 
 
 def _get_active_consent(attempt) -> Optional[ProctoringConsent]:
@@ -470,9 +507,8 @@ def _record_event_with_replay(
     if clean_type not in ALLOWED_EVENT_TYPES:
         raise ProctoringServiceError("Unsupported proctoring event type.", 400, "invalid_event_type")
 
-    clean_severity = str(severity or "info").strip().lower()
-    if clean_severity not in ALLOWED_SEVERITIES:
-        raise ProctoringServiceError("Invalid event severity.", 400, "invalid_severity")
+    # Derive severity strictly from the server-authoritative map; ignore untrusted client severity.
+    clean_severity = SERVER_EVENT_SEVERITY_MAP.get(clean_type, "info")
 
     clean_idem_key = _normalize_idempotency_key(idempotency_key)
     if clean_idem_key:
@@ -494,9 +530,17 @@ def _record_event_with_replay(
         if parsed is None:
             raise ProctoringServiceError("Invalid event timestamp.", 400, "invalid_timestamp")
         clean_occurred_at = parsed
-    # Clamp excessive future skew without rejecting valid clock jitter.
-    if clean_occurred_at > now + timedelta(seconds=300):
-        clean_occurred_at = now
+    # Clamp excessive past/future skew without rejecting valid clock jitter.
+    attempt_started_at = getattr(attempt, "started_at", None)
+    if attempt_started_at is not None:
+        if attempt_started_at.tzinfo is None:
+            attempt_started_at = timezone.make_aware(attempt_started_at)
+        lower_bound = attempt_started_at - timedelta(seconds=60)
+        if clean_occurred_at < lower_bound:
+            clean_occurred_at = lower_bound
+    upper_bound = now + timedelta(seconds=60)
+    if clean_occurred_at > upper_bound:
+        clean_occurred_at = upper_bound
 
     clean_duration_ms = None
     if duration_ms is not None and duration_ms != "":
@@ -551,6 +595,46 @@ def record_event(
         idempotency_key=idempotency_key,
     )
     return event
+
+
+def compute_location_gaps(samples, interval_seconds: int = 60) -> List[Dict[str, object]]:
+    """
+    Detect missing intervals between consecutive location samples without inventing coordinates.
+    Flags a gap whenever consecutive samples exceed max(interval * 2, interval + 30) seconds.
+    """
+    interval = max(1, int(interval_seconds or 60))
+    threshold_seconds = max(interval * 2, interval + 30)
+    timestamps = []
+    for sample in samples or ():
+        raw_ts = sample.get("captured_at") if isinstance(sample, dict) else getattr(sample, "captured_at", None)
+        if raw_ts is None:
+            continue
+        if hasattr(raw_ts, "tzinfo"):
+            dt = raw_ts if raw_ts.tzinfo is not None else timezone.make_aware(raw_ts)
+        else:
+            dt = parse_capture_timestamp(raw_ts)
+            if dt is None:
+                continue
+        timestamps.append(dt)
+
+    if len(timestamps) < 2:
+        return []
+
+    timestamps.sort()
+    gaps: List[Dict[str, object]] = []
+    for prev_dt, curr_dt in zip(timestamps, timestamps[1:]):
+        gap_seconds = (curr_dt - prev_dt).total_seconds()
+        if gap_seconds > threshold_seconds:
+            expected_missed = max(1, int(gap_seconds // interval) - 1)
+            gaps.append(
+                {
+                    "from_at": prev_dt.isoformat(),
+                    "to_at": curr_dt.isoformat(),
+                    "gap_seconds": round(gap_seconds, 1),
+                    "expected_samples_missed": expected_missed,
+                }
+            )
+    return gaps
 
 
 def compute_track_gaps(recording: ProctoringRecording) -> Dict[str, object]:
@@ -660,6 +744,12 @@ def init_session(attempt, candidate, browser_info=None) -> Dict[str, object]:
 
         if recording.deleted_at is not None:
             raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
+        if recording.retention_expires_at is not None and now >= recording.retention_expires_at:
+            raise ProctoringServiceError(
+                "The retention window for this recording session has expired.",
+                410,
+                "retention_expired",
+            )
         if recording.session_state == "withdrawn":
             raise ProctoringServiceError(
                 "Proctoring consent has been withdrawn for this attempt.", 403, "consent_withdrawn"
@@ -714,6 +804,13 @@ def init_session(attempt, candidate, browser_info=None) -> Dict[str, object]:
             idempotency_key=f"session_init:{recording.id}",
         )
 
+        gaps = compute_track_gaps(recording)
+
+    max_video_idx = gaps["video"]["max_chunk_index"]
+    max_audio_idx = gaps["audio"]["max_chunk_index"]
+    next_video_idx = 0 if max_video_idx is None else int(max_video_idx) + 1
+    next_audio_idx = 0 if max_audio_idx is None else int(max_audio_idx) + 1
+
     return {
         "is_mock_test": False,
         "session_id": str(recording.id),
@@ -732,11 +829,20 @@ def init_session(attempt, candidate, browser_info=None) -> Dict[str, object]:
             "audio_chunks_uploaded": recording.audio_chunks_uploaded,
             "failed_chunks_count": recording.failed_chunks_count,
             "gap_count": recording.gap_count,
+            "max_video_chunk_index": max_video_idx,
+            "max_audio_chunk_index": max_audio_idx,
+            "next_video_chunk_index": next_video_idx,
+            "next_audio_chunk_index": next_audio_idx,
         },
     }
 
 
-def start_session(attempt, candidate) -> Dict[str, object]:
+def start_session(
+    attempt,
+    candidate,
+    video_active: Optional[bool] = None,
+    audio_active: Optional[bool] = None,
+) -> Dict[str, object]:
     """Transition an initialized proctoring session into active recording."""
     _assert_attempt_ownership(attempt, candidate)
     now = timezone.now()
@@ -760,6 +866,12 @@ def start_session(attempt, candidate) -> Dict[str, object]:
             )
         if recording.deleted_at is not None:
             raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
+        if recording.retention_expires_at is not None and now >= recording.retention_expires_at:
+            raise ProctoringServiceError(
+                "The retention window for this recording session has expired.",
+                410,
+                "retention_expired",
+            )
         if recording.session_state == "withdrawn":
             raise ProctoringServiceError(
                 "Proctoring consent has been withdrawn for this attempt.", 403, "consent_withdrawn"
@@ -807,7 +919,7 @@ def start_session(attempt, candidate) -> Dict[str, object]:
             )
 
         if first_start:
-            if active_consent.consent_camera:
+            if active_consent.consent_camera and video_active is True:
                 record_event(
                     attempt=attempt,
                     recording=recording,
@@ -816,7 +928,7 @@ def start_session(attempt, candidate) -> Dict[str, object]:
                     occurred_at=now,
                     idempotency_key=f"cam_start:{recording.id}",
                 )
-            if active_consent.consent_microphone:
+            if active_consent.consent_microphone and audio_active is True:
                 record_event(
                     attempt=attempt,
                     recording=recording,
@@ -848,6 +960,48 @@ def _chunk_response_payload(recording: ProctoringRecording, chunk: ProctoringRec
         "gap_count": recording.gap_count,
         "total_size_bytes": recording.total_size_bytes,
     }
+
+
+def _best_effort_delete_uploaded_object(storage_backend, object_key: str) -> None:
+    try:
+        storage_backend.delete_object(object_key)
+    except Exception as del_exc:
+        logger.warning(
+            "Failed to clean up orphaned proctoring chunk object (err=%s)",
+            type(del_exc).__name__,
+        )
+
+
+def _assert_chunk_upload_allowed(attempt, recording, now) -> None:
+    if recording is None:
+        raise ProctoringServiceError(
+            "Proctoring session must be initialized before uploading chunks.",
+            409,
+            "session_not_initialized",
+        )
+    if recording.deleted_at is not None:
+        raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
+    if recording.session_state == "withdrawn":
+        raise ProctoringServiceError(
+            "Proctoring consent has been withdrawn for this attempt.", 403, "consent_withdrawn"
+        )
+    if recording.session_state in TERMINAL_SESSION_STATES:
+        raise ProctoringServiceError(
+            "This proctoring session has already been finalized.", 409, "session_already_finalized"
+        )
+    if _is_attempt_locked(attempt):
+        lock_ref = attempt.submitted_at or attempt.locked_at
+        within_flush_grace = (
+            recording.session_state == "finalizing"
+            and lock_ref is not None
+            and now <= lock_ref + timedelta(seconds=FLUSH_GRACE_SECONDS)
+        )
+        if not within_flush_grace:
+            raise ProctoringServiceError(
+                "This attempt has already been submitted and is locked.", 409, "attempt_locked"
+            )
+    if _is_attempt_expired(attempt, now, grace_seconds=DEADLINE_GRACE_SECONDS):
+        raise ProctoringServiceError("This attempt has expired.", 409, "attempt_expired")
 
 
 def upload_chunk(
@@ -886,6 +1040,26 @@ def upload_chunk(
         parsed_ended_at = parse_capture_timestamp(ended_at)
         if parsed_ended_at is None:
             raise ProctoringServiceError("Invalid chunk ended_at timestamp.", 400, "invalid_timestamp")
+
+    max_future_skew = timedelta(minutes=5)
+    if parsed_started_at is not None and parsed_started_at > now + max_future_skew:
+        raise ProctoringServiceError(
+            "Chunk started_at timestamp is too far in the future.", 400, "invalid_timestamp"
+        )
+    if parsed_ended_at is not None and parsed_ended_at > now + max_future_skew:
+        raise ProctoringServiceError(
+            "Chunk ended_at timestamp is too far in the future.", 400, "invalid_timestamp"
+        )
+    if (
+        parsed_started_at is not None
+        and parsed_ended_at is not None
+        and parsed_ended_at < parsed_started_at
+    ):
+        raise ProctoringServiceError(
+            "Chunk ended_at must be greater than or equal to started_at.",
+            400,
+            "invalid_timestamp",
+        )
 
     if isinstance(raw_bytes, (bytearray, memoryview)):
         raw_bytes = bytes(raw_bytes)
@@ -936,281 +1110,393 @@ def upload_chunk(
 
     actual_sha256 = compute_sha256(raw_bytes)
     if sha256_claimed is not None and str(sha256_claimed).strip() != "":
-        claimed = str(sha256_claimed).strip().lower()
-        if not _HEX64_RE.match(claimed) or not hmac.compare_digest(actual_sha256.lower(), claimed):
+        if not verify_chunk_sha256(raw_bytes, str(sha256_claimed)):
             raise ProctoringServiceError("Chunk SHA-256 checksum mismatch.", 400, "checksum_mismatch")
 
-    storage = get_proctoring_storage()
-    deferred_error: Optional[ProctoringServiceError] = None
-    result_payload: Optional[Dict[str, object]] = None
+    # Phase 1: Preflight checks without holding any DB row lock during external storage I/O.
+    preflight_rec = ProctoringRecording.objects.filter(attempt=attempt).first()
+    if preflight_rec is None:
+        raise ProctoringServiceError(
+            "Proctoring session must be initialized before uploading chunks.",
+            409,
+            "session_not_initialized",
+        )
+    if preflight_rec.deleted_at is not None:
+        raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
 
-    with transaction.atomic():
-        recording = ProctoringRecording.objects.select_for_update().filter(attempt=attempt).first()
-        if recording is None:
-            raise ProctoringServiceError(
-                "Proctoring session must be initialized before uploading chunks.",
-                409,
-                "session_not_initialized",
-            )
-        if recording.deleted_at is not None:
-            raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
-
-        # Reject cross-recording idempotency key hijacking before any replay or state check.
-        existing_by_key = None
-        if clean_idem_key:
-            existing_by_key = ProctoringRecordingChunk.objects.filter(
-                idempotency_key=clean_idem_key
-            ).first()
-            if existing_by_key is not None:
-                if existing_by_key.recording_id != recording.id:
-                    raise ProctoringServiceError(
-                        "Idempotency key belongs to another recording session.",
-                        409,
-                        "idempotency_conflict",
-                    )
-                if (
-                    existing_by_key.media_kind != clean_kind
-                    or existing_by_key.chunk_index != clean_index
-                ):
-                    raise ProctoringServiceError(
-                        "Idempotency key is already bound to a different chunk slot.",
-                        409,
-                        "idempotency_conflict",
-                    )
-                if existing_by_key.upload_status == "verified":
-                    return _chunk_response_payload(recording, existing_by_key, replayed=True)
-
-        if recording.session_state == "withdrawn":
-            raise ProctoringServiceError(
-                "Proctoring consent has been withdrawn for this attempt.", 403, "consent_withdrawn"
-            )
-        if recording.session_state in TERMINAL_SESSION_STATES:
-            raise ProctoringServiceError(
-                "This proctoring session has already been finalized.", 409, "session_already_finalized"
-            )
-
-        if _is_attempt_locked(attempt):
-            lock_ref = attempt.submitted_at or attempt.locked_at
-            within_flush_grace = (
-                recording.session_state == "finalizing"
-                and lock_ref is not None
-                and now <= lock_ref + timedelta(seconds=FLUSH_GRACE_SECONDS)
-            )
-            if not within_flush_grace:
-                raise ProctoringServiceError(
-                    "This attempt has already been submitted and is locked.", 409, "attempt_locked"
-                )
-
-        if _is_attempt_expired(attempt, now, grace_seconds=DEADLINE_GRACE_SECONDS):
-            raise ProctoringServiceError("This attempt has expired.", 409, "attempt_expired")
-
-        existing_slot = ProctoringRecordingChunk.objects.filter(
-            recording=recording, media_kind=clean_kind, chunk_index=clean_index
+    if clean_idem_key:
+        existing_by_key = ProctoringRecordingChunk.objects.filter(
+            idempotency_key=clean_idem_key
         ).first()
-        if existing_slot is not None and existing_slot.upload_status == "verified":
-            return _chunk_response_payload(recording, existing_slot, replayed=True)
+        if existing_by_key is not None:
+            if existing_by_key.recording_id != preflight_rec.id:
+                raise ProctoringServiceError(
+                    "Idempotency key belongs to another recording session.",
+                    409,
+                    "idempotency_conflict",
+                )
+            if (
+                existing_by_key.media_kind != clean_kind
+                or existing_by_key.chunk_index != clean_index
+            ):
+                raise ProctoringServiceError(
+                    "Idempotency key is already bound to a different chunk slot.",
+                    409,
+                    "idempotency_conflict",
+                )
+            if existing_by_key.upload_status == "verified":
+                if not verify_chunk_sha256(raw_bytes, existing_by_key.sha256_checksum):
+                    raise ProctoringServiceError(
+                        "Idempotent replay checksum mismatch for existing chunk.",
+                        409,
+                        "checksum_mismatch",
+                    )
+                return _chunk_response_payload(preflight_rec, existing_by_key, replayed=True)
 
-        quota_max_bytes = int(recording.quota_max_bytes or 0)
-        if quota_max_bytes > 0 and (int(recording.total_size_bytes or 0) + len(raw_bytes)) > quota_max_bytes:
+    _assert_chunk_upload_allowed(attempt, preflight_rec, now)
+
+    existing_slot_pre = ProctoringRecordingChunk.objects.filter(
+        recording=preflight_rec, media_kind=clean_kind, chunk_index=clean_index
+    ).first()
+    if existing_slot_pre is not None and existing_slot_pre.upload_status == "verified":
+        if not verify_chunk_sha256(raw_bytes, existing_slot_pre.sha256_checksum):
             raise ProctoringServiceError(
-                "Recording quota exceeded for this attempt.",
-                413,
-                "quota_exceeded",
-                data={"quota_max_bytes": quota_max_bytes},
+                "Chunk slot already holds verified evidence with a different checksum.",
+                409,
+                "checksum_mismatch",
             )
+        return _chunk_response_payload(preflight_rec, existing_slot_pre, replayed=True)
 
-        object_key = build_chunk_object_key(
-            str(recording.id),
-            str(candidate.id),
-            str(attempt.id),
-            clean_kind,
-            clean_index,
-            ext,
+    quota_max_bytes = int(preflight_rec.quota_max_bytes or 0)
+    if quota_max_bytes > 0 and (int(preflight_rec.total_size_bytes or 0) + len(raw_bytes)) > quota_max_bytes:
+        raise ProctoringServiceError(
+            "Recording quota exceeded for this attempt.",
+            413,
+            "quota_exceeded",
+            data={"quota_max_bytes": quota_max_bytes},
         )
 
-        storage_backend = _safe_persisted_storage_backend(storage.backend_name)
-        failure_code = None
-        failure_reason = None
+    object_key = build_chunk_object_key(
+        str(preflight_rec.id),
+        str(candidate.id),
+        str(attempt.id),
+        clean_kind,
+        clean_index,
+        ext,
+    )
 
-        try:
-            storage.put_chunk(object_key, raw_bytes, normalized_mime)
-        except StorageNotConfiguredError:
-            failure_code = "storage_not_configured"
-            failure_reason = "storage_not_configured"
-        except StorageValidationError:
-            raise ProctoringServiceError("Media chunk rejected by storage backend.", 400, "invalid_media_chunk")
-        except Exception as exc:
-            logger.error(
-                "Proctoring chunk write failed (recording=%s, kind=%s, idx=%d, err=%s)",
-                recording.id,
-                clean_kind,
-                clean_index,
-                type(exc).__name__,
-            )
-            failure_code = "storage_write_failed"
-            failure_reason = "storage_write_failed"
+    # Phase 2: Perform external storage write OUTSIDE transaction.atomic() / select_for_update().
+    storage = get_proctoring_storage()
+    storage_backend = _safe_persisted_storage_backend(storage.backend_name)
+    failure_code = None
+    failure_reason = None
+    uploaded_to_storage = False
 
-        if failure_code is not None:
-            # Persist failed metadata (never raw bytes) and commit outside this block.
-            if existing_slot is not None:
-                existing_slot.mime_type = normalized_mime
-                existing_slot.size_bytes = len(raw_bytes)
-                existing_slot.duration_ms = clean_duration_ms
-                existing_slot.started_at = parsed_started_at
-                existing_slot.ended_at = parsed_ended_at
-                existing_slot.sha256_checksum = actual_sha256
-                existing_slot.upload_status = "failed"
-                existing_slot.error_message = failure_reason[:255]
-                existing_slot.retry_count = int(existing_slot.retry_count or 0) + 1
-                if clean_idem_key and existing_slot.idempotency_key is None:
-                    existing_slot.idempotency_key = clean_idem_key
-                existing_slot.save()
-            else:
-                ProctoringRecordingChunk.objects.create(
-                    recording=recording,
-                    media_kind=clean_kind,
-                    chunk_index=clean_index,
-                    idempotency_key=clean_idem_key,
-                    object_key="",
-                    mime_type=normalized_mime,
-                    size_bytes=len(raw_bytes),
-                    duration_ms=clean_duration_ms,
-                    started_at=parsed_started_at,
-                    ended_at=parsed_ended_at,
-                    sha256_checksum=actual_sha256,
-                    upload_status="failed",
-                    error_message=failure_reason[:255],
-                    retry_count=0,
+    try:
+        storage.put_chunk(object_key, raw_bytes, normalized_mime)
+        uploaded_to_storage = True
+    except StorageNotConfiguredError:
+        failure_code = "storage_not_configured"
+        failure_reason = "storage_not_configured"
+    except StorageValidationError:
+        raise ProctoringServiceError("Media chunk rejected by storage backend.", 400, "invalid_media_chunk")
+    except Exception as exc:
+        logger.error(
+            "Proctoring chunk write failed (recording=%s, kind=%s, idx=%d, err=%s)",
+            preflight_rec.id,
+            clean_kind,
+            clean_index,
+            type(exc).__name__,
+        )
+        failure_code = "storage_write_failed"
+        failure_reason = "storage_write_failed"
+
+    # Phase 3: Commit metadata row under lock; delete uploaded object best-effort on conflict/error.
+    deferred_error: Optional[ProctoringServiceError] = None
+    result_payload: Optional[Dict[str, object]] = None
+    cleanup_orphan_object = False
+
+    try:
+        with transaction.atomic():
+            recording = ProctoringRecording.objects.select_for_update().filter(attempt=attempt).first()
+            if recording is None:
+                cleanup_orphan_object = uploaded_to_storage
+                raise ProctoringServiceError(
+                    "Proctoring session must be initialized before uploading chunks.",
+                    409,
+                    "session_not_initialized",
                 )
+            if recording.deleted_at is not None:
+                cleanup_orphan_object = uploaded_to_storage
+                raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
 
-            recording.storage_backend = storage_backend
-            recording.last_heartbeat_at = now
-            _recompute_recording_counters(recording)
-            recording.save(
-                update_fields=[
-                    "storage_backend",
-                    "uploaded_chunks",
-                    "video_chunks_uploaded",
-                    "audio_chunks_uploaded",
-                    "failed_chunks_count",
-                    "gap_count",
-                    "total_size_bytes",
-                    "duration_seconds",
-                    "last_heartbeat_at",
-                    "updated_at",
-                ]
-            )
-            record_event(
-                attempt=attempt,
-                recording=recording,
-                event_type="chunk_upload_failed",
-                severity="medium",
-                occurred_at=now,
-                details={
-                    "media_kind": clean_kind,
-                    "chunk_index": clean_index,
-                    "reason": failure_reason,
-                },
-            )
-            status_code = 503 if failure_code == "storage_not_configured" else 502
-            message = (
-                "Proctoring recording storage is not configured."
-                if failure_code == "storage_not_configured"
-                else "Unable to persist media chunk to recording storage."
-            )
-            deferred_error = ProctoringServiceError(
-                message,
-                status_code=status_code,
-                code=failure_code,
-                data={
-                    "media_kind": clean_kind,
-                    "chunk_index": clean_index,
-                    "storage": storage.status_dict(),
-                },
-            )
-        else:
-            was_retry = existing_slot is not None
-            if existing_slot is not None:
-                existing_slot.object_key = object_key
-                existing_slot.mime_type = normalized_mime
-                existing_slot.size_bytes = len(raw_bytes)
-                existing_slot.duration_ms = clean_duration_ms
-                existing_slot.started_at = parsed_started_at
-                existing_slot.ended_at = parsed_ended_at
-                existing_slot.sha256_checksum = actual_sha256
-                existing_slot.upload_status = "verified"
-                existing_slot.error_message = ""
-                existing_slot.retry_count = int(existing_slot.retry_count or 0) + 1
-                existing_slot.verified_at = now
-                if clean_idem_key and existing_slot.idempotency_key is None:
-                    existing_slot.idempotency_key = clean_idem_key
-                existing_slot.save()
-                chunk_row = existing_slot
-            else:
-                chunk_row = ProctoringRecordingChunk.objects.create(
-                    recording=recording,
-                    media_kind=clean_kind,
-                    chunk_index=clean_index,
-                    idempotency_key=clean_idem_key,
-                    object_key=object_key,
-                    mime_type=normalized_mime,
-                    size_bytes=len(raw_bytes),
-                    duration_ms=clean_duration_ms,
-                    started_at=parsed_started_at,
-                    ended_at=parsed_ended_at,
-                    sha256_checksum=actual_sha256,
-                    upload_status="verified",
-                    error_message="",
-                    retry_count=0,
-                    verified_at=now,
-                )
+            if clean_idem_key:
+                existing_by_key = ProctoringRecordingChunk.objects.filter(
+                    idempotency_key=clean_idem_key
+                ).first()
+                if existing_by_key is not None:
+                    if existing_by_key.recording_id != recording.id:
+                        cleanup_orphan_object = uploaded_to_storage
+                        raise ProctoringServiceError(
+                            "Idempotency key belongs to another recording session.",
+                            409,
+                            "idempotency_conflict",
+                        )
+                    if (
+                        existing_by_key.media_kind != clean_kind
+                        or existing_by_key.chunk_index != clean_index
+                    ):
+                        cleanup_orphan_object = uploaded_to_storage
+                        raise ProctoringServiceError(
+                            "Idempotency key is already bound to a different chunk slot.",
+                            409,
+                            "idempotency_conflict",
+                        )
+                    if existing_by_key.upload_status == "verified":
+                        cleanup_orphan_object = uploaded_to_storage
+                        if not verify_chunk_sha256(raw_bytes, existing_by_key.sha256_checksum):
+                            raise ProctoringServiceError(
+                                "Idempotent replay checksum mismatch for existing chunk.",
+                                409,
+                                "checksum_mismatch",
+                            )
+                        result_payload = _chunk_response_payload(recording, existing_by_key, replayed=True)
 
-            recording.storage_backend = storage_backend
-            recording.last_heartbeat_at = now
-            if recording.recording_status == "pending":
-                recording.recording_status = "recording"
-            if recording.session_state == "interrupted":
-                recording.session_state = "active"
-                record_event(
-                    attempt=attempt,
-                    recording=recording,
-                    event_type="recording_resumed",
-                    severity="info",
-                    occurred_at=now,
-                    details={"media_kind": clean_kind, "chunk_index": clean_index},
-                )
-            if was_retry:
-                record_event(
-                    attempt=attempt,
-                    recording=recording,
-                    event_type="chunk_upload_retried",
-                    severity="info",
-                    occurred_at=now,
-                    details={
-                        "media_kind": clean_kind,
-                        "chunk_index": clean_index,
-                        "retry_count": chunk_row.retry_count,
-                    },
-                )
+            if result_payload is None:
+                try:
+                    _assert_chunk_upload_allowed(attempt, recording, now)
+                except ProctoringServiceError:
+                    cleanup_orphan_object = uploaded_to_storage
+                    raise
 
-            _recompute_recording_counters(recording)
-            recording.save(
-                update_fields=[
-                    "storage_backend",
-                    "session_state",
-                    "recording_status",
-                    "uploaded_chunks",
-                    "video_chunks_uploaded",
-                    "audio_chunks_uploaded",
-                    "failed_chunks_count",
-                    "gap_count",
-                    "total_size_bytes",
-                    "duration_seconds",
-                    "last_heartbeat_at",
-                    "updated_at",
-                ]
-            )
-            result_payload = _chunk_response_payload(recording, chunk_row, replayed=False)
+                existing_slot = ProctoringRecordingChunk.objects.filter(
+                    recording=recording, media_kind=clean_kind, chunk_index=clean_index
+                ).first()
+                if existing_slot is not None and existing_slot.upload_status == "verified":
+                    cleanup_orphan_object = uploaded_to_storage
+                    if not verify_chunk_sha256(raw_bytes, existing_slot.sha256_checksum):
+                        raise ProctoringServiceError(
+                            "Chunk slot already holds verified evidence with a different checksum.",
+                            409,
+                            "checksum_mismatch",
+                        )
+                    result_payload = _chunk_response_payload(recording, existing_slot, replayed=True)
+                else:
+                    locked_quota = int(recording.quota_max_bytes or 0)
+                    if (
+                        failure_code is None
+                        and locked_quota > 0
+                        and (int(recording.total_size_bytes or 0) + len(raw_bytes)) > locked_quota
+                    ):
+                        cleanup_orphan_object = uploaded_to_storage
+                        raise ProctoringServiceError(
+                            "Recording quota exceeded for this attempt.",
+                            413,
+                            "quota_exceeded",
+                            data={"quota_max_bytes": locked_quota},
+                        )
+
+                    if failure_code is not None:
+                        if existing_slot is not None:
+                            existing_slot.mime_type = normalized_mime
+                            existing_slot.size_bytes = len(raw_bytes)
+                            existing_slot.duration_ms = clean_duration_ms
+                            existing_slot.started_at = parsed_started_at
+                            existing_slot.ended_at = parsed_ended_at
+                            existing_slot.sha256_checksum = actual_sha256
+                            existing_slot.upload_status = "failed"
+                            existing_slot.error_message = failure_reason[:255]
+                            existing_slot.retry_count = int(existing_slot.retry_count or 0) + 1
+                            if clean_idem_key and existing_slot.idempotency_key is None:
+                                existing_slot.idempotency_key = clean_idem_key
+                            try:
+                                existing_slot.save()
+                            except IntegrityError:
+                                raise ProctoringServiceError(
+                                    "Chunk upload conflicted with an existing record.",
+                                    409,
+                                    "chunk_conflict",
+                                )
+                        else:
+                            try:
+                                ProctoringRecordingChunk.objects.create(
+                                    recording=recording,
+                                    media_kind=clean_kind,
+                                    chunk_index=clean_index,
+                                    idempotency_key=clean_idem_key,
+                                    object_key="",
+                                    mime_type=normalized_mime,
+                                    size_bytes=len(raw_bytes),
+                                    duration_ms=clean_duration_ms,
+                                    started_at=parsed_started_at,
+                                    ended_at=parsed_ended_at,
+                                    sha256_checksum=actual_sha256,
+                                    upload_status="failed",
+                                    error_message=failure_reason[:255],
+                                    retry_count=0,
+                                )
+                            except IntegrityError:
+                                raise ProctoringServiceError(
+                                    "Chunk upload conflicted with an existing record.",
+                                    409,
+                                    "chunk_conflict",
+                                )
+
+                        recording.storage_backend = storage_backend
+                        recording.last_heartbeat_at = now
+                        _recompute_recording_counters(recording)
+                        recording.save(
+                            update_fields=[
+                                "storage_backend",
+                                "uploaded_chunks",
+                                "video_chunks_uploaded",
+                                "audio_chunks_uploaded",
+                                "failed_chunks_count",
+                                "gap_count",
+                                "total_size_bytes",
+                                "duration_seconds",
+                                "last_heartbeat_at",
+                                "updated_at",
+                            ]
+                        )
+                        record_event(
+                            attempt=attempt,
+                            recording=recording,
+                            event_type="chunk_upload_failed",
+                            severity="medium",
+                            occurred_at=now,
+                            details={
+                                "media_kind": clean_kind,
+                                "chunk_index": clean_index,
+                                "reason": failure_reason,
+                            },
+                        )
+                        status_code = 503 if failure_code == "storage_not_configured" else 502
+                        message = (
+                            "Proctoring recording storage is not configured."
+                            if failure_code == "storage_not_configured"
+                            else "Unable to persist media chunk to recording storage."
+                        )
+                        deferred_error = ProctoringServiceError(
+                            message,
+                            status_code=status_code,
+                            code=failure_code,
+                            data={
+                                "media_kind": clean_kind,
+                                "chunk_index": clean_index,
+                                "storage": storage.status_dict(),
+                            },
+                        )
+                    else:
+                        was_retry = existing_slot is not None
+                        if existing_slot is not None:
+                            existing_slot.object_key = object_key
+                            existing_slot.mime_type = normalized_mime
+                            existing_slot.size_bytes = len(raw_bytes)
+                            existing_slot.duration_ms = clean_duration_ms
+                            existing_slot.started_at = parsed_started_at
+                            existing_slot.ended_at = parsed_ended_at
+                            existing_slot.sha256_checksum = actual_sha256
+                            existing_slot.upload_status = "verified"
+                            existing_slot.error_message = ""
+                            existing_slot.retry_count = int(existing_slot.retry_count or 0) + 1
+                            existing_slot.verified_at = now
+                            if clean_idem_key and existing_slot.idempotency_key is None:
+                                existing_slot.idempotency_key = clean_idem_key
+                            try:
+                                existing_slot.save()
+                            except IntegrityError:
+                                cleanup_orphan_object = True
+                                raise ProctoringServiceError(
+                                    "Chunk upload conflicted with an existing record.",
+                                    409,
+                                    "chunk_conflict",
+                                )
+                            chunk_row = existing_slot
+                        else:
+                            try:
+                                chunk_row = ProctoringRecordingChunk.objects.create(
+                                    recording=recording,
+                                    media_kind=clean_kind,
+                                    chunk_index=clean_index,
+                                    idempotency_key=clean_idem_key,
+                                    object_key=object_key,
+                                    mime_type=normalized_mime,
+                                    size_bytes=len(raw_bytes),
+                                    duration_ms=clean_duration_ms,
+                                    started_at=parsed_started_at,
+                                    ended_at=parsed_ended_at,
+                                    sha256_checksum=actual_sha256,
+                                    upload_status="verified",
+                                    error_message="",
+                                    retry_count=0,
+                                    verified_at=now,
+                                )
+                            except IntegrityError:
+                                cleanup_orphan_object = True
+                                raise ProctoringServiceError(
+                                    "Chunk upload conflicted with an existing record.",
+                                    409,
+                                    "chunk_conflict",
+                                )
+
+                        recording.storage_backend = storage_backend
+                        recording.last_heartbeat_at = now
+                        if recording.recording_status == "pending":
+                            recording.recording_status = "recording"
+                        if recording.session_state == "interrupted":
+                            recording.session_state = "active"
+                            record_event(
+                                attempt=attempt,
+                                recording=recording,
+                                event_type="recording_resumed",
+                                severity="info",
+                                occurred_at=now,
+                                details={"media_kind": clean_kind, "chunk_index": clean_index},
+                            )
+                        if was_retry:
+                            record_event(
+                                attempt=attempt,
+                                recording=recording,
+                                event_type="chunk_upload_retried",
+                                severity="info",
+                                occurred_at=now,
+                                details={
+                                    "media_kind": clean_kind,
+                                    "chunk_index": clean_index,
+                                    "retry_count": chunk_row.retry_count,
+                                },
+                            )
+
+                        _recompute_recording_counters(recording)
+                        recording.save(
+                            update_fields=[
+                                "storage_backend",
+                                "session_state",
+                                "recording_status",
+                                "uploaded_chunks",
+                                "video_chunks_uploaded",
+                                "audio_chunks_uploaded",
+                                "failed_chunks_count",
+                                "gap_count",
+                                "total_size_bytes",
+                                "duration_seconds",
+                                "last_heartbeat_at",
+                                "updated_at",
+                            ]
+                        )
+                        result_payload = _chunk_response_payload(recording, chunk_row, replayed=False)
+    except ProctoringServiceError:
+        if cleanup_orphan_object:
+            _best_effort_delete_uploaded_object(storage, object_key)
+        raise
+    except Exception:
+        if uploaded_to_storage and result_payload is None:
+            _best_effort_delete_uploaded_object(storage, object_key)
+        raise
+
+    if cleanup_orphan_object:
+        _best_effort_delete_uploaded_object(storage, object_key)
 
     if deferred_error is not None:
         raise deferred_error
@@ -1302,6 +1588,12 @@ def record_location_sample(
 
         if recording.deleted_at is not None:
             raise ProctoringServiceError("This recording session is no longer available.", 409, "session_deleted")
+        if recording.retention_expires_at is not None and now >= recording.retention_expires_at:
+            raise ProctoringServiceError(
+                "The retention window for this recording session has expired.",
+                410,
+                "retention_expired",
+            )
         if recording.session_state == "withdrawn":
             raise ProctoringServiceError(
                 "Proctoring consent has been withdrawn for this attempt.", 403, "consent_withdrawn"
@@ -1394,6 +1686,10 @@ def complete_session(
     reason: str = "submitted",
     expected_video_chunks=None,
     expected_audio_chunks=None,
+    had_interruptions: bool = False,
+    recorder_unavailable: bool = False,
+    failed_chunks_count=None,
+    pending_chunks_count=None,
 ) -> Dict[str, object]:
     """
     Finalize a proctoring session strictly from verified server-side chunk state.
@@ -1412,6 +1708,18 @@ def complete_session(
         exp_audio = _parse_bounded_int(
             expected_audio_chunks, "expected_audio_chunks", 0, MAX_CHUNK_INDEX + 1
         )
+    client_failed_chunks = 0
+    if failed_chunks_count is not None:
+        client_failed_chunks = _parse_bounded_int(
+            failed_chunks_count, "failed_chunks_count", 0, MAX_CHUNK_INDEX + 1
+        )
+    client_pending_chunks = 0
+    if pending_chunks_count is not None:
+        client_pending_chunks = _parse_bounded_int(
+            pending_chunks_count, "pending_chunks_count", 0, MAX_CHUNK_INDEX + 1
+        )
+    flag_had_interruptions = bool(had_interruptions)
+    flag_recorder_unavailable = bool(recorder_unavailable)
 
     clean_reason = str(reason or "submitted").strip()[:64] or "submitted"
 
@@ -1428,11 +1736,44 @@ def complete_session(
             return get_candidate_session_status(attempt, candidate)
 
         gaps = _recompute_recording_counters(recording)
+        active_consent = _get_active_consent(attempt)
+        snapshot = get_round_policy_snapshot(attempt.round, candidate)
         consent_withdrawn = _has_withdrawn_consent_only(attempt) or recording.session_state == "withdrawn"
+
+        video_required = bool(active_consent.consent_camera) if active_consent else bool(snapshot["require_camera"])
+        audio_required = (
+            bool(active_consent.consent_microphone) if active_consent else bool(snapshot["require_microphone"])
+        )
+        missing_consented_video = video_required and int(gaps["video"]["verified_count"]) == 0
+        missing_consented_audio = audio_required and int(gaps["audio"]["verified_count"]) == 0
+        has_missing_consented_track = missing_consented_video or missing_consented_audio
+
+        has_client_reported_issues = (
+            flag_had_interruptions
+            or flag_recorder_unavailable
+            or client_failed_chunks > 0
+            or client_pending_chunks > 0
+        )
 
         video_mismatch = exp_video is not None and gaps["video"]["verified_count"] != exp_video
         audio_mismatch = exp_audio is not None and gaps["audio"]["verified_count"] != exp_audio
         has_expected_mismatch = video_mismatch or audio_mismatch
+
+        verified_manifest_rows = list(
+            ProctoringRecordingChunk.objects.filter(
+                recording=recording, upload_status="verified"
+            )
+            .order_by("media_kind", "chunk_index")
+            .values_list("media_kind", "chunk_index", "sha256_checksum")
+        )
+        if verified_manifest_rows:
+            manifest_bytes = json.dumps(
+                [[kind, idx, checksum] for kind, idx, checksum in verified_manifest_rows],
+                separators=(",", ":"),
+            ).encode("utf-8")
+            recording.sha256_manifest = compute_sha256(manifest_bytes)
+        else:
+            recording.sha256_manifest = ""
 
         if recording.session_state == "terminated":
             event_type = None
@@ -1445,6 +1786,8 @@ def complete_session(
             and gaps["total_failed"] == 0
             and gaps["total_gaps"] == 0
             and not has_expected_mismatch
+            and not has_client_reported_issues
+            and not has_missing_consented_track
         ):
             recording.session_state = "completed"
             recording.recording_status = "completed"
@@ -1474,6 +1817,7 @@ def complete_session(
                 "gap_count",
                 "total_size_bytes",
                 "duration_seconds",
+                "sha256_manifest",
                 "session_state",
                 "recording_status",
                 "recording_ended_at",
@@ -1497,8 +1841,14 @@ def complete_session(
                     "video_verified": int(gaps["video"]["verified_count"]),
                     "audio_verified": int(gaps["audio"]["verified_count"]),
                     "failed_chunks_count": int(gaps["total_failed"]),
+                    "client_failed_chunks_count": client_failed_chunks,
+                    "pending_chunks_count": client_pending_chunks,
                     "gap_count": int(gaps["total_gaps"]),
                     "expected_mismatch": has_expected_mismatch,
+                    "had_interruptions": flag_had_interruptions,
+                    "recorder_unavailable": flag_recorder_unavailable,
+                    "missing_consented_video": missing_consented_video,
+                    "missing_consented_audio": missing_consented_audio,
                 },
             )
 
@@ -1508,6 +1858,12 @@ def complete_session(
 def withdraw_consent(attempt, candidate, note: str = "") -> Dict[str, object]:
     """Mark active consents withdrawn without deleting existing evidence or altering scores."""
     _assert_attempt_ownership(attempt, candidate)
+    if _is_attempt_locked(attempt):
+        raise ProctoringServiceError(
+            "Consent cannot be withdrawn after the attempt has already been submitted.",
+            409,
+            "attempt_already_submitted",
+        )
     now = timezone.now()
     clean_note = str(note or "").strip()[:500]
 
@@ -1522,11 +1878,15 @@ def withdraw_consent(attempt, candidate, note: str = "") -> Dict[str, object]:
             recording.session_state = "withdrawn"
             if recording.recording_status not in ("deleted", "corrupted"):
                 recording.recording_status = "incomplete"
+            recording.recording_ended_at = recording.recording_ended_at or now
+            recording.finalized_at = recording.finalized_at or now
             recording.last_heartbeat_at = now
             recording.save(
                 update_fields=[
                     "session_state",
                     "recording_status",
+                    "recording_ended_at",
+                    "finalized_at",
                     "last_heartbeat_at",
                     "updated_at",
                 ]

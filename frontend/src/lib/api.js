@@ -674,15 +674,31 @@ const getTestHeaders = (isFile = false) => {
   return h;
 };
 
-async function testReq(method, path, body = null, isFile = false) {
+async function testReq(method, path, body = null, isFile = false, timeoutMs = 25000) {
   const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
   const multipart = isFile || isFormData;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   const opts = {
     method,
     headers: getTestHeaders(multipart),
-    body: body ? (multipart ? body : JSON.stringify(body)) : undefined
+    body: body ? (multipart ? body : JSON.stringify(body)) : undefined,
+    ...(controller ? { signal: controller.signal } : {}),
   };
-  const res = await fetch(`${API_HOST}/api/v1/test${path}`, opts);
+  let res;
+  try {
+    res = await fetch(`${API_HOST}/api/v1/test${path}`, opts);
+  } catch (fetchErr) {
+    if (timer) clearTimeout(timer);
+    if (fetchErr?.name === "AbortError") {
+      const err = new Error("Request timed out");
+      err.status = 0;
+      err.isTimeout = true;
+      throw err;
+    }
+    throw fetchErr;
+  }
+  if (timer) clearTimeout(timer);
   let data;
   try {
     data = await res.json();
@@ -864,6 +880,7 @@ export const adminInvitationsAPI = {
     return adminReq('GET', `/api/v1/admin/recruitment/invitations${qs ? '?' + qs : ''}`, null, token);
   },
   issue: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/invitations', payload, token),
+  bulkIssue: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/invitations/bulk', payload, token),
   resend: (attemptId, payload = {}, token) =>
     adminReq('POST', `/api/v1/admin/recruitment/invitations/${encodeURIComponent(attemptId)}/resend`, payload, token),
   revoke: (attemptId, payload = {}, token) =>
@@ -959,6 +976,8 @@ export const adminReviewsAPI = {
 };
 
 export const adminProctoringAPI = {
+  getOverview: (token) =>
+    adminReq('GET', '/api/v1/admin/recruitment/proctoring/overview', null, token),
   listSessions: (params = {}, token) => {
     const clean = {};
     for (const [k, v] of Object.entries(params)) {

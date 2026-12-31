@@ -411,6 +411,7 @@ urlpatterns = [
 
     # ── Admin Assessment Invitations (Phase 3L) ───────────────────────────────
     path('api/v1/admin/recruitment/invitations', admin_invitations.admin_invitations_root, name='admin-invitations-root'),
+    path('api/v1/admin/recruitment/invitations/bulk', admin_invitations.admin_invitations_bulk, name='admin-invitations-bulk'),
     path('api/v1/admin/recruitment/invitations/<str:attempt_id>/resend', admin_invitations.admin_invitation_resend, name='admin-invitation-resend'),
     path('api/v1/admin/recruitment/invitations/<str:attempt_id>/revoke', admin_invitations.admin_invitation_revoke, name='admin-invitation-revoke'),
 
@@ -433,6 +434,7 @@ urlpatterns = [
     path('api/v1/admin/recruitment/reviews/<str:attempt_id>/history', admin_reviews.review_history, name='admin-review-history'),
 
     # ── Admin Continuous Proctoring Evidence Review (Phase 3K) ────────────────
+    path('api/v1/admin/recruitment/proctoring/overview', admin_proctoring.get_recruitment_overview, name='admin-proctoring-overview'),
     path('api/v1/admin/recruitment/proctoring/sessions', admin_proctoring.list_proctoring_sessions, name='admin-proctoring-sessions'),
     path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>', admin_proctoring.get_proctoring_session_detail, name='admin-proctoring-session-detail'),
     path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>/video', admin_proctoring.get_video_evidence, name='admin-proctoring-video'),

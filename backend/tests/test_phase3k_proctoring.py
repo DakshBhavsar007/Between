@@ -314,13 +314,12 @@ class Phase3KContinuousProctoringTests(TestCase):
         self.assertNotIn("internal_notes", raw_status)
         self.assertNotIn("latitude", raw_status)
 
-        # Expired attempt deadline blocks uploads -> 409
+        # Expired attempt deadline blocks uploads -> 403 deadline_exceeded
         self.att_b.deadline_at = timezone.now() - timedelta(minutes=10)
         self.att_b.save(update_fields=["deadline_at"])
-        self.assertEqual(
-            self._upload_chunk(self.raw_tok_b, "video", 1, WEBM_BYTES, "video/webm", "vb-exp").status_code,
-            409,
-        )
+        r_exp = self._upload_chunk(self.raw_tok_b, "video", 1, WEBM_BYTES, "video/webm", "vb-exp")
+        self.assertEqual(r_exp.status_code, 403)
+        self.assertEqual(json.loads(r_exp.content).get("data", {}).get("code"), "deadline_exceeded")
 
     def test_03_gps_samples_validation_withdrawal_and_events(self):
         self._grant_consents()
@@ -409,7 +408,8 @@ class Phase3KContinuousProctoringTests(TestCase):
         self.assertEqual(r_full.status_code, 200)
         self.assertEqual(r_full["X-Content-Type-Options"], "nosniff")
         self.assertEqual(r_full["Cache-Control"], "private, no-store")
-        self.assertEqual(b"".join(r_full.streaming_content), WEBM_BYTES)
+        full_body = b"".join(r_full.streaming_content) if getattr(r_full, "streaming", False) else r_full.content
+        self.assertEqual(full_body, WEBM_BYTES)
         r_full.close()
 
         r_range = self.client.get(playback_url, HTTP_RANGE="bytes=0-7")

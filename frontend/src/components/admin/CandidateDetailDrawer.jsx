@@ -569,11 +569,21 @@ export default function CandidateDetailDrawer({
         },
         adminToken
       );
+      const roundObj = sessionRounds.find((r) => r.id === inviteRoundId) || null;
       setIssuedTokenInfo({
         label: res.invitation?.round_name || 'Assessment Round',
         assessmentUrl: res.assessment_url || '',
         expiresAt: res.invitation?.token_expires_at || '',
         prefix: res.invitation?.token_prefix || '',
+        attemptId: res.invitation?.attempt_id || '',
+        roundId: res.invitation?.round_id || inviteRoundId,
+        roundType: res.invitation?.round_type || roundObj?.round_type || 'mcq',
+        roundName: res.invitation?.round_name || roundObj?.name || 'Assessment Round',
+        durationMinutes: roundObj?.time_limit_minutes || 30,
+        questionCount: roundObj?.mcq_question_count || 0,
+        passingScore: roundObj?.passing_score ?? 50,
+        instructions: roundObj?.instructions || '',
+        proctoringPolicy: roundObj?.proctoring_policy || null,
       });
       toast.success('Assessment invitation link issued.');
       await loadDetail();
@@ -594,11 +604,21 @@ export default function CandidateDetailDrawer({
         { expires_in_days: 7, reason: 'Admin rotated and re-issued invitation link' },
         adminToken
       );
+      const roundObj = sessionRounds.find((r) => r.id === att.round_id) || null;
       setIssuedTokenInfo({
         label: att.round_name || 'Assessment Round',
         assessmentUrl: res.assessment_url || '',
         expiresAt: res.invitation?.token_expires_at || '',
         prefix: res.invitation?.token_prefix || '',
+        attemptId: att.attempt_id,
+        roundId: att.round_id || roundObj?.id || '',
+        roundType: att.round_type || roundObj?.round_type || 'mcq',
+        roundName: att.round_name || roundObj?.name || 'Assessment Round',
+        durationMinutes: roundObj?.time_limit_minutes || 30,
+        questionCount: roundObj?.mcq_question_count || 0,
+        passingScore: roundObj?.passing_score ?? 50,
+        instructions: roundObj?.instructions || '',
+        proctoringPolicy: roundObj?.proctoring_policy || null,
         rotated: true,
       });
       toast.success('Previous link invalidated; new link issued.');
@@ -1999,7 +2019,41 @@ export default function CandidateDetailDrawer({
               </button>
             </div>
             <p className="text-[11px] text-slate-500">Expires: {formatDate(issuedTokenInfo.expiresAt)}</p>
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              {onPrepareEmail && candidate && issuedTokenInfo.assessmentUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const info = issuedTokenInfo;
+                    setIssuedTokenInfo(null);
+                    onPrepareEmail({
+                      ...candidate,
+                      mode: 'single_invite',
+                      recommended_email_template:
+                        info.roundType === 'mcq'
+                          ? 'aptitude'
+                          : info.roundType === 'interview'
+                            ? 'ai_interview'
+                            : info.roundType || 'aptitude',
+                      action_url: info.assessmentUrl,
+                      attempt_id: info.attemptId,
+                      round_id: info.roundId,
+                      round_name: info.roundName,
+                      round_type: info.roundType,
+                      token_prefix: info.prefix,
+                      token_expires_at: info.expiresAt,
+                      duration_minutes: info.durationMinutes,
+                      question_count: info.questionCount,
+                      passing_score: info.passingScore,
+                      instructions: info.instructions,
+                      proctoring_policy: info.proctoringPolicy,
+                    });
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold inline-flex items-center gap-1.5"
+                >
+                  <Mail className="w-3.5 h-3.5" /> Send in Mail Studio
+                </button>
+              )}
               <button type="button" onClick={() => setIssuedTokenInfo(null)} className="px-4 py-1.5 rounded-lg bg-slate-900 dark:bg-zinc-100 text-white dark:text-zinc-950 font-bold">
                 I Have Copied It
               </button>

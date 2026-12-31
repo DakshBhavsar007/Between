@@ -370,11 +370,36 @@ class Phase1DatabaseAndAPITests(unittest.TestCase):
         )
         self.assertEqual(admin_mail_studio.recruitment_mail_send(unconfirmed_req).status_code, 400)
 
-        req = self._auth_request(
+        # Missing action_url on assessment template must be blocked
+        no_url_req = self._auth_request(
             "POST",
             "/api/v1/admin/recruitment/mail/send",
             {
                 "template_slug": "aptitude",
+                "confirmed": True,
+                "recipients": ["one@example.com"],
+            },
+        )
+        self.assertEqual(admin_mail_studio.recruitment_mail_send(no_url_req).status_code, 400)
+
+        # Shared tokenized URL across multiple recipients must be blocked
+        shared_tok_req = self._auth_request(
+            "POST",
+            "/api/v1/admin/recruitment/mail/send",
+            {
+                "template_slug": "aptitude",
+                "confirmed": True,
+                "cta_url": "https://between.indevs.in/test/entry?token=candASecret",
+                "recipients": ["one@example.com", "two@example.com"],
+            },
+        )
+        self.assertEqual(admin_mail_studio.recruitment_mail_send(shared_tok_req).status_code, 400)
+
+        req = self._auth_request(
+            "POST",
+            "/api/v1/admin/recruitment/mail/send",
+            {
+                "template_slug": "shortlisting",
                 "confirmed": True,
                 "recipients": [
                     "One <one@example.com>",

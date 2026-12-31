@@ -17,6 +17,11 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'vishleshan_backend.settings')
 django.setup()
 
 from celery import Celery
+try:
+    from celery.schedules import crontab
+    _daily_proctoring_retention_schedule = crontab(hour=3, minute=0)
+except ImportError:
+    _daily_proctoring_retention_schedule = 86400.0
 import asyncio
 from pathlib import Path
 import json
@@ -48,7 +53,14 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="Asia/Kolkata",
     task_track_started=True,
-    broker_connection_retry_on_startup=True
+    broker_connection_retry_on_startup=True,
+    beat_schedule={
+        "cleanup-expired-proctoring-data-daily": {
+            "task": "cleanup_expired_proctoring_data",
+            "schedule": _daily_proctoring_retention_schedule,
+            "kwargs": {"dry_run": False},
+        },
+    },
 )
 
 def _parse_resume_sync(file_path: str, skip_llm: bool = False, job_context: dict = None) -> dict:

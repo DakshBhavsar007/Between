@@ -10,7 +10,7 @@ Provides:
 - Authorized server-side accommodation waiver check (never trusts client flags).
 """
 
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import wraps
 import math
 from typing import Dict, List, Optional, Tuple
@@ -22,6 +22,7 @@ from django.utils import timezone
 from api.models import (
     LocationMode,
     ProctoringConsent,
+    ProctoringLocationSample,
     ProctoringRecording,
     VALID_LOCATION_MODES,
 )
@@ -241,6 +242,44 @@ def validate_location_payload(data: dict) -> Tuple[Optional[dict], Optional[str]
     }, None
 
 
+def check_attempt_deadline(
+    attempt,
+    now=None,
+    extra_grace_seconds: int = 0,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Enforce the real recruitment assessment deadline across:
+      - attempt.started_at + timedelta(minutes=round.time_limit_minutes) + grace
+      - round.deadline_at + grace
+      - attempt.deadline_at + grace
+    where grace = max(0, round.late_grace_seconds) + max(0, extra_grace_seconds).
+
+    Returns (is_expired, error_message). Returns (False, None) when within window.
+    """
+    check_at = now or timezone.now()
+    sr = getattr(attempt, "round", None)
+    grace_seconds = max(0, int(getattr(sr, "late_grace_seconds", 0) or 0)) + max(
+        0, int(extra_grace_seconds or 0)
+    )
+    time_limit_minutes = int(getattr(sr, "time_limit_minutes", 0) or 0)
+    if getattr(attempt, "started_at", None) is not None and time_limit_minutes > 0:
+        elapsed_limit = attempt.started_at + timedelta(
+            minutes=time_limit_minutes, seconds=grace_seconds
+        )
+        if check_at > elapsed_limit:
+            return True, "Assessment time limit has expired."
+
+    round_deadline = getattr(sr, "deadline_at", None)
+    if round_deadline is not None and check_at > (round_deadline + timedelta(seconds=grace_seconds)):
+        return True, "Assessment round deadline has passed."
+
+    attempt_deadline = getattr(attempt, "deadline_at", None)
+    if attempt_deadline is not None and check_at > (attempt_deadline + timedelta(seconds=grace_seconds)):
+        return True, "This assessment attempt has expired."
+
+    return False, None
+
+
 def _has_valid_stored_location(recording: Optional[ProctoringRecording]) -> bool:
     if not recording or recording.deleted_at is not None:
         return False
@@ -272,6 +311,7 @@ def evaluate_proctoring_prerequisites(attempt) -> Dict[str, object]:
         .first()
     )
     recording = ProctoringRecording.objects.filter(attempt=attempt).first()
+    recording_withdrawn = bool(recording is not None and recording.session_state == "withdrawn")
 
     require_camera = snapshot["require_camera"]
     require_mic = snapshot["require_microphone"]
@@ -288,6 +328,8 @@ def evaluate_proctoring_prerequisites(attempt) -> Dict[str, object]:
     location_verified = _has_valid_stored_location(recording)
 
     missing: List[str] = []
+    if recording_withdrawn:
+        missing.append("consent_withdrawn")
     if (require_camera or require_mic) and not media_consent_ok:
         missing.append("media_consent")
     if requires_gps:
@@ -300,9 +342,20 @@ def evaluate_proctoring_prerequisites(attempt) -> Dict[str, object]:
     # return only non-coordinate verification status metadata.
     location_summary = None
     if location_verified and recording is not None:
+        initial_sample = (
+            ProctoringLocationSample.objects.filter(attempt=attempt)
+            .order_by("captured_at")
+            .values("captured_at")
+            .first()
+        )
+        captured_dt = (
+            initial_sample["captured_at"]
+            if initial_sample and initial_sample.get("captured_at")
+            else (recording.recording_started_at or recording.updated_at)
+        )
         location_summary = {
             "accuracy_m": recording.initial_accuracy_m,
-            "captured_at": recording.updated_at.isoformat() if recording.updated_at else None,
+            "captured_at": captured_dt.isoformat() if captured_dt else None,
         }
 
     return {
@@ -320,6 +373,7 @@ def evaluate_proctoring_prerequisites(attempt) -> Dict[str, object]:
         "gps_sampling_interval_seconds": snapshot["gps_sampling_interval_seconds"],
         "location_waived": snapshot["location_waived"],
         "requires_location_gps": requires_gps,
+        "consent_withdrawn": recording_withdrawn,
         "camera_consent_recorded": camera_consent_ok,
         "microphone_consent_recorded": mic_consent_ok,
         "media_consent_recorded": media_consent_ok,

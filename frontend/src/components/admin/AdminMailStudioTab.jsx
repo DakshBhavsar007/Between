@@ -20,11 +20,15 @@ import {
   ShieldAlert,
   RefreshCw,
   Link2,
+  KeyRound,
+  Lock,
 } from 'lucide-react';
 import { adminRecruitmentAPI } from '../../lib/api';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/;
+const TOKEN_URL_RE = /(?:[?&]token=|\/test\/entry\?)/i;
+const ASSESSMENT_TEMPLATE_SLUGS = new Set(['aptitude', 'coding', 'ai_interview']);
 const PAGE_SIZE = 25;
 
 const TEMPLATE_TYPE_OPTIONS = [
@@ -43,7 +47,50 @@ const TRANSIENT_TEMPLATE_FIELDS = new Set([
   'custom_message',
   'interview_datetime',
   'joining_date',
+  'token_expires_at',
+  'assessment_name',
+  'round_name',
+  'instructions',
 ]);
+
+function roundTypeToTemplateSlug(roundType) {
+  const rt = String(roundType || '').trim().toLowerCase();
+  if (rt === 'mcq' || rt === 'aptitude') return 'aptitude';
+  if (rt === 'coding') return 'coding';
+  if (rt === 'interview' || rt === 'ai_interview') return 'ai_interview';
+  if (rt === 'human_interview') return 'human_interview';
+  return 'custom';
+}
+
+function formatExpiryDisplay(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return String(iso);
+  }
+}
+
+function formatProctoringRequirements(policy, roundType) {
+  if (String(roundType || '').toLowerCase() === 'human_interview') {
+    return 'Camera and microphone are needed for the live video call; continuous exam recording and GPS/location tracking are not used for human interviews.';
+  }
+  const p = policy && typeof policy === 'object' ? policy : {};
+  const parts = [];
+  if (p.require_camera !== false) parts.push('camera');
+  if (p.require_microphone !== false) parts.push('microphone');
+  const locMode = String(p.location_mode || 'required_gps').toLowerCase();
+  if (locMode === 'required_gps') {
+    parts.push('required GPS/location verification');
+  } else if (locMode === 'optional_gps') {
+    parts.push('optional GPS/location verification');
+  } else if (locMode === 'coarse_ip') {
+    parts.push('coarse IP region check');
+  }
+  const retention = Number(p.retention_days) > 0 ? Number(p.retention_days) : 30;
+  const reqText = parts.length > 0 ? parts.join(', ') : 'standard assessment integrity checks';
+  return `Active ${reqText} are required. Recordings and location checks are retained per policy (${retention} days) and reviewed only by authorized human hiring reviewers — never used for automated rejection.`;
+}
 
 function generateIdempotencyKey() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -82,23 +129,37 @@ export function parseRecipientsClient(rawText = '') {
 
 function StatusBadge({ status }) {
   const styles = {
+    draft: 'bg-slate-500/10 text-slate-600 dark:text-zinc-300 border-slate-500/20',
     sent: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20',
     test: 'bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-500/20',
     unknown: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30',
+    blocked: 'bg-orange-500/15 text-orange-800 dark:text-orange-300 border-orange-500/30',
     blocked_unknown_delivery: 'bg-orange-500/15 text-orange-800 dark:text-orange-300 border-orange-500/30',
     queued: 'bg-slate-500/10 text-slate-700 dark:text-zinc-300 border-slate-500/20',
+    invited: 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/20',
+    started: 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/20',
+    in_progress: 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/20',
+    completed: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20',
+    submitted: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20',
+    expired: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20',
+    revoked: 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/20',
+    skipped: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400 border-zinc-500/20',
+    missing: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400 border-zinc-500/20',
     failed: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20',
   };
   const labels = {
     blocked_unknown_delivery: 'blocked',
+    in_progress: 'started',
+    submitted: 'completed',
   };
+  const norm = String(status || 'failed').toLowerCase();
   return (
     <span
       className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
-        styles[status] || styles.failed
+        styles[norm] || styles.failed
       }`}
     >
-      {labels[status] || status}
+      {labels[norm] || norm.replace(/_/g, ' ')}
     </span>
   );
 }
@@ -122,12 +183,17 @@ export default function AdminMailStudioTab({
   const [variables, setVariables] = useState({
     role_title: 'Full Stack Developer Intern',
     company_name: 'Between',
+    assessment_name: 'Aptitude Assessment',
+    round_name: 'Aptitude / MCQ Round',
+    instructions: 'Complete the assessment in one uninterrupted sitting using a desktop or laptop with a stable internet connection.',
+    token_expires_at: '',
+    proctoring_requirements: 'Active camera, microphone, and required GPS/location verification are needed during this assessment.',
     location: 'Remote',
     stipend: '₹10,000/month',
     duration_minutes: '30',
     question_count: '30',
     passing_score: '50',
-    deadline: 'Within 72 hours of receiving this email',
+    deadline: 'Before your invitation link expires',
     action_label: 'Start Aptitude Test',
     action_url: '',
     meeting_url: '',
@@ -138,6 +204,9 @@ export default function AdminMailStudioTab({
   });
   const [recipientsText, setRecipientsText] = useState('');
   const [linkedContext, setLinkedContext] = useState(null); // { candidate_id, session_id, email, name }
+  // Per-recipient invitation batch strictly held in React memory (never localStorage/sessionStorage)
+  const [inviteBatch, setInviteBatch] = useState(null);
+  const [previewRowKey, setPreviewRowKey] = useState('');
   const [testEmail, setTestEmail] = useState('');
   const [previewData, setPreviewData] = useState(null);
   const [previewSnapshotKey, setPreviewSnapshotKey] = useState('');
@@ -173,6 +242,8 @@ export default function AdminMailStudioTab({
   const [historySearch, setHistorySearch] = useState('');
   const [historyRecipient, setHistoryRecipient] = useState('');
   const [historyCandidateId, setHistoryCandidateId] = useState('');
+  const [historySessionId, setHistorySessionId] = useState('');
+  const [historyRoundId, setHistoryRoundId] = useState('');
   const [historyTemplateType, setHistoryTemplateType] = useState('');
   const [historyStatus, setHistoryStatus] = useState('');
   const [historyIncludeTests, setHistoryIncludeTests] = useState(true);
@@ -205,11 +276,62 @@ export default function AdminMailStudioTab({
   );
 
   const activeLinkForSend = useMemo(() => {
+    if (inviteBatch) return null;
     if (!linkedContext || parsedRecipients.valid.length !== 1) return null;
     const onlyEmail = parsedRecipients.valid[0].email;
     if (linkedContext.email && onlyEmail !== linkedContext.email.toLowerCase()) return null;
     return linkedContext;
-  }, [linkedContext, parsedRecipients.valid]);
+  }, [inviteBatch, linkedContext, parsedRecipients.valid]);
+
+  const sendableBatchItems = useMemo(() => {
+    if (!inviteBatch?.items) return [];
+    return inviteBatch.items.filter(
+      (it) => it && it.assessment_url && it.email && EMAIL_RE.test(String(it.email).trim())
+    );
+  }, [inviteBatch]);
+
+  const isAssessmentTemplate = useMemo(() => {
+    const slug = String(selectedSlug || '').toLowerCase();
+    const type = String(selectedTemplate?.template_type || '').toLowerCase();
+    return ASSESSMENT_TEMPLATE_SLUGS.has(slug) || ASSESSMENT_TEMPLATE_SLUGS.has(type);
+  }, [selectedSlug, selectedTemplate]);
+
+  const hasSharedTokenUrlError = useMemo(() => {
+    const sharedTextHasToken =
+      TOKEN_URL_RE.test(subject) ||
+      TOKEN_URL_RE.test(bodyHtml) ||
+      TOKEN_URL_RE.test(bodyText);
+    if (inviteBatch) {
+      return inviteBatch.items.length > 1 && sharedTextHasToken;
+    }
+    return (
+      parsedRecipients.valid.length > 1 &&
+      (sharedTextHasToken || TOKEN_URL_RE.test(activeCtaUrl))
+    );
+  }, [inviteBatch, parsedRecipients.valid.length, activeCtaUrl, subject, bodyHtml, bodyText]);
+
+  const missingAssessmentUrlError = useMemo(() => {
+    if (!isAssessmentTemplate) return false;
+    if (inviteBatch) {
+      return sendableBatchItems.length === 0;
+    }
+    return !activeCtaUrl;
+  }, [isAssessmentTemplate, inviteBatch, sendableBatchItems.length, activeCtaUrl]);
+
+  const sendBlockReason = useMemo(() => {
+    if (hasSharedTokenUrlError) {
+      return 'Blocked: A personal assessment token URL (?token= or /test/entry?) cannot be shared across multiple recipients. Use per-recipient invitation batch mode from the Pipeline tab.';
+    }
+    if (inviteBatch && sendableBatchItems.length === 0) {
+      return 'Blocked: None of the selected invitations have an issuable one-time link (they may already be issued, locked, or in progress).';
+    }
+    if (!inviteBatch && missingAssessmentUrlError) {
+      return 'Blocked: Assessment templates (Aptitude, Coding, AI Interview) require a valid assessment link URL before sending.';
+    }
+    return '';
+  }, [hasSharedTokenUrlError, inviteBatch, sendableBatchItems.length, missingAssessmentUrlError]);
+
+  const effectiveRecipientCount = inviteBatch ? sendableBatchItems.length : parsedRecipients.valid.length;
 
   const currentComposeSnapshotKey = useMemo(
     () =>
@@ -220,8 +342,9 @@ export default function AdminMailStudioTab({
         bodyText,
         variables,
         activeCtaUrl,
+        previewRowKey,
       }),
-    [selectedSlug, subject, bodyHtml, bodyText, variables, activeCtaUrl]
+    [selectedSlug, subject, bodyHtml, bodyText, variables, activeCtaUrl, previewRowKey]
   );
 
   const previewIsCurrent = Boolean(previewData?.html) && previewSnapshotKey === currentComposeSnapshotKey;
@@ -237,12 +360,17 @@ export default function AdminMailStudioTab({
       ...prev,
       role_title: defs.role_title ?? prev.role_title,
       company_name: defs.company_name ?? 'Between',
+      assessment_name: defs.assessment_name ?? prev.assessment_name,
+      round_name: defs.round_name ?? prev.round_name,
+      instructions: defs.instructions ?? prev.instructions,
+      token_expires_at: defs.token_expires_at ?? '',
+      proctoring_requirements: defs.proctoring_requirements ?? prev.proctoring_requirements,
       location: defs.location ?? prev.location,
       stipend: defs.stipend ?? prev.stipend,
       duration_minutes: defs.duration_minutes ?? prev.duration_minutes,
       question_count: defs.question_count ?? prev.question_count,
       passing_score: defs.passing_score ?? prev.passing_score,
-      deadline: defs.deadline ?? prev.deadline,
+      deadline: defs.deadline ?? 'Before your invitation link expires',
       action_label: defs.action_label ?? '',
       // Clear stale per-candidate action_url unless explicitly supplied by prefill
       action_url: options.actionUrl !== undefined ? options.actionUrl : '',
@@ -254,6 +382,7 @@ export default function AdminMailStudioTab({
     }));
     setPreviewData(null);
     setPreviewSnapshotKey('');
+    setPreviewRowKey('');
     setPreviewError('');
     setLastReport(null);
     setPendingIdempotencyKey('');
@@ -289,6 +418,8 @@ export default function AdminMailStudioTab({
     const searchVal = overrides?.search !== undefined ? overrides.search : historySearch;
     const recipientVal = overrides?.recipient !== undefined ? overrides.recipient : historyRecipient;
     const candIdVal = overrides?.candidateId !== undefined ? overrides.candidateId : historyCandidateId;
+    const sessionIdVal = overrides?.sessionId !== undefined ? overrides.sessionId : historySessionId;
+    const roundIdVal = overrides?.roundId !== undefined ? overrides.roundId : historyRoundId;
     const tplTypeVal = overrides?.templateType !== undefined ? overrides.templateType : historyTemplateType;
     const statusVal = overrides?.status !== undefined ? overrides.status : historyStatus;
     const includeTestsVal = overrides?.includeTests !== undefined ? overrides.includeTests : historyIncludeTests;
@@ -304,6 +435,8 @@ export default function AdminMailStudioTab({
       if (searchVal.trim()) params.q = searchVal.trim();
       if (recipientVal.trim()) params.recipient_email = recipientVal.trim().toLowerCase();
       if (candIdVal.trim()) params.candidate_id = candIdVal.trim();
+      if (sessionIdVal.trim()) params.session_id = sessionIdVal.trim();
+      if (roundIdVal.trim()) params.round_id = roundIdVal.trim();
       if (tplTypeVal) params.template_type = tplTypeVal;
       if (statusVal) params.status = statusVal;
       const res = await adminRecruitmentAPI.getHistory(params, adminToken);
@@ -321,10 +454,104 @@ export default function AdminMailStudioTab({
 
   useEffect(() => {
     loadInitial();
+    // Wipe any one-time invitation links from memory on unmount.
+    return () => {
+      setInviteBatch(null);
+    };
   }, []);
 
   useEffect(() => {
     if (!prefillCandidate || templates.length === 0) return;
+
+    if (
+      prefillCandidate.mode === 'bulk_invites' ||
+      prefillCandidate.mode === 'single_invite'
+    ) {
+      const rawItems =
+        prefillCandidate.mode === 'single_invite'
+          ? Array.isArray(prefillCandidate.items)
+            ? prefillCandidate.items
+            : [prefillCandidate.item || prefillCandidate]
+          : Array.isArray(prefillCandidate.items)
+          ? prefillCandidate.items
+          : [];
+      const firstItem = rawItems[0] || {};
+      const sessionMeta = prefillCandidate.session || {};
+      const roundMeta = prefillCandidate.round || {};
+      const targetSlug =
+        prefillCandidate.recommended_email_template ||
+        roundTypeToTemplateSlug(roundMeta.round_type || firstItem.round_type);
+      const matched =
+        templates.find((t) => t.slug === targetSlug) ||
+        templates.find((t) => t.slug === 'aptitude') ||
+        templates[0];
+      if (matched) {
+        // Keep shared action_url blank so one candidate's token can never bleed into another.
+        applyTemplateToEditor(matched, { actionUrl: '' });
+      }
+      const normalizedItems = rawItems.map((it) => ({
+        candidate_id: it.candidate_id || it.id || null,
+        name: it.name || it.candidate_name || '',
+        email: String(it.email || it.candidate_email || it.normalized_email || '').trim().toLowerCase(),
+        attempt_id: it.attempt_id || null,
+        round_id: it.round_id || roundMeta.id || null,
+        round_name: it.round_name || roundMeta.name || '',
+        round_type: it.round_type || roundMeta.round_type || '',
+        token_prefix: it.token_prefix || '',
+        token_expires_at: it.token_expires_at || null,
+        invitation_status: it.invitation_status || 'draft',
+        already_issued: Boolean(it.already_issued),
+        rotated: Boolean(it.rotated),
+        skipped_reason: it.skipped_reason || '',
+        assessment_url: it.assessment_url || it.action_url || '',
+        duration_minutes: it.duration_minutes ?? roundMeta.time_limit_minutes ?? '',
+        question_count: it.question_count ?? roundMeta.question_count ?? '',
+        passing_score: it.passing_score ?? roundMeta.passing_score ?? '',
+        instructions: it.instructions ?? roundMeta.instructions ?? '',
+        proctoring_policy: it.proctoring_policy || roundMeta.proctoring_policy || null,
+      }));
+      setInviteBatch({
+        mode: prefillCandidate.mode,
+        session: sessionMeta,
+        round: roundMeta,
+        items: normalizedItems,
+      });
+      setRecipientsText('');
+      setLinkedContext(null);
+      setVariables((prev) => ({
+        ...prev,
+        role_title: sessionMeta.job_title || prev.role_title,
+        company_name: sessionMeta.company_name || prev.company_name,
+        location: sessionMeta.work_location || prev.location,
+        stipend: sessionMeta.stipend_display || prev.stipend,
+        assessment_name: roundMeta.name || firstItem.round_name || prev.assessment_name,
+        round_name: roundMeta.name || firstItem.round_name || prev.round_name,
+        duration_minutes: String(roundMeta.time_limit_minutes ?? firstItem.duration_minutes ?? prev.duration_minutes),
+        question_count: String(roundMeta.question_count ?? firstItem.question_count ?? prev.question_count),
+        passing_score: String(roundMeta.passing_score ?? firstItem.passing_score ?? prev.passing_score),
+        instructions: roundMeta.instructions || firstItem.instructions || prev.instructions,
+        token_expires_at:
+          normalizedItems.length === 1 && normalizedItems[0].token_expires_at
+            ? formatExpiryDisplay(normalizedItems[0].token_expires_at)
+            : '',
+        deadline:
+          normalizedItems.length === 1 && normalizedItems[0].token_expires_at
+            ? `Expires ${formatExpiryDisplay(normalizedItems[0].token_expires_at)}`
+            : 'Before your personal invitation expiry timestamp',
+        proctoring_requirements: formatProctoringRequirements(
+          roundMeta.proctoring_policy || firstItem.proctoring_policy,
+          roundMeta.round_type || firstItem.round_type
+        ),
+        action_url: '',
+      }));
+      setSubTab('compose');
+      if (typeof onPrefillConsumed === 'function') {
+        onPrefillConsumed();
+      }
+      return;
+    }
+
+    setInviteBatch(null);
     const targetSlug = prefillCandidate.recommended_email_template || 'custom';
     const matched =
       templates.find((t) => t.slug === targetSlug) ||
@@ -375,9 +602,35 @@ export default function AdminMailStudioTab({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [confirmOpen, sendingBulk, createOpen, creatingTpl, reconcileTarget, reconciling]);
 
-  const handlePreview = async () => {
+  const buildBatchItemVariables = (it) => ({
+    ...variables,
+    candidate_name: it.name || it.email,
+    assessment_name: it.round_name || inviteBatch?.round?.name || variables.assessment_name,
+    round_name: it.round_name || inviteBatch?.round?.name || variables.round_name,
+    duration_minutes: String(it.duration_minutes ?? variables.duration_minutes ?? ''),
+    question_count: String(it.question_count ?? variables.question_count ?? ''),
+    passing_score: String(it.passing_score ?? variables.passing_score ?? ''),
+    instructions: it.instructions || variables.instructions || '',
+    token_expires_at: it.token_expires_at ? formatExpiryDisplay(it.token_expires_at) : '',
+    deadline: it.token_expires_at
+      ? `Expires ${formatExpiryDisplay(it.token_expires_at)}`
+      : variables.deadline,
+    proctoring_requirements: formatProctoringRequirements(
+      it.proctoring_policy || inviteBatch?.round?.proctoring_policy,
+      it.round_type || inviteBatch?.round?.round_type
+    ),
+    action_url: it.assessment_url || '',
+  });
+
+  const handlePreview = async (batchRow = null) => {
     setPreviewing(true);
     setPreviewError('');
+    const targetRow =
+      batchRow ||
+      (inviteBatch && sendableBatchItems.length > 0 ? sendableBatchItems[0] : null);
+    const previewVars = targetRow ? buildBatchItemVariables(targetRow) : variables;
+    const previewCtaUrl = targetRow ? targetRow.assessment_url || '' : activeCtaUrl;
+    const rowKey = targetRow ? String(targetRow.attempt_id || targetRow.candidate_id || targetRow.email) : '';
     try {
       const res = await adminRecruitmentAPI.previewMail(
         {
@@ -385,14 +638,26 @@ export default function AdminMailStudioTab({
           subject_template: subject,
           body_html_template: bodyHtml,
           body_text_template: bodyText,
-          variables,
+          variables: previewVars,
+          preview_name: targetRow?.name || undefined,
           cta_label: variables.action_label,
-          cta_url: activeCtaUrl,
+          cta_url: previewCtaUrl,
         },
         adminToken
       );
       setPreviewData(res);
-      setPreviewSnapshotKey(currentComposeSnapshotKey);
+      setPreviewRowKey(rowKey);
+      setPreviewSnapshotKey(
+        JSON.stringify({
+          selectedSlug,
+          subject,
+          bodyHtml,
+          bodyText,
+          variables,
+          activeCtaUrl,
+          previewRowKey: rowKey,
+        })
+      );
     } catch (err) {
       const msg = err.message || 'Preview failed';
       setPreviewError(msg);
@@ -415,9 +680,10 @@ export default function AdminMailStudioTab({
           subject_template: subject,
           body_html_template: bodyHtml,
           body_text_template: bodyText,
-          variables,
+          variables: inviteBatch ? { ...variables, action_url: '' } : variables,
           cta_label: variables.action_label,
           cta_url: activeCtaUrl,
+          allow_missing_action_url: !activeCtaUrl && isAssessmentTemplate,
           test_email: testEmail.trim(),
         },
         adminToken
@@ -434,15 +700,29 @@ export default function AdminMailStudioTab({
   };
 
   const handleOpenConfirmModal = () => {
-    if (parsedRecipients.valid.length === 0) {
+    if (sendBlockReason) {
+      toast.error(sendBlockReason);
+      return;
+    }
+    if (effectiveRecipientCount === 0) {
       toast.error('Add at least one valid recipient email.');
       return;
     }
     const payloadKey = JSON.stringify({
-      compose: currentComposeSnapshotKey,
-      recipients: parsedRecipients.valid.map((r) => r.email),
+      compose: {
+        selectedSlug,
+        subject,
+        bodyHtml,
+        bodyText,
+        variables,
+        activeCtaUrl,
+      },
+      mode: inviteBatch ? 'items' : 'recipients',
+      recipients: inviteBatch
+        ? sendableBatchItems.map((r) => `${r.email}:${r.token_prefix}`)
+        : parsedRecipients.valid.map((r) => r.email),
       candidate_id: activeLinkForSend?.candidate_id || null,
-      session_id: activeLinkForSend?.session_id || null,
+      session_id: activeLinkForSend?.session_id || inviteBatch?.session?.id || null,
     });
     if (!pendingIdempotencyKey || lastSendPayloadKeyRef.current !== payloadKey) {
       lastSendPayloadKeyRef.current = payloadKey;
@@ -452,27 +732,54 @@ export default function AdminMailStudioTab({
   };
 
   const handleConfirmSend = async () => {
-    if (parsedRecipients.valid.length === 0) {
+    if (sendBlockReason || effectiveRecipientCount === 0) {
       setConfirmOpen(false);
       return;
     }
     setSendingBulk(true);
     setLastReport(null);
-    const payload = {
-      template_slug: selectedSlug,
-      template_type: selectedTemplate?.template_type || 'custom',
-      subject_template: subject,
-      body_html_template: bodyHtml,
-      body_text_template: bodyText,
-      variables,
-      cta_label: variables.action_label,
-      cta_url: activeCtaUrl,
-      recipients: parsedRecipients.valid,
-      confirmed: true,
-      idempotency_key: pendingIdempotencyKey || generateIdempotencyKey(),
-    };
-    if (activeLinkForSend?.candidate_id) payload.candidate_id = activeLinkForSend.candidate_id;
-    if (activeLinkForSend?.session_id) payload.session_id = activeLinkForSend.session_id;
+    const batchIdemKey = pendingIdempotencyKey || generateIdempotencyKey();
+    const payload = inviteBatch
+      ? {
+          template_slug: selectedSlug,
+          template_type: selectedTemplate?.template_type || 'custom',
+          subject_template: subject,
+          body_html_template: bodyHtml,
+          body_text_template: bodyText,
+          // Keep shared variables/cta_url strictly token-free in batch mode.
+          variables: { ...variables, action_url: '' },
+          cta_label: variables.action_label,
+          cta_url: '',
+          items: sendableBatchItems.map((it) => ({
+            email: it.email,
+            name: it.name,
+            candidate_id: it.candidate_id || undefined,
+            session_id: inviteBatch.session?.id || undefined,
+            round_id: it.round_id || inviteBatch.round?.id || undefined,
+            attempt_id: it.attempt_id || undefined,
+            cta_url: it.assessment_url,
+            cta_label: variables.action_label,
+            variables: buildBatchItemVariables(it),
+            idempotency_key: `${batchIdemKey}-${it.attempt_id || it.email}`.slice(0, 128),
+          })),
+          confirmed: true,
+          idempotency_key: batchIdemKey,
+        }
+      : {
+          template_slug: selectedSlug,
+          template_type: selectedTemplate?.template_type || 'custom',
+          subject_template: subject,
+          body_html_template: bodyHtml,
+          body_text_template: bodyText,
+          variables,
+          cta_label: variables.action_label,
+          cta_url: activeCtaUrl,
+          recipients: parsedRecipients.valid,
+          confirmed: true,
+          idempotency_key: batchIdemKey,
+        };
+    if (!inviteBatch && activeLinkForSend?.candidate_id) payload.candidate_id = activeLinkForSend.candidate_id;
+    if (!inviteBatch && activeLinkForSend?.session_id) payload.session_id = activeLinkForSend.session_id;
 
     try {
       const res = await adminRecruitmentAPI.sendMail(payload, adminToken);
@@ -480,6 +787,11 @@ export default function AdminMailStudioTab({
       setConfirmOpen(false);
       setPendingIdempotencyKey('');
       lastSendPayloadKeyRef.current = '';
+      if (inviteBatch) {
+        // Clear raw one-time assessment URLs from React memory right after dispatch.
+        setInviteBatch(null);
+        setPreviewRowKey('');
+      }
       if (res.partial_failure) {
         toast.error(
           `Sent ${res.sent_count}, failed ${res.failed_count}, unknown ${res.unknown_count || 0}, blocked ${res.blocked_count || 0}. Review rows below.`
@@ -643,6 +955,8 @@ export default function AdminMailStudioTab({
     setHistorySearch('');
     setHistoryRecipient('');
     setHistoryCandidateId('');
+    setHistorySessionId('');
+    setHistoryRoundId('');
     setHistoryTemplateType('');
     setHistoryStatus('');
     setHistoryIncludeTests(true);
@@ -652,6 +966,8 @@ export default function AdminMailStudioTab({
         search: '',
         recipient: '',
         candidateId: '',
+        sessionId: '',
+        roundId: '',
         templateType: '',
         status: '',
         includeTests: true,
@@ -792,7 +1108,7 @@ export default function AdminMailStudioTab({
         <div className="space-y-4">
           {/* History Filters */}
           <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/50 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-slate-400" />
                 <input
@@ -835,6 +1151,32 @@ export default function AdminMailStudioTab({
                 placeholder="Candidate UUID"
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 font-mono"
               />
+              <input
+                type="text"
+                value={historySessionId}
+                onChange={(e) => setHistorySessionId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    setHistoryPage(1);
+                    loadHistory(1);
+                  }
+                }}
+                placeholder="Session UUID"
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 font-mono"
+              />
+              <input
+                type="text"
+                value={historyRoundId}
+                onChange={(e) => setHistoryRoundId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    setHistoryPage(1);
+                    loadHistory(1);
+                  }
+                }}
+                placeholder="Round UUID"
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 font-mono"
+              />
               <select
                 value={historyTemplateType}
                 onChange={(e) => {
@@ -866,18 +1208,23 @@ export default function AdminMailStudioTab({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={historyIncludeTests}
-                  onChange={(e) => {
-                    setHistoryPage(1);
-                    setHistoryIncludeTests(e.target.checked);
-                  }}
-                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                <span>Include test sends</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={historyIncludeTests}
+                    onChange={(e) => {
+                      setHistoryPage(1);
+                      setHistoryIncludeTests(e.target.checked);
+                    }}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Include test sends</span>
+                </label>
+                <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  No open-tracking pixels are used; statuses reflect backend/provider dispatch results only.
+                </span>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1137,11 +1484,58 @@ export default function AdminMailStudioTab({
                   />
                 </label>
                 <label className="text-xs space-y-1 sm:col-span-2">
+                  <span className="font-semibold text-slate-700 dark:text-zinc-300">Assessment / Round Name</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={variables.assessment_name}
+                      onChange={(e) => setVariables({ ...variables, assessment_name: e.target.value })}
+                      placeholder="Assessment name"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={variables.round_name}
+                      onChange={(e) => setVariables({ ...variables, round_name: e.target.value })}
+                      placeholder="Round name"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
+                    />
+                  </div>
+                </label>
+                <label className="text-xs space-y-1 sm:col-span-2">
+                  <span className="font-semibold text-slate-700 dark:text-zinc-300">Exact Invitation Expiry</span>
+                  <input
+                    type="text"
+                    value={variables.token_expires_at}
+                    onChange={(e) => setVariables({ ...variables, token_expires_at: e.target.value })}
+                    placeholder={inviteBatch ? 'Populated per recipient from token_expires_at' : 'e.g. 7 Jan 2027, 11:59 PM IST'}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
+                  />
+                </label>
+                <label className="text-xs space-y-1 sm:col-span-2">
                   <span className="font-semibold text-slate-700 dark:text-zinc-300">Deadline</span>
                   <input
                     type="text"
                     value={variables.deadline}
                     onChange={(e) => setVariables({ ...variables, deadline: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
+                  />
+                </label>
+                <label className="text-xs space-y-1 sm:col-span-2">
+                  <span className="font-semibold text-slate-700 dark:text-zinc-300">Instructions</span>
+                  <textarea
+                    rows={2}
+                    value={variables.instructions}
+                    onChange={(e) => setVariables({ ...variables, instructions: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
+                  />
+                </label>
+                <label className="text-xs space-y-1 sm:col-span-2">
+                  <span className="font-semibold text-slate-700 dark:text-zinc-300">Proctoring Requirements (camera, mic, GPS/location)</span>
+                  <textarea
+                    rows={2}
+                    value={variables.proctoring_requirements}
+                    onChange={(e) => setVariables({ ...variables, proctoring_requirements: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
                   />
                 </label>
@@ -1178,10 +1572,13 @@ export default function AdminMailStudioTab({
                   <span className="font-semibold text-slate-700 dark:text-zinc-300">
                     {selectedSlug === 'human_interview'
                       ? 'Meeting URL'
+                      : inviteBatch
+                      ? 'Assessment URL (assigned per recipient in memory — leave blank here)'
                       : 'Assessment / Action URL (per-candidate — not saved into template defaults)'}
                   </span>
                   <input
                     type="url"
+                    disabled={Boolean(inviteBatch && selectedSlug !== 'human_interview')}
                     value={selectedSlug === 'human_interview' ? variables.meeting_url : variables.action_url}
                     onChange={(e) =>
                       setVariables({
@@ -1192,9 +1589,11 @@ export default function AdminMailStudioTab({
                     placeholder={
                       selectedSlug === 'human_interview'
                         ? 'https://meet.google.com/...'
+                        : inviteBatch
+                        ? 'Unique token URL attached per recipient row'
                         : 'https://between.indevs.in/test/entry?token=...'
                     }
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs font-mono"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs font-mono disabled:opacity-60"
                   />
                 </label>
                 <label className="text-xs space-y-1 sm:col-span-2">
@@ -1279,30 +1678,127 @@ export default function AdminMailStudioTab({
 
             {subTab === 'compose' && (
               <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-zinc-800">
-                <label className="block text-xs space-y-1">
-                  <span className="font-semibold text-slate-700 dark:text-zinc-300">
-                    Recipients (one per line or comma-separated — supports <code>Name &lt;email&gt;</code>)
-                  </span>
-                  <textarea
-                    rows={4}
-                    value={recipientsText}
-                    onChange={(e) => setRecipientsText(e.target.value)}
-                    placeholder="Priya Sharma <priya@example.com>&#10;rohan@example.com"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-mono"
-                  />
-                </label>
+                {inviteBatch ? (
+                  <div className="space-y-2.5">
+                    <div className="px-3 py-2.5 rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/40 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
+                          <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                          Per-Recipient Invitation Batch ({sendableBatchItems.length} ready / {inviteBatch.items.length} total)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInviteBatch(null);
+                            setPreviewData(null);
+                            setPreviewRowKey('');
+                            setPreviewSnapshotKey('');
+                          }}
+                          className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 hover:underline"
+                        >
+                          Clear Batch
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-indigo-700/90 dark:text-indigo-300/90 flex items-center gap-1">
+                        <Lock className="w-3 h-3 shrink-0" />
+                        One-time links live strictly in React memory (never persisted to localStorage/sessionStorage) and are wiped after send, clear, or closing this tab.
+                      </p>
+                    </div>
 
-                <div className="flex flex-wrap gap-3 text-[11px] font-semibold">
-                  <span className="text-emerald-600 dark:text-emerald-400">
-                    Valid unique: {parsedRecipients.valid.length}
-                  </span>
-                  <span className="text-amber-600 dark:text-amber-400">
-                    Duplicates skipped: {parsedRecipients.duplicates.length}
-                  </span>
-                  <span className="text-red-500">
-                    Invalid: {parsedRecipients.invalid.length}
-                  </span>
-                </div>
+                    <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950">
+                      <table className="w-full text-left text-[11px] border-collapse">
+                        <thead>
+                          <tr className="bg-slate-100/80 dark:bg-zinc-900 border-b border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-400 font-bold">
+                            <th className="p-2">Name</th>
+                            <th className="p-2">Email</th>
+                            <th className="p-2">Token Prefix</th>
+                            <th className="p-2">Expires At</th>
+                            <th className="p-2">Status</th>
+                            <th className="p-2 text-right">Preview</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {inviteBatch.items.map((it, idx) => {
+                            const rowId = String(it.attempt_id || it.candidate_id || it.email || idx);
+                            const ready = Boolean(it.assessment_url);
+                            return (
+                              <tr
+                                key={rowId}
+                                className={`border-b last:border-b-0 border-slate-100 dark:border-zinc-800/70 ${
+                                  previewRowKey === rowId ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''
+                                }`}
+                              >
+                                <td className="p-2 font-semibold text-slate-900 dark:text-zinc-100">{it.name || '—'}</td>
+                                <td className="p-2 font-mono text-slate-600 dark:text-zinc-300">{it.email || '—'}</td>
+                                <td className="p-2 font-mono text-slate-500">{it.token_prefix || '—'}</td>
+                                <td className="p-2 text-slate-500 whitespace-nowrap">{formatExpiryDisplay(it.token_expires_at)}</td>
+                                <td className="p-2 space-y-0.5">
+                                  <StatusBadge status={it.invitation_status || 'draft'} />
+                                  {!ready && (
+                                    <div className="text-[10px] text-amber-700 dark:text-amber-300">
+                                      {it.skipped_reason ? it.skipped_reason.replace(/_/g, ' ') : 'no one-time link'}
+                                    </div>
+                                  )}
+                                  {ready && it.rotated && (
+                                    <div className="text-[10px] text-blue-600 dark:text-blue-400">rotated</div>
+                                  )}
+                                </td>
+                                <td className="p-2 text-right">
+                                  <button
+                                    type="button"
+                                    disabled={previewing || !ready}
+                                    onClick={() => handlePreview(it)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 text-[10px] font-bold hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    Preview
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <label className="block text-xs space-y-1">
+                      <span className="font-semibold text-slate-700 dark:text-zinc-300">
+                        Recipients (one per line or comma-separated — supports <code>Name &lt;email&gt;</code>)
+                      </span>
+                      <textarea
+                        rows={4}
+                        value={recipientsText}
+                        onChange={(e) => setRecipientsText(e.target.value)}
+                        placeholder="Priya Sharma <priya@example.com>&#10;rohan@example.com"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-mono"
+                      />
+                    </label>
+
+                    <div className="flex flex-wrap gap-3 text-[11px] font-semibold">
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        Valid unique: {parsedRecipients.valid.length}
+                      </span>
+                      <span className="text-amber-600 dark:text-amber-400">
+                        Duplicates skipped: {parsedRecipients.duplicates.length}
+                      </span>
+                      <span className="text-red-500">
+                        Invalid: {parsedRecipients.invalid.length}
+                      </span>
+                    </div>
+                  </>
+                )}
+
+                {sendBlockReason && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-start gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{sendBlockReason}</span>
+                  </div>
+                )}
 
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input
@@ -1327,7 +1823,7 @@ export default function AdminMailStudioTab({
                   <button
                     type="button"
                     disabled={previewing}
-                    onClick={handlePreview}
+                    onClick={() => handlePreview()}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 text-xs font-bold hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50"
                   >
                     <Eye className="w-3.5 h-3.5" />
@@ -1335,12 +1831,12 @@ export default function AdminMailStudioTab({
                   </button>
                   <button
                     type="button"
-                    disabled={sendingBulk || parsedRecipients.valid.length === 0}
+                    disabled={sendingBulk || effectiveRecipientCount === 0 || Boolean(sendBlockReason)}
                     onClick={handleOpenConfirmModal}
                     className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-sm disabled:opacity-50"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    {`Review & Send (${parsedRecipients.valid.length})`}
+                    {`Review & Send (${effectiveRecipientCount})`}
                   </button>
                 </div>
               </div>
@@ -1470,7 +1966,7 @@ export default function AdminMailStudioTab({
               <button
                 type="button"
                 disabled={previewing}
-                onClick={handlePreview}
+                onClick={() => handlePreview()}
                 className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline shrink-0 disabled:opacity-50"
               >
                 {previewing ? 'Rendering...' : 'Refresh'}
@@ -1554,17 +2050,34 @@ export default function AdminMailStudioTab({
               <dl className="grid grid-cols-3 gap-y-2.5 gap-x-3">
                 <dt className="text-slate-500 font-semibold">Recipients</dt>
                 <dd className="col-span-2 font-bold text-slate-900 dark:text-zinc-100">
-                  {parsedRecipients.valid.length} unique recipient(s)
-                  {parsedRecipients.duplicates.length > 0 && (
-                    <span className="text-amber-600 font-normal"> ({parsedRecipients.duplicates.length} duplicate skipped)</span>
+                  {inviteBatch ? (
+                    <>
+                      {sendableBatchItems.length} personalized invitation recipient(s)
+                      {inviteBatch.items.length > sendableBatchItems.length && (
+                        <span className="text-amber-600 font-normal">
+                          {' '}({inviteBatch.items.length - sendableBatchItems.length} skipped without new link)
+                        </span>
+                      )}
+                      <div className="font-mono font-normal text-[11px] text-slate-500 mt-0.5">
+                        {sendableBatchItems.slice(0, 4).map((r) => r.email).join(', ')}
+                        {sendableBatchItems.length > 4 ? ` +${sendableBatchItems.length - 4} more` : ''}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      {parsedRecipients.valid.length} unique recipient(s)
+                      {parsedRecipients.duplicates.length > 0 && (
+                        <span className="text-amber-600 font-normal"> ({parsedRecipients.duplicates.length} duplicate skipped)</span>
+                      )}
+                      {parsedRecipients.invalid.length > 0 && (
+                        <span className="text-red-500 font-normal"> ({parsedRecipients.invalid.length} invalid ignored)</span>
+                      )}
+                      <div className="font-mono font-normal text-[11px] text-slate-500 mt-0.5">
+                        {parsedRecipients.valid.slice(0, 4).map((r) => r.email).join(', ')}
+                        {parsedRecipients.valid.length > 4 ? ` +${parsedRecipients.valid.length - 4} more` : ''}
+                      </div>
+                    </>
                   )}
-                  {parsedRecipients.invalid.length > 0 && (
-                    <span className="text-red-500 font-normal"> ({parsedRecipients.invalid.length} invalid ignored)</span>
-                  )}
-                  <div className="font-mono font-normal text-[11px] text-slate-500 mt-0.5">
-                    {parsedRecipients.valid.slice(0, 4).map((r) => r.email).join(', ')}
-                    {parsedRecipients.valid.length > 4 ? ` +${parsedRecipients.valid.length - 4} more` : ''}
-                  </div>
                 </dd>
 
                 <dt className="text-slate-500 font-semibold">Template</dt>
@@ -1614,12 +2127,12 @@ export default function AdminMailStudioTab({
               </button>
               <button
                 type="button"
-                disabled={sendingBulk}
+                disabled={sendingBulk || Boolean(sendBlockReason)}
                 onClick={handleConfirmSend}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold disabled:opacity-50"
               >
                 <Send className="w-3.5 h-3.5" />
-                {sendingBulk ? 'Dispatching...' : `Confirm & Send (${parsedRecipients.valid.length})`}
+                {sendingBulk ? 'Dispatching...' : `Confirm & Send (${effectiveRecipientCount})`}
               </button>
             </div>
           </div>

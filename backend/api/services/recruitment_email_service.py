@@ -54,8 +54,10 @@ _SELF_CLOSING_DANGEROUS_RE = re.compile(
 _EVENT_HANDLER_RE = re.compile(r"""(?is)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""")
 _JS_URL_RE = re.compile(r"""(?is)(href|src)\s*=\s*(['"])\s*(?:javascript|data|vbscript):.*?\2""")
 _TOKEN_PARAM_RE = re.compile(r"([?&](?:token|access_token|jwt|secret)=)([^&\s\"'<>]+)", re.IGNORECASE)
+_SHARED_TOKEN_URL_RE = re.compile(r"(?i)(?:[?&]token=|/test/entry\?)")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
+ASSESSMENT_TEMPLATE_TYPES = frozenset({"aptitude", "coding", "ai_interview"})
 VALID_RECONCILE_RESOLUTIONS = {"mark_sent", "mark_failed_for_retry"}
 UNKNOWN_BLOCK_WINDOW_DAYS = 30
 MIN_RECONCILE_REASON_LEN = 5
@@ -76,6 +78,11 @@ ALLOWED_TEMPLATE_VARIABLES = [
     "candidate_name",
     "role_title",
     "company_name",
+    "assessment_name",
+    "round_name",
+    "instructions",
+    "token_expires_at",
+    "proctoring_requirements",
     "location",
     "stipend",
     "duration_minutes",
@@ -101,38 +108,53 @@ DEFAULT_EMAIL_TEMPLATES: List[Dict[str, object]] = [
             "<p>Hi <strong>{{candidate_name}}</strong>,</p>"
             "<p>Congratulations! You have been shortlisted for the <strong>{{role_title}}</strong> role at <strong>{{company_name}}</strong>.</p>"
             "<div style=\"background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin:18px 0;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Assessment / Round:</strong> {{assessment_name}} ({{round_name}})</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Location:</strong> {{location}}</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Stipend:</strong> {{stipend}}</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Duration:</strong> {{duration_minutes}} minutes ({{question_count}} questions)</p>"
+            "<p style=\"margin:0 0 6px;\"><strong>Invitation Expires:</strong> {{token_expires_at}}</p>"
             "<p style=\"margin:0;\"><strong>Deadline:</strong> {{deadline}}</p>"
             "</div>"
+            "<p><strong>Instructions:</strong> {{instructions}}</p>"
             "<p>{{custom_message}}</p>"
-            "<p style=\"font-size:13px;color:#475569;\">Before the assessment begins, you will review a clear privacy notice and consent prompt for the required proctoring permissions. "
-            "If you require any accessibility accommodation, please reply to {{contact_email}} before starting.</p>"
+            "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:14px;margin:16px 0;font-size:13px;color:#1e3a8a;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Camera, Microphone &amp; Location Requirements:</strong> {{proctoring_requirements}}</p>"
+            "<p style=\"margin:0;\"><strong>Privacy, Recording &amp; Retention Notice:</strong> Before starting, you will review a privacy notice and provide explicit consent for camera, microphone, and GPS/location verification. Recordings are retained for the policy period (default 30 days) and reviewed strictly by authorized human hiring reviewers — never used for automated rejection. For accessibility or device accommodations, contact {{contact_email}} before starting.</p>"
+            "</div>"
         ),
         "body_text_template": (
             "Hi {{candidate_name}},\n\n"
             "Congratulations! You have been shortlisted for the {{role_title}} role at {{company_name}}.\n"
+            "Assessment / Round: {{assessment_name}} ({{round_name}})\n"
             "Location: {{location}}\n"
             "Stipend: {{stipend}}\n"
             "Duration: {{duration_minutes}} minutes ({{question_count}} questions)\n"
+            "Invitation Expires: {{token_expires_at}}\n"
             "Deadline: {{deadline}}\n\n"
+            "Instructions: {{instructions}}\n\n"
             "{{custom_message}}\n\n"
+            "Camera, Microphone & Location Requirements: {{proctoring_requirements}}\n"
+            "Privacy, Recording & Retention Notice: Before starting, you will review a privacy notice and give explicit consent for camera, microphone, and GPS/location verification. Recordings are retained per policy (default 30 days) and reviewed strictly by authorized human hiring reviewers — never used for automated rejection.\n\n"
             "Start assessment: {{action_url}}\n\n"
-            "For accessibility accommodations or questions: {{contact_email}}"
+            "For accessibility or device accommodations, contact: {{contact_email}}"
         ),
         "available_variables": ALLOWED_TEMPLATE_VARIABLES,
         "default_values": {
             "role_title": "Full Stack Developer Intern",
             "company_name": "Between",
+            "assessment_name": "Aptitude Assessment",
+            "round_name": "Aptitude / MCQ Round",
             "location": "Remote",
             "stipend": "₹10,000/month",
             "duration_minutes": "30",
             "question_count": "30",
             "passing_score": "50",
-            "deadline": "Within 72 hours of receiving this email",
+            "token_expires_at": "",
+            "deadline": "Before your invitation link expires",
+            "instructions": "Complete the assessment in one uninterrupted sitting using a desktop or laptop with a stable internet connection.",
+            "proctoring_requirements": "Active camera, microphone, and required GPS/location verification are needed during this assessment.",
             "action_label": "Start Aptitude Test",
-            "custom_message": "Please complete the Aptitude Assessment using the button below when you are in a quiet place with a stable internet connection.",
+            "custom_message": "Please complete the Aptitude Assessment using your personal link below when you are in a quiet place.",
             "contact_email": "support@between.indevs.in",
         },
     },
@@ -145,31 +167,50 @@ DEFAULT_EMAIL_TEMPLATES: List[Dict[str, object]] = [
             "<p>Hi <strong>{{candidate_name}}</strong>,</p>"
             "<p>Great work so far! You have been invited to the <strong>Technical / Coding Assessment</strong> for the <strong>{{role_title}}</strong> role at <strong>{{company_name}}</strong>.</p>"
             "<div style=\"background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin:18px 0;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Assessment / Round:</strong> {{assessment_name}} ({{round_name}})</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Location:</strong> {{location}}</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Stipend:</strong> {{stipend}}</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Duration:</strong> {{duration_minutes}} minutes</p>"
+            "<p style=\"margin:0 0 6px;\"><strong>Invitation Expires:</strong> {{token_expires_at}}</p>"
             "<p style=\"margin:0;\"><strong>Deadline:</strong> {{deadline}}</p>"
             "</div>"
+            "<p><strong>Instructions:</strong> {{instructions}}</p>"
             "<p>{{custom_message}}</p>"
+            "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:14px;margin:16px 0;font-size:13px;color:#1e3a8a;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Camera, Microphone &amp; Location Requirements:</strong> {{proctoring_requirements}}</p>"
+            "<p style=\"margin:0;\"><strong>Privacy, Recording &amp; Retention Notice:</strong> Before starting, you will review a privacy notice and provide explicit consent for camera, microphone, and GPS/location verification. Recordings are retained for the policy period (default 30 days) and reviewed strictly by authorized human hiring reviewers — never used for automated rejection. For accessibility or device accommodations, contact {{contact_email}} before starting.</p>"
+            "</div>"
         ),
         "body_text_template": (
             "Hi {{candidate_name}},\n\n"
             "You have been invited to the Technical / Coding Assessment for {{role_title}} at {{company_name}}.\n"
+            "Assessment / Round: {{assessment_name}} ({{round_name}})\n"
             "Location: {{location}} | Stipend: {{stipend}}\n"
-            "Duration: {{duration_minutes}} minutes | Deadline: {{deadline}}\n\n"
+            "Duration: {{duration_minutes}} minutes\n"
+            "Invitation Expires: {{token_expires_at}}\n"
+            "Deadline: {{deadline}}\n\n"
+            "Instructions: {{instructions}}\n\n"
             "{{custom_message}}\n\n"
-            "Open coding round: {{action_url}}"
+            "Camera, Microphone & Location Requirements: {{proctoring_requirements}}\n"
+            "Privacy, Recording & Retention Notice: Before starting, you will review a privacy notice and give explicit consent for camera, microphone, and GPS/location verification. Recordings are retained per policy (default 30 days) and reviewed strictly by authorized human hiring reviewers — never used for automated rejection.\n\n"
+            "Open coding round: {{action_url}}\n\n"
+            "For accessibility or device accommodations, contact: {{contact_email}}"
         ),
         "available_variables": ALLOWED_TEMPLATE_VARIABLES,
         "default_values": {
             "role_title": "Full Stack Developer Intern",
             "company_name": "Between",
+            "assessment_name": "Technical / Coding Assessment",
+            "round_name": "Coding Round",
             "location": "Remote",
             "stipend": "₹10,000/month",
             "duration_minutes": "60",
-            "deadline": "Within 72 hours of receiving this email",
+            "token_expires_at": "",
+            "deadline": "Before your invitation link expires",
+            "instructions": "Write clean, working solutions using the built-in editor. Your work autosaves regularly.",
+            "proctoring_requirements": "Active camera, microphone, and required GPS/location verification are needed during this assessment.",
             "action_label": "Start Coding Assessment",
-            "custom_message": "Write clean, working solutions using the built-in editor. Your work autosaves regularly.",
+            "custom_message": "Please complete the coding round using your personal link below in a quiet environment.",
             "contact_email": "support@between.indevs.in",
         },
     },
@@ -182,29 +223,49 @@ DEFAULT_EMAIL_TEMPLATES: List[Dict[str, object]] = [
             "<p>Hi <strong>{{candidate_name}}</strong>,</p>"
             "<p>Congratulations on advancing! You are invited to complete the <strong>AI Interview</strong> round for the <strong>{{role_title}}</strong> role at <strong>{{company_name}}</strong>.</p>"
             "<div style=\"background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin:18px 0;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Assessment / Round:</strong> {{assessment_name}} ({{round_name}})</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Location:</strong> {{location}}</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Duration:</strong> {{duration_minutes}} minutes</p>"
+            "<p style=\"margin:0 0 6px;\"><strong>Invitation Expires:</strong> {{token_expires_at}}</p>"
             "<p style=\"margin:0;\"><strong>Deadline:</strong> {{deadline}}</p>"
             "</div>"
+            "<p><strong>Instructions:</strong> {{instructions}}</p>"
             "<p>{{custom_message}}</p>"
+            "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:14px;margin:16px 0;font-size:13px;color:#1e3a8a;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Camera, Microphone &amp; Location Requirements:</strong> {{proctoring_requirements}}</p>"
+            "<p style=\"margin:0;\"><strong>Privacy, Recording &amp; Retention Notice:</strong> Before starting, you will review a privacy notice and provide explicit consent for camera, microphone, and GPS/location verification. Recordings and transcripts are retained for the policy period (default 30 days) and reviewed strictly by authorized human hiring reviewers — never used for automated rejection. For accessibility or device accommodations, contact {{contact_email}} before starting.</p>"
+            "</div>"
         ),
         "body_text_template": (
             "Hi {{candidate_name}},\n\n"
             "You are invited to complete the AI Interview round for {{role_title}} at {{company_name}}.\n"
-            "Duration: {{duration_minutes}} minutes | Deadline: {{deadline}}\n\n"
+            "Assessment / Round: {{assessment_name}} ({{round_name}})\n"
+            "Location: {{location}}\n"
+            "Duration: {{duration_minutes}} minutes\n"
+            "Invitation Expires: {{token_expires_at}}\n"
+            "Deadline: {{deadline}}\n\n"
+            "Instructions: {{instructions}}\n\n"
             "{{custom_message}}\n\n"
-            "Join AI Interview: {{action_url}}"
+            "Camera, Microphone & Location Requirements: {{proctoring_requirements}}\n"
+            "Privacy, Recording & Retention Notice: Before starting, you will review a privacy notice and give explicit consent for camera, microphone, and GPS/location verification. Recordings and transcripts are retained per policy (default 30 days) and reviewed strictly by authorized human hiring reviewers — never used for automated rejection.\n\n"
+            "Join AI Interview: {{action_url}}\n\n"
+            "For accessibility or device accommodations, contact: {{contact_email}}"
         ),
         "available_variables": ALLOWED_TEMPLATE_VARIABLES,
         "default_values": {
             "role_title": "Full Stack Developer Intern",
             "company_name": "Between",
+            "assessment_name": "AI Interview",
+            "round_name": "AI Interview Round",
             "location": "Remote",
             "stipend": "₹10,000/month",
             "duration_minutes": "25",
-            "deadline": "Within 72 hours of receiving this email",
+            "token_expires_at": "",
+            "deadline": "Before your invitation link expires",
+            "instructions": "Ensure your microphone and camera are ready in a quiet, well-lit room before starting.",
+            "proctoring_requirements": "Active camera, microphone, and required GPS/location verification are needed during this AI interview.",
             "action_label": "Start AI Interview",
-            "custom_message": "Ensure your microphone and camera are ready in a quiet, well-lit room.",
+            "custom_message": "Speak clearly and take a moment to structure each answer.",
             "contact_email": "support@between.indevs.in",
         },
     },
@@ -217,30 +278,52 @@ DEFAULT_EMAIL_TEMPLATES: List[Dict[str, object]] = [
             "<p>Hi <strong>{{candidate_name}}</strong>,</p>"
             "<p>We are excited to invite you to a <strong>Human Interview</strong> with the {{company_name}} team for the <strong>{{role_title}}</strong> role.</p>"
             "<div style=\"background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin:18px 0;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Assessment / Round:</strong> {{assessment_name}} ({{round_name}})</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Date &amp; Time:</strong> {{interview_datetime}}</p>"
+            "<p style=\"margin:0 0 6px;\"><strong>Duration:</strong> {{duration_minutes}} minutes</p>"
+            "<p style=\"margin:0 0 6px;\"><strong>Expires / Confirm By:</strong> {{token_expires_at}} {{deadline}}</p>"
             "<p style=\"margin:0 0 6px;\"><strong>Location:</strong> {{location}}</p>"
             "<p style=\"margin:0;\"><strong>Meeting Link:</strong> <a href=\"{{meeting_url}}\" style=\"color:#2563eb;\">{{meeting_url}}</a></p>"
             "</div>"
+            "<p><strong>Instructions:</strong> {{instructions}}</p>"
             "<p>{{custom_message}}</p>"
+            "<div style=\"background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin:16px 0;font-size:13px;color:#334155;\">"
+            "<p style=\"margin:0 0 6px;\"><strong>Camera, Microphone &amp; Location Requirements:</strong> {{proctoring_requirements}}</p>"
+            "<p style=\"margin:0;\"><strong>Privacy, Recording &amp; Retention Notice:</strong> Any interview notes or recordings (if separately consented to) are retained per company hiring policy (default 30 days) and accessible only to authorized human reviewers on the hiring panel. For rescheduling or accessibility accommodations, contact {{contact_email}}.</p>"
+            "</div>"
         ),
         "body_text_template": (
             "Hi {{candidate_name}},\n\n"
             "You are invited to a Human Interview for {{role_title}} at {{company_name}}.\n"
+            "Assessment / Round: {{assessment_name}} ({{round_name}})\n"
             "Date & Time: {{interview_datetime}}\n"
+            "Duration: {{duration_minutes}} minutes\n"
+            "Expires / Confirm By: {{token_expires_at}} {{deadline}}\n"
             "Location: {{location}}\n"
             "Meeting Link: {{meeting_url}}\n\n"
-            "{{custom_message}}"
+            "Instructions: {{instructions}}\n\n"
+            "{{custom_message}}\n\n"
+            "Camera, Microphone & Location Requirements: {{proctoring_requirements}}\n"
+            "Privacy, Recording & Retention Notice: Any interview notes or recordings (if separately consented to) are retained per company hiring policy (default 30 days) and accessible only to authorized human reviewers on the hiring panel.\n\n"
+            "For rescheduling or accessibility accommodations, contact: {{contact_email}}"
         ),
         "available_variables": ALLOWED_TEMPLATE_VARIABLES,
         "default_values": {
             "role_title": "Full Stack Developer Intern",
             "company_name": "Between",
+            "assessment_name": "Human Interview",
+            "round_name": "Panel / Hiring Manager Interview",
             "location": "Remote",
             "stipend": "₹10,000/month",
+            "duration_minutes": "45",
+            "token_expires_at": "",
+            "deadline": "Please confirm prior to the scheduled time",
+            "instructions": "Please join 5 minutes early and keep a brief overview of your recent projects handy.",
+            "proctoring_requirements": "Camera and microphone are needed for the live video call; continuous exam recording and GPS/location tracking are not used for human interviews.",
             "interview_datetime": "To be confirmed",
             "meeting_url": "https://meet.google.com/",
             "action_label": "Join Interview",
-            "custom_message": "Please join 5 minutes early and keep a brief overview of your recent projects handy.",
+            "custom_message": "We look forward to speaking with you.",
             "contact_email": "support@between.indevs.in",
         },
     },
@@ -752,14 +835,23 @@ def _validate_and_resolve_links(
     return candidate_obj, session_obj, round_obj, attempt_obj
 
 
+def _contains_token_url(text: str) -> bool:
+    """Detect query tokens or test-entry URLs that must never be shared across recipients."""
+    if not text:
+        return False
+    return bool(_SHARED_TOKEN_URL_RE.search(str(text)))
+
+
 def _find_idempotent_log(
     *,
     recipient_email: str,
     idempotency_key: str,
 ) -> Optional[RecruitmentEmailLog]:
+    # Replay only non-failed outcomes so explicit retries after `failed` can proceed.
     return (
         RecruitmentEmailLog.objects.filter(
             is_test_send=False,
+            status__in=("sent", "test", "unknown"),
             recipient_email=recipient_email,
             metadata__idempotency_key=idempotency_key,
         )
@@ -807,22 +899,197 @@ def dispatch_recruitment_emails(
     round_id: Optional[str] = None,
     attempt_id: Optional[str] = None,
     idempotency_key: Optional[str] = None,
+    items: Optional[List[Dict[str, object]]] = None,
+    allow_missing_action_url: bool = False,
 ) -> Dict[str, object]:
     """
     Dispatch single or bulk recruitment emails with structured outcome reporting.
+    Supports:
+    - Backward-compatible `recipients` mode (shared template variables; strictly
+      blocks shared `?token=` or `/test/entry?` URLs when len(recipients) > 1).
+    - Per-recipient `items` mode where each entry supplies its own FK links,
+      `variables`, `cta_url`, `cta_label`, and `idempotency_key` so Candidate A's
+      token URL can never be dispatched to Candidate B.
     Uses email_service.send_email_with_metadata() (preserves Zoho CPaaS / Brevo rollback).
     """
-    candidate_obj, session_obj, round_obj, attempt_obj = _validate_and_resolve_links(
-        recipient_count=len(recipients),
-        candidate_id=candidate_id,
-        session_id=session_id,
-        round_id=round_id,
-        attempt_id=attempt_id,
-    )
-
     provider = (getattr(settings, "EMAIL_PROVIDER", "brevo") or "brevo").strip().lower()
     delivery_mode = get_delivery_mode()
-    clean_idem = _redact_secrets_only(idempotency_key or "")[:128] or None
+    clean_batch_idem = _redact_secrets_only(idempotency_key or "")[:128] or None
+    is_assessment_template = (
+        str(template_type or "").strip().lower() in ASSESSMENT_TEMPLATE_TYPES
+        or str(template_slug or "").strip().lower() in ASSESSMENT_TEMPLATE_TYPES
+    )
+    shared_cta_url = (cta_url or (base_variables or {}).get("action_url") or "").strip()
+
+    prepared_targets: List[Dict[str, object]] = []
+
+    if items is not None:
+        if not isinstance(items, list) or len(items) == 0:
+            raise RecruitmentEmailError("items must be a non-empty list.", 400, "invalid_items")
+
+        if len(items) > 1 and any(
+            _contains_token_url(val)
+            for val in (
+                shared_cta_url,
+                cta_url,
+                (base_variables or {}).get("action_url"),
+                (base_variables or {}).get("meeting_url"),
+                subject_template,
+                body_html_template,
+                body_text_template,
+            )
+        ):
+            raise RecruitmentEmailError(
+                "Shared template text or CTA URL must not contain a personal assessment token when sending to multiple recipients.",
+                400,
+                "shared_token_url_forbidden",
+            )
+
+        seen_emails = set()
+        seen_token_urls = set()
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
+                raise RecruitmentEmailError("Each item must be a JSON object.", 400, "invalid_item")
+
+            raw_email = str(raw_item.get("email") or "").strip().lower()
+            try:
+                validate_email(raw_email)
+            except ValidationError:
+                raise RecruitmentEmailError(
+                    f"Invalid recipient email in items: {raw_email[:120] or '(blank)'}",
+                    400,
+                    "invalid_email",
+                )
+            if raw_email in seen_emails:
+                raise RecruitmentEmailError(
+                    f"Duplicate recipient email in items: {raw_email}",
+                    400,
+                    "duplicate_recipient",
+                )
+            seen_emails.add(raw_email)
+
+            item_cand_obj, item_sess_obj, item_round_obj, item_att_obj = _validate_and_resolve_links(
+                recipient_count=1,
+                candidate_id=raw_item.get("candidate_id") or candidate_id,
+                session_id=raw_item.get("session_id") or session_id,
+                round_id=raw_item.get("round_id") or round_id,
+                attempt_id=raw_item.get("attempt_id") or attempt_id,
+            )
+
+            raw_item_vars = raw_item.get("variables")
+            item_vars = dict(raw_item_vars) if isinstance(raw_item_vars, dict) else {}
+            per_vars = dict(base_variables or {})
+            for k, v in item_vars.items():
+                if v is not None:
+                    per_vars[k] = v
+
+            display_name = (
+                str(raw_item.get("name") or "").strip()
+                or str(item_vars.get("candidate_name") or "").strip()
+                or (item_cand_obj.name if item_cand_obj is not None else "")
+                or raw_email.split("@")[0].replace(".", " ").replace("_", " ").title()
+            )[:120]
+            per_vars["candidate_name"] = display_name
+
+            if item_round_obj is not None:
+                if not str(per_vars.get("round_name") or "").strip():
+                    per_vars["round_name"] = item_round_obj.name or ""
+                if not str(per_vars.get("assessment_name") or "").strip():
+                    per_vars["assessment_name"] = item_round_obj.name or ""
+
+            item_cta_url = (
+                str(raw_item.get("cta_url") or "").strip()
+                or str(item_vars.get("action_url") or "").strip()
+                or shared_cta_url
+            )
+            if item_cta_url and not is_safe_url(item_cta_url):
+                raise RecruitmentEmailError(
+                    "Action URL / Meeting URL must start with http:// or https://",
+                    400,
+                    "invalid_cta_url",
+                )
+            if is_assessment_template and not allow_missing_action_url and not item_cta_url:
+                raise RecruitmentEmailError(
+                    "Each assessment invitation requires a non-empty action_url / cta_url.",
+                    400,
+                    "missing_action_url",
+                )
+            if len(items) > 1 and item_cta_url and _contains_token_url(item_cta_url):
+                if item_cta_url in seen_token_urls:
+                    raise RecruitmentEmailError(
+                        "Cannot send the same personal assessment token URL to multiple recipients.",
+                        400,
+                        "shared_token_url_forbidden",
+                    )
+                seen_token_urls.add(item_cta_url)
+
+            per_vars["action_url"] = item_cta_url
+            item_cta_label = raw_item.get("cta_label") or cta_label or per_vars.get("action_label")
+            item_idem = _redact_secrets_only(raw_item.get("idempotency_key") or "")[:128] or clean_batch_idem
+
+            prepared_targets.append({
+                "email": raw_email,
+                "name": display_name,
+                "candidate_obj": item_cand_obj,
+                "session_obj": item_sess_obj,
+                "round_obj": item_round_obj,
+                "attempt_obj": item_att_obj,
+                "per_vars": per_vars,
+                "cta_url": item_cta_url or None,
+                "cta_label": item_cta_label,
+                "idempotency_key": item_idem,
+            })
+    else:
+        if len(recipients) > 1 and any(
+            _contains_token_url(val)
+            for val in (
+                shared_cta_url,
+                cta_url,
+                (base_variables or {}).get("action_url"),
+                (base_variables or {}).get("meeting_url"),
+                subject_template,
+                body_html_template,
+                body_text_template,
+            )
+        ):
+            raise RecruitmentEmailError(
+                "Cannot send a shared URL containing a personal assessment token to multiple recipients. Use per-recipient items instead.",
+                400,
+                "shared_token_url_forbidden",
+            )
+
+        if is_assessment_template and not allow_missing_action_url and not shared_cta_url:
+            raise RecruitmentEmailError(
+                "Assessment emails (aptitude, coding, ai_interview) require a non-empty cta_url / action_url.",
+                400,
+                "missing_action_url",
+            )
+
+        candidate_obj, session_obj, round_obj, attempt_obj = _validate_and_resolve_links(
+            recipient_count=len(recipients),
+            candidate_id=candidate_id,
+            session_id=session_id,
+            round_id=round_id,
+            attempt_id=attempt_id,
+        )
+
+        for rec in recipients:
+            to_email = str(rec["email"]).strip().lower()
+            to_name = rec["name"]
+            per_vars = dict(base_variables or {})
+            per_vars["candidate_name"] = to_name
+            prepared_targets.append({
+                "email": to_email,
+                "name": to_name,
+                "candidate_obj": candidate_obj,
+                "session_obj": session_obj,
+                "round_obj": round_obj,
+                "attempt_obj": attempt_obj,
+                "per_vars": per_vars,
+                "cta_url": cta_url,
+                "cta_label": cta_label,
+                "idempotency_key": clean_batch_idem,
+            })
 
     sent_count = 0
     failed_count = 0
@@ -831,13 +1098,19 @@ def dispatch_recruitment_emails(
     replayed_count = 0
     results = []
 
-    for rec in recipients:
-        to_email = str(rec["email"]).strip().lower()
-        to_name = rec["name"]
-        per_vars = dict(base_variables or {})
-        per_vars["candidate_name"] = to_name
+    for target in prepared_targets:
+        to_email = target["email"]
+        to_name = target["name"]
+        candidate_obj = target["candidate_obj"]
+        session_obj = target["session_obj"]
+        round_obj = target["round_obj"]
+        attempt_obj = target["attempt_obj"]
+        per_vars = target["per_vars"]
+        target_cta_url = target["cta_url"]
+        target_cta_label = target["cta_label"]
+        clean_idem = target["idempotency_key"]
 
-        # 1. Idempotency replay protection (non-test sends)
+        # 1. Idempotency replay protection (non-test sends; sent/test/unknown only)
         if not is_test_send and clean_idem:
             existing_log = _find_idempotent_log(
                 recipient_email=to_email,
@@ -845,7 +1118,7 @@ def dispatch_recruitment_emails(
             )
             if existing_log is not None:
                 replayed_count += 1
-                if existing_log.status == "sent":
+                if existing_log.status in ("sent", "test"):
                     sent_count += 1
                 elif existing_log.status == "unknown":
                     unknown_count += 1
@@ -859,6 +1132,8 @@ def dispatch_recruitment_emails(
                     "provider_request_id": existing_log.provider_request_id or "",
                     "error": existing_log.error_summary or "",
                     "idempotent_replay": True,
+                    "candidate_id": str(candidate_obj.id) if candidate_obj else None,
+                    "attempt_id": str(attempt_obj.id) if attempt_obj else None,
                 })
                 continue
 
@@ -869,8 +1144,8 @@ def dispatch_recruitment_emails(
                 body_text_template=body_text_template,
                 variables=per_vars,
                 badge_text=badge_text,
-                cta_label=cta_label,
-                cta_url=cta_url,
+                cta_label=target_cta_label,
+                cta_url=target_cta_url,
                 is_test=is_test_send,
             )
         except Exception as exc:
@@ -892,7 +1167,7 @@ def dispatch_recruitment_emails(
                 attempt=attempt_obj,
                 template_type=template_type,
                 template_slug=template_slug,
-                subject=subject_template[:255],
+                subject=redact_tokens_in_text(subject_template)[:255],
                 rendered_html="",
                 status="failed",
                 provider=provider,
@@ -911,15 +1186,20 @@ def dispatch_recruitment_emails(
                 "status": "failed",
                 "provider_request_id": "",
                 "error": err_summary,
+                "candidate_id": str(candidate_obj.id) if candidate_obj else None,
+                "attempt_id": str(attempt_obj.id) if attempt_obj else None,
             })
             continue
+
+        redacted_subject = redact_tokens_in_text(rendered["subject"])[:255]
+        redacted_html = redact_tokens_in_text(rendered.get("html", ""))
 
         # 2. Prevent blind retry of unresolved "unknown" delivery (non-test sends)
         if not is_test_send:
             blocking_log = _find_blocking_unknown_log(
                 recipient_email=to_email,
                 template_slug=template_slug,
-                subject=rendered["subject"],
+                subject=redacted_subject,
                 candidate_obj=candidate_obj,
             )
             if blocking_log is not None:
@@ -942,6 +1222,8 @@ def dispatch_recruitment_emails(
                     "provider_request_id": blocking_log.provider_request_id or "",
                     "error": msg,
                     "blocked_by_log_id": str(blocking_log.id),
+                    "candidate_id": str(candidate_obj.id) if candidate_obj else None,
+                    "attempt_id": str(attempt_obj.id) if attempt_obj else None,
                 })
                 continue
 
@@ -1007,8 +1289,8 @@ def dispatch_recruitment_emails(
             attempt=attempt_obj,
             template_type=template_type,
             template_slug=template_slug,
-            subject=redact_tokens_in_text(rendered["subject"])[:255],
-            rendered_html=redact_tokens_in_text(rendered.get("html", "")),
+            subject=redacted_subject,
+            rendered_html=redacted_html,
             status=status,
             provider=actual_provider,
             provider_request_id=provider_request_id,
@@ -1047,6 +1329,8 @@ def dispatch_recruitment_emails(
             "status": status,
             "provider_request_id": provider_request_id,
             "error": err_summary,
+            "candidate_id": str(candidate_obj.id) if candidate_obj else None,
+            "attempt_id": str(attempt_obj.id) if attempt_obj else None,
         })
 
     return {

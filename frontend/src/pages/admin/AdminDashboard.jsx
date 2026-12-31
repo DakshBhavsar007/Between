@@ -26,7 +26,7 @@ import {
   Cpu
 } from 'lucide-react';
 import { useAdminAuthStore } from '../../stores/adminAuthStore';
-import { API_HOST } from '../../lib/api';
+import { API_HOST, adminProctoringAPI } from '../../lib/api';
 import AdminMailStudioTab from '../../components/admin/AdminMailStudioTab';
 import AdminPipelineTab from '../../components/admin/AdminPipelineTab';
 import AdminReviewsTab from '../../components/admin/AdminReviewsTab';
@@ -112,6 +112,7 @@ export default function AdminDashboard() {
   const [mailPrefill, setMailPrefill] = useState(null);
   const [proctoringFocus, setProctoringFocus] = useState(null);
   const [reviewsFocus, setReviewsFocus] = useState('');
+  const [recruitmentOverview, setRecruitmentOverview] = useState(null);
 
   const fetchDashboardData = async () => {
     setLoading(true);
@@ -182,6 +183,15 @@ export default function AdminDashboard() {
         const groqData = await groqRes.json();
         if (groqData.success) {
           setGroqKeys(groqData.data || []);
+        }
+      }
+
+      if (canViewRecruitment) {
+        try {
+          const ov = await adminProctoringAPI.getOverview(token);
+          if (ov) setRecruitmentOverview(ov);
+        } catch {
+          // Non-fatal: overview strip stays hidden if unavailable for role
         }
       }
     } catch (err) {
@@ -551,6 +561,30 @@ export default function AdminDashboard() {
           </div>
         </section>
 
+        {/* Recruitment & Proctoring Operations Overview */}
+        {canViewRecruitment && recruitmentOverview && (
+          <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            {[
+              ['Shortlisted', recruitmentOverview.shortlisted_candidates, 'pipeline', 'text-blue-600 dark:text-blue-400'],
+              ['Pending Invites', recruitmentOverview.pending_invitations, 'pipeline', 'text-indigo-600 dark:text-indigo-400'],
+              ['Started', recruitmentOverview.started_assessments, 'proctoring', 'text-amber-600 dark:text-amber-400'],
+              ['Completed', recruitmentOverview.completed_assessments, 'reviews', 'text-emerald-600 dark:text-emerald-400'],
+              ['Missing / Failed Rec', (recruitmentOverview.missing_recordings || 0) + (recruitmentOverview.failed_recordings || 0), 'proctoring', 'text-red-600 dark:text-red-400'],
+              ['Awaiting Review', recruitmentOverview.awaiting_review, 'proctoring', 'text-purple-600 dark:text-purple-400'],
+            ].map(([label, value, tab, cls]) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => setActiveTab(tab)}
+                className="text-left bg-white dark:bg-[#121217] border border-slate-200/80 dark:border-zinc-800/80 hover:border-blue-500/40 rounded-xl p-3.5 transition shadow-sm"
+              >
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">{label}</p>
+                <p className={`text-xl font-bold mt-1 ${cls}`}>{value ?? 0}</p>
+              </button>
+            ))}
+          </section>
+        )}
+
         {/* Tabs and Controls */}
         <section className="bg-white dark:bg-[#121217] border border-slate-200/80 dark:border-zinc-800/80 rounded-2xl p-6 shadow-sm dark:shadow-xl flex flex-col gap-6 transition-colors">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200/60 dark:border-zinc-800/60 pb-6">
@@ -693,12 +727,20 @@ export default function AdminDashboard() {
             <AdminReviewsTab
               adminToken={getAdminToken()}
               initialCandidateId={reviewsFocus}
+              onOpenProctoring={(attemptId, email) => {
+                setProctoringFocus({ attemptId: attemptId || '', q: email || '' });
+                setActiveTab('proctoring');
+              }}
             />
           ) : activeTab === 'proctoring' ? (
             <AdminProctoringTab
               adminToken={getAdminToken()}
               initialAttemptId={proctoringFocus?.attemptId || ''}
               initialSearch={proctoringFocus?.q || ''}
+              onOpenReviews={(candidateId) => {
+                setReviewsFocus(candidateId || '');
+                setActiveTab('reviews');
+              }}
             />
           ) : activeTab === 'recruitment-mail' ? (
             <AdminMailStudioTab

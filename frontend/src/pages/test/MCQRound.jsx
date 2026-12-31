@@ -59,7 +59,13 @@ export default function MCQRound() {
         setLoading(false);
       })
       .catch((err) => {
-        if (String(err?.message || "").toLowerCase().includes("proctoring")) {
+        const errCode = String(err?.data?.code || "").toLowerCase();
+        const errMsg = String(err?.message || "").toLowerCase();
+        if (
+          errCode === "proctoring_prerequisites_missing" ||
+          errCode === "proctoring_requirements_incomplete" ||
+          errMsg.includes("proctoring")
+        ) {
           navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
           return;
         }
@@ -86,23 +92,37 @@ export default function MCQRound() {
     setFlagged(next);
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (reason = "submitted") => {
     if (submitting) return;
     setSubmitting(true);
+    const submitReason = typeof reason === "string" ? reason : "submitted";
+    let recordingIncomplete = false;
+    let recordingWithdrawn = false;
 
     try {
-      const flushRes = await recorderRef.current?.flushAndStop("submitted");
-      if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
-        toast("Some recording chunks could not finish uploading. Submitting assessment.", { icon: "⚠️" });
+      const flushRes = await recorderRef.current?.flushAndStop(submitReason);
+      if (flushRes?.withdrawn) {
+        recordingWithdrawn = true;
+        toast("Consent was withdrawn; proctoring recording stopped.", { icon: "⚠️" });
+      } else if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
+        recordingIncomplete = true;
+        toast.error("Proctoring recording upload was incomplete or failed.");
       }
     } catch (flushErr) {
       console.error("Proctoring flush failed", flushErr);
-      toast("Recording flush was interrupted. Submitting assessment.", { icon: "⚠️" });
+      recordingIncomplete = true;
+      toast.error("Proctoring recording flush failed.");
     }
 
     try {
       await testAPI.submitMcq(answers);
-      toast.success("Submission received and pending human review.");
+      if (recordingWithdrawn) {
+        toast("Submission received. Proctoring recording stopped after consent withdrawal.", { icon: "⚠️" });
+      } else if (recordingIncomplete) {
+        toast("Submission received, but proctoring recording upload was incomplete.", { icon: "⚠️" });
+      } else {
+        toast.success("Submission received and pending human review.");
+      }
       if (context?.application_id) {
         navigate(`/jobs/applications?app_id=${encodeURIComponent(context.application_id)}`);
       } else {
@@ -149,7 +169,7 @@ export default function MCQRound() {
       jobTitle={context.job_title}
       companyName={context.company_name}
       siblingRounds={context.sibling_rounds}
-      onExpiry={handleSubmit}
+      onExpiry={() => handleSubmit("expired")}
       recorderRef={recorderRef}
       proctoringContext={context}
     >
@@ -229,7 +249,7 @@ export default function MCQRound() {
 
               {idx === totalQuestions - 1 ? (
                 <button
-                  onClick={handleSubmit}
+                  onClick={() => handleSubmit("submitted")}
                   disabled={submitting || (!allowBacktrack && !answers[q?.id])}
                   className="rounded-full bg-green-600 px-6 py-2 text-xs font-semibold text-white hover:bg-green-700 disabled:opacity-40 ml-auto"
                 >

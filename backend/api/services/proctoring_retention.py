@@ -33,6 +33,7 @@ from django.utils import timezone
 from api.models import (
     AdminAuditLog,
     ProctoringConsent,
+    ProctoringEvent,
     ProctoringLocationSample,
     ProctoringRecording,
     ProctoringRecordingChunk,
@@ -87,8 +88,7 @@ def purge_expired_proctoring_location_data(
 
     # 2. Consents belonging to expired recordings OR older than their disclosed retention_days
     consents_to_anonymize = []
-    candidate_consents = ProctoringConsent.objects.all()
-    for consent in candidate_consents:
+    for consent in ProctoringConsent.objects.all().iterator(chunk_size=200):
         if _is_consent_anonymized(consent):
             continue
         retention_days = _get_consent_retention_days(consent, default_days)
@@ -113,6 +113,20 @@ def purge_expired_proctoring_location_data(
         ProctoringRecordingChunk.objects.filter(chunk_filter).exclude(object_key="")
     )
 
+    # 5. ProctoringEvent rows on expired recordings that still contain snapshot_object_key
+    event_snapshot_filter = Q(
+        recording__deleted_at__isnull=False,
+        recording__deletion_reason="retention_expired",
+    )
+    if expired_recording_ids:
+        event_snapshot_filter |= Q(recording_id__in=expired_recording_ids)
+    if expired_attempt_ids:
+        event_snapshot_filter |= Q(attempt_id__in=expired_attempt_ids)
+    expired_event_snapshots_qs = ProctoringEvent.objects.filter(event_snapshot_filter).exclude(
+        snapshot_object_key=""
+    )
+    event_snapshots_cleared = expired_event_snapshots_qs.count()
+
     recordings_purged = len(expired_recordings)
     consents_anonymized = len(consents_to_anonymize)
     chunks_deleted = 0
@@ -126,6 +140,7 @@ def purge_expired_proctoring_location_data(
         or consents_anonymized > 0
         or location_samples_purged > 0
         or len(chunks_to_purge) > 0
+        or event_snapshots_cleared > 0
     ):
         # Delete external storage objects before opening the DB transaction so
         # slow/failing object-storage I/O never blocks or aborts DB anonymization.
@@ -148,7 +163,10 @@ def purge_expired_proctoring_location_data(
 
         with transaction.atomic():
             if location_samples_purged > 0:
-                expired_samples_qs.delete()
+                location_samples_purged = expired_samples_qs.delete()[0]
+
+            if event_snapshots_cleared > 0:
+                event_snapshots_cleared = expired_event_snapshots_qs.update(snapshot_object_key="")
 
             for chunk in chunks_to_purge:
                 if chunk.id in deleted_chunk_ids:
@@ -232,6 +250,7 @@ def purge_expired_proctoring_location_data(
                     "consents_anonymized": consents_anonymized,
                     "location_samples_purged": location_samples_purged,
                     "chunks_deleted": chunks_deleted,
+                    "event_snapshots_cleared": event_snapshots_cleared,
                     "storage_delete_errors": storage_delete_errors,
                     "dry_run": False,
                 },
@@ -246,17 +265,19 @@ def purge_expired_proctoring_location_data(
         "consents_anonymized": consents_anonymized,
         "location_samples_purged": location_samples_purged,
         "chunks_deleted": chunks_deleted,
+        "event_snapshots_cleared": event_snapshots_cleared,
         "storage_delete_errors": storage_delete_errors,
     }
     logger.info(
         "Proctoring retention cleanup finished "
         "(dry_run=%s, recordings_purged=%d, consents_anonymized=%d, "
-        "location_samples_purged=%d, chunks_deleted=%d, storage_delete_errors=%d)",
+        "location_samples_purged=%d, chunks_deleted=%d, event_snapshots_cleared=%d, storage_delete_errors=%d)",
         dry_run,
         recordings_purged,
         consents_anonymized,
         location_samples_purged,
         chunks_deleted,
+        event_snapshots_cleared,
         storage_delete_errors,
     )
     return summary

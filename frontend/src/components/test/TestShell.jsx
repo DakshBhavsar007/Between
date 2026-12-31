@@ -16,7 +16,9 @@ export function TestShell({
   siblingRounds = [],
   onExpiry,
   recorderRef = null,
-  proctoringContext = null
+  proctoringContext = null,
+  onRecorderStateChange = null,
+  onConsentWithdrawn = null
 }) {
   const navigate = useNavigate();
 
@@ -129,7 +131,12 @@ export function TestShell({
       </main>
 
       {/* Float Proctoring Camera */}
-      <ProctoringCamera recorderRef={recorderRef} proctoringContext={proctoringContext} />
+      <ProctoringCamera
+        recorderRef={recorderRef}
+        proctoringContext={proctoringContext}
+        onRecorderStateChange={onRecorderStateChange}
+        onConsentWithdrawn={onConsentWithdrawn}
+      />
     </div>
   );
 }

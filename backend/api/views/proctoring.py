@@ -24,13 +24,14 @@ from api.models import (
     ProctoringRecording,
 )
 from api.services.proctoring_prerequisites import (
+    check_attempt_deadline,
     evaluate_proctoring_prerequisites,
     get_round_policy_snapshot,
     validate_location_payload,
 )
 from api.services.proctoring_session_service import (
     CLIENT_EVENT_TYPES,
-    DEADLINE_GRACE_SECONDS,
+    FLUSH_GRACE_SECONDS,
     ProctoringServiceError,
     TERMINAL_SESSION_STATES,
     _record_event_with_replay,
@@ -74,6 +75,28 @@ def _service_error_response(exc: ProctoringServiceError) -> JsonResponse:
             "error": exc.message,
         },
         status=exc.status_code,
+    )
+
+
+def _deadline_exceeded_response(message: str = "") -> JsonResponse:
+    return JsonResponse(
+        {
+            "success": False,
+            "data": {"code": "deadline_exceeded", "expired": True, "is_mock_test": False},
+            "error": message or "Assessment deadline has expired.",
+        },
+        status=403,
+    )
+
+
+def _consent_withdrawn_response() -> JsonResponse:
+    return JsonResponse(
+        {
+            "success": False,
+            "data": {"code": "consent_withdrawn", "is_mock_test": False},
+            "error": "Proctoring consent has been permanently withdrawn for this attempt.",
+        },
+        status=403,
     )
 
 
@@ -192,6 +215,14 @@ def record_proctoring_consent(request):
     if attempt.locked_at is not None or attempt.status in ("submitted", "completed", "evaluated"):
         return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
 
+    expired, exp_msg = check_attempt_deadline(attempt)
+    if expired:
+        return _deadline_exceeded_response(exp_msg)
+
+    existing_recording = ProctoringRecording.objects.filter(attempt=attempt).first()
+    if existing_recording is not None and existing_recording.session_state == "withdrawn":
+        return _consent_withdrawn_response()
+
     snapshot = get_round_policy_snapshot(attempt.round, candidate)
     prev = (
         ProctoringConsent.objects.filter(attempt=attempt, withdrawn_at__isnull=True)
@@ -234,7 +265,6 @@ def record_proctoring_consent(request):
     )
 
     try:
-        existing_recording = ProctoringRecording.objects.filter(attempt=attempt).first()
         record_event(
             attempt=attempt,
             recording=existing_recording,
@@ -275,6 +305,9 @@ def submit_proctoring_location(request):
     candidate = request.candidate
     if attempt.locked_at is not None or attempt.status in ("submitted", "completed", "evaluated"):
         return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
+    expired, exp_msg = check_attempt_deadline(attempt)
+    if expired:
+        return _deadline_exceeded_response(exp_msg)
     snapshot = get_round_policy_snapshot(attempt.round, candidate)
     mode = snapshot["location_mode"]
 
@@ -319,11 +352,6 @@ def submit_proctoring_location(request):
         )
 
     now = timezone.now()
-    if (
-        attempt.deadline_at is not None
-        and now > attempt.deadline_at + timedelta(seconds=DEADLINE_GRACE_SECONDS)
-    ):
-        return JsonResponse(error_response("This assessment attempt has expired."), status=409)
 
     if not _check_location_sample_rate_limit(attempt):
         return JsonResponse(
@@ -348,7 +376,7 @@ def submit_proctoring_location(request):
         if recording.deleted_at is not None:
             return JsonResponse(error_response("This recording session is no longer available."), status=409)
         if recording.session_state == "withdrawn":
-            return JsonResponse(error_response("Consent has been withdrawn for this attempt."), status=403)
+            return _consent_withdrawn_response()
         if recording.session_state in TERMINAL_SESSION_STATES:
             return JsonResponse(error_response("This proctoring session has already ended."), status=409)
 
@@ -424,13 +452,20 @@ def init_proctoring_session(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    attempt = request.attempt
+    if attempt.locked_at is not None or attempt.status in ("submitted", "completed", "evaluated"):
+        return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
+    expired, exp_msg = check_attempt_deadline(attempt)
+    if expired:
+        return _deadline_exceeded_response(exp_msg)
+
     data, err_resp = _read_json_body(request, MAX_SESSION_BODY_BYTES, allow_empty=True)
     if err_resp is not None:
         return err_resp
 
     try:
         result = init_session(
-            request.attempt,
+            attempt,
             request.candidate,
             browser_info=data.get("browser_info"),
         )
@@ -449,8 +484,29 @@ def start_proctoring_session(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    attempt = request.attempt
+    if attempt.locked_at is not None or attempt.status in ("submitted", "completed", "evaluated"):
+        return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
+    expired, exp_msg = check_attempt_deadline(attempt)
+    if expired:
+        return _deadline_exceeded_response(exp_msg)
+
+    data, err_resp = _read_json_body(request, MAX_SESSION_BODY_BYTES, allow_empty=True)
+    if err_resp is not None:
+        return err_resp
+
+    raw_video_active = data.get("video_active")
+    video_active = raw_video_active if isinstance(raw_video_active, bool) else None
+    raw_audio_active = data.get("audio_active")
+    audio_active = raw_audio_active if isinstance(raw_audio_active, bool) else None
+
     try:
-        result = start_session(request.attempt, request.candidate)
+        result = start_session(
+            attempt,
+            request.candidate,
+            video_active=video_active,
+            audio_active=audio_active,
+        )
         return JsonResponse(success_response(result), status=200)
     except ProctoringServiceError as exc:
         return _service_error_response(exc)
@@ -465,6 +521,24 @@ def upload_proctoring_chunk(request):
     """POST /api/v1/test/proctoring/chunks (multipart/form-data)."""
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
+
+    attempt = request.attempt
+    recording_state = (
+        ProctoringRecording.objects.filter(attempt=attempt)
+        .values_list("session_state", flat=True)
+        .first()
+    )
+    if recording_state == "withdrawn":
+        return _consent_withdrawn_response()
+    is_finalizing_flush = False
+    if recording_state == "finalizing":
+        lock_ref = attempt.submitted_at or attempt.locked_at
+        if lock_ref is not None and timezone.now() <= lock_ref + timedelta(seconds=FLUSH_GRACE_SECONDS):
+            is_finalizing_flush = True
+    if not is_finalizing_flush:
+        expired, exp_msg = check_attempt_deadline(attempt)
+        if expired:
+            return _deadline_exceeded_response(exp_msg)
 
     uploaded_file = request.FILES.get("file")
     if uploaded_file is None:
@@ -546,11 +620,18 @@ def submit_proctoring_location_sample(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    attempt = request.attempt
+    if attempt.locked_at is not None or attempt.status in ("submitted", "completed", "evaluated"):
+        return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
+    expired, exp_msg = check_attempt_deadline(attempt)
+    if expired:
+        return _deadline_exceeded_response(exp_msg)
+
     data, err_resp = _read_json_body(request, MAX_LOCATION_BODY_BYTES)
     if err_resp is not None:
         return err_resp
 
-    if not _check_location_sample_rate_limit(request.attempt):
+    if not _check_location_sample_rate_limit(attempt):
         return JsonResponse(
             {
                 "success": False,
@@ -563,7 +644,7 @@ def submit_proctoring_location_sample(request):
     try:
         idempotency_key = data.get("idempotency_key") or request.headers.get("Idempotency-Key")
         result = record_location_sample(
-            request.attempt,
+            attempt,
             request.candidate,
             data,
             idempotency_key=idempotency_key,
@@ -591,9 +672,9 @@ def record_proctoring_event(request):
     attempt = request.attempt
     if attempt.locked_at is not None or attempt.status in ("submitted", "completed", "evaluated"):
         return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
-    now = timezone.now()
-    if attempt.deadline_at is not None and now > attempt.deadline_at + timedelta(seconds=DEADLINE_GRACE_SECONDS):
-        return JsonResponse(error_response("This assessment attempt has expired."), status=409)
+    expired, exp_msg = check_attempt_deadline(attempt)
+    if expired:
+        return _deadline_exceeded_response(exp_msg)
 
     raw_event_type = str(data.get("event_type") or "").strip()
     if raw_event_type not in CLIENT_EVENT_TYPES:
@@ -621,7 +702,7 @@ def record_proctoring_event(request):
         if recording is not None and recording.deleted_at is not None:
             return JsonResponse(error_response("This recording session is no longer available."), status=409)
         if recording is not None and recording.session_state == "withdrawn":
-            return JsonResponse(error_response("Consent has been withdrawn for this attempt."), status=403)
+            return _consent_withdrawn_response()
         if recording is not None and recording.session_state in TERMINAL_SESSION_STATES:
             return JsonResponse(error_response("This proctoring session has already ended."), status=409)
         idempotency_key = data.get("idempotency_key") or request.headers.get("Idempotency-Key")
@@ -629,7 +710,6 @@ def record_proctoring_event(request):
             attempt=attempt,
             recording=recording,
             event_type=raw_event_type,
-            severity=data.get("severity", "info"),
             occurred_at=data.get("occurred_at"),
             duration_ms=data.get("duration_ms"),
             details=data.get("details"),
@@ -669,6 +749,10 @@ def complete_proctoring_session(request):
             reason=str(data.get("reason") or "submitted"),
             expected_video_chunks=data.get("expected_video_chunks"),
             expected_audio_chunks=data.get("expected_audio_chunks"),
+            had_interruptions=data.get("had_interruptions") is True,
+            recorder_unavailable=data.get("recorder_unavailable") is True,
+            failed_chunks_count=data.get("failed_chunks_count"),
+            pending_chunks_count=data.get("pending_chunks_count"),
         )
         return JsonResponse(success_response(result), status=200)
     except ProctoringServiceError as exc:

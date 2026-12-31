@@ -42,6 +42,7 @@ from api.decorators import require_admin_role
 from api.models import (
     AdminAuditLog,
     ApplicantRoundAttempt,
+    Candidate,
     ProctoringConsent,
     ProctoringEvent,
     ProctoringLocationSample,
@@ -49,12 +50,22 @@ from api.models import (
     ProctoringRecordingChunk,
     ProctoringReview,
 )
-from api.services.proctoring_session_service import compute_track_gaps
+from api.services.assessment_invitation_service import get_invitation_status
+from api.services.assessment_result_release_service import (
+    _is_coding_verified,
+    compute_release_state,
+    is_attempt_released_to_candidate,
+)
+from api.services.proctoring_session_service import (
+    compute_location_gaps,
+    compute_track_gaps,
+)
 from api.services.proctoring_storage import (
     StorageNotConfiguredError,
     StorageValidationError,
     create_signed_playback_url,
     get_proctoring_storage,
+    verify_chunk_sha256,
     verify_signed_evidence_token,
 )
 from models.schemas import error_response, success_response
@@ -73,6 +84,20 @@ MAX_REVIEW_NOTES_CHARS = 4000
 MAX_EVENT_NOTE_CHARS = 1000
 COORDINATE_ROUNDING_DECIMALS = 3
 STREAM_CHUNK_BYTES = 65536
+MAX_INTEGRITY_VERIFY_BYTES = 25 * 1024 * 1024
+
+SHORTLISTED_STAGES = (
+    "aptitude",
+    "coding",
+    "ai_interview",
+    "human_interview",
+    "final_selection",
+    "offer",
+)
+COMPLETED_ATTEMPT_STATUSES = ("submitted", "completed", "evaluated")
+STARTED_OR_COMPLETED_STATUSES = ("in_progress", "submitted", "completed", "evaluated")
+FAILED_RECORDING_STATUSES = ("failed", "incomplete", "corrupted")
+AWAITING_REVIEW_STATUSES = ("pending_review", "in_review")
 
 GPS_DISCLAIMER = (
     "Browser GPS availability and accuracy are not guaranteed and are not "
@@ -421,6 +446,46 @@ def _safe_compute_gaps(recording: Optional[ProctoringRecording]) -> dict:
     return {"video": _empty_track_gap(), "audio": _empty_track_gap()}
 
 
+def _safe_compute_location_gaps(samples: List[dict], interval_seconds: int) -> List[dict]:
+    try:
+        raw = compute_location_gaps(samples, interval_seconds=interval_seconds)
+        if isinstance(raw, list):
+            return raw
+    except Exception as exc:
+        logger.warning("compute_location_gaps failed (%s)", type(exc).__name__)
+    return []
+
+
+def _parse_bool_flag(raw_value: Optional[str]) -> bool:
+    return str(raw_value or "").strip().lower() in ("true", "1", "yes")
+
+
+def _build_assessment_summary(attempt: ApplicantRoundAttempt) -> dict:
+    """Section 10F read-only assessment summary strictly separate from proctoring review."""
+    rnd = attempt.round
+    rt = rnd.round_type if rnd else ""
+    coding_verified = bool(_is_coding_verified(attempt)) if rt == "coding" else None
+    score = None
+    if rt == "mcq":
+        score = attempt.mcq_score
+    elif rt == "coding":
+        score = attempt.coding_score if coding_verified else None
+    elif rt == "interview":
+        score = attempt.interview_score
+    elif rt == "human_interview":
+        score = attempt.human_interview_score
+    return {
+        "round_type": rt,
+        "completion_state": attempt.status,
+        "release_state": compute_release_state(attempt),
+        "result_released": bool(is_attempt_released_to_candidate(attempt)),
+        "score": score,
+        "coding_verified": coding_verified,
+        "passing_score": rnd.passing_score if rnd else None,
+        "separate_from_proctoring": True,
+    }
+
+
 def _extract_track_gap_summary(gaps_result: dict, media_kind: str) -> dict:
     if isinstance(gaps_result, dict) and media_kind in gaps_result:
         val = gaps_result[media_kind]
@@ -746,25 +811,89 @@ def _extract_safe_legacy_flags(attempt: ApplicantRoundAttempt) -> List[dict]:
 
 @csrf_exempt
 @require_admin_role(*ALLOWED_PROCTORING_ROLES)
+def get_recruitment_overview(request):
+    """GET /api/v1/admin/recruitment/proctoring/overview"""
+    if request.method != "GET":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+
+    now = timezone.now()
+    shortlisted_candidates = Candidate.objects.filter(
+        deleted_at__isnull=True,
+        pipeline_stage__in=SHORTLISTED_STAGES,
+    ).count()
+
+    active_attempts = ApplicantRoundAttempt.objects.filter(
+        candidate__deleted_at__isnull=True,
+        candidate__session_id=F("round__session_id"),
+    )
+    pending_invitations = active_attempts.filter(
+        status="pending",
+        token_revoked_at__isnull=True,
+        token_expires_at__gt=now,
+        locked_at__isnull=True,
+        started_at__isnull=True,
+    ).count()
+    started_assessments = active_attempts.filter(status="in_progress").count()
+    completed_assessments = active_attempts.filter(
+        status__in=COMPLETED_ATTEMPT_STATUSES
+    ).count()
+    missing_recordings = (
+        active_attempts.filter(
+            status__in=STARTED_OR_COMPLETED_STATUSES,
+            recording__isnull=True,
+        )
+        .exclude(round__round_type="human_interview")
+        .count()
+    )
+
+    active_recordings = ProctoringRecording.objects.filter(
+        attempt__candidate__deleted_at__isnull=True,
+        attempt__candidate__session_id=F("attempt__round__session_id"),
+    )
+    failed_recordings = (
+        active_recordings.filter(
+            Q(recording_status__in=FAILED_RECORDING_STATUSES)
+            | Q(failed_chunks_count__gt=0)
+            | Q(chunks__upload_status="failed")
+        )
+        .distinct()
+        .count()
+    )
+    awaiting_review = active_recordings.filter(
+        review_status__in=AWAITING_REVIEW_STATUSES
+    ).count()
+
+    counts = {
+        "shortlisted_candidates": shortlisted_candidates,
+        "pending_invitations": pending_invitations,
+        "started_assessments": started_assessments,
+        "completed_assessments": completed_assessments,
+        "missing_recordings": missing_recordings,
+        "failed_recordings": failed_recordings,
+        "awaiting_review": awaiting_review,
+    }
+    _audit(
+        request,
+        action="view_recruitment_overview",
+        target_type="proctoring_overview",
+        target_id="",
+        details=counts,
+    )
+    return JsonResponse(
+        success_response({
+            **counts,
+            "storage_status": _safe_storage_status(),
+            "admin_role": _normalized_admin_role(request),
+        })
+    )
+
+
+@csrf_exempt
+@require_admin_role(*ALLOWED_PROCTORING_ROLES)
 def list_proctoring_sessions(request):
     """GET /api/v1/admin/recruitment/proctoring/sessions"""
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
-
-    qs = (
-        ProctoringRecording.objects.select_related(
-            "attempt",
-            "attempt__candidate",
-            "attempt__round",
-            "attempt__round__session",
-        )
-        .filter(
-            attempt__candidate__deleted_at__isnull=True,
-            attempt__candidate__session_id=F("attempt__round__session_id"),
-        )
-        .annotate(event_count=Count("attempt__proctoring_events", distinct=True))
-        .order_by("-created_at", "-id")
-    )
 
     session_id = (request.GET.get("session_id") or "").strip()
     if session_id:
@@ -772,7 +901,6 @@ def list_proctoring_sessions(request):
             session_id = _validate_uuid(session_id, "session_id")
         except ValueError as exc:
             return JsonResponse(error_response(str(exc)), status=400)
-        qs = qs.filter(attempt__round__session_id=session_id)
 
     candidate_id = (request.GET.get("candidate_id") or "").strip()
     if candidate_id:
@@ -780,34 +908,30 @@ def list_proctoring_sessions(request):
             candidate_id = _validate_uuid(candidate_id, "candidate_id")
         except ValueError as exc:
             return JsonResponse(error_response(str(exc)), status=400)
-        qs = qs.filter(attempt__candidate_id=candidate_id)
-
-    review_status = (request.GET.get("review_status") or "").strip().lower()
-    if review_status:
-        if review_status not in VALID_REVIEW_STATUSES:
-            return JsonResponse(error_response("Invalid review_status filter."), status=400)
-        qs = qs.filter(review_status=review_status)
-
-    recording_status = (request.GET.get("recording_status") or "").strip().lower()
-    if recording_status:
-        if recording_status not in VALID_RECORDING_STATUSES:
-            return JsonResponse(error_response("Invalid recording_status filter."), status=400)
-        qs = qs.filter(recording_status=recording_status)
-
-    session_state = (request.GET.get("session_state") or "").strip().lower()
-    if session_state:
-        if session_state not in VALID_SESSION_STATES:
-            return JsonResponse(error_response("Invalid session_state filter."), status=400)
-        qs = qs.filter(session_state=session_state)
 
     query = (request.GET.get("q") or "").strip()
-    if query:
-        qs = qs.filter(
-            Q(attempt__candidate__name__icontains=query)
-            | Q(attempt__candidate__email__icontains=query)
-            | Q(attempt__round__name__icontains=query)
-            | Q(attempt__round__session__job_title__icontains=query)
+    missing_only = _parse_bool_flag(request.GET.get("missing_only"))
+
+    missing_qs = (
+        ApplicantRoundAttempt.objects.select_related("candidate", "round", "round__session")
+        .filter(
+            candidate__deleted_at__isnull=True,
+            candidate__session_id=F("round__session_id"),
+            status__in=STARTED_OR_COMPLETED_STATUSES,
+            recording__isnull=True,
         )
+        .exclude(round__round_type="human_interview")
+        .annotate(
+            event_count=Count("proctoring_events", distinct=True),
+            live_location_samples_count=Count("proctoring_location_samples", distinct=True),
+        )
+        .order_by("-started_at", "-id")
+    )
+    if session_id:
+        missing_qs = missing_qs.filter(round__session_id=session_id)
+    if candidate_id:
+        missing_qs = missing_qs.filter(candidate_id=candidate_id)
+    missing_recordings_count = missing_qs.count()
 
     try:
         page = max(1, int(request.GET.get("page", 1)))
@@ -815,73 +939,189 @@ def list_proctoring_sessions(request):
     except ValueError:
         page, page_size = 1, 25
 
-    total = qs.count()
-    offset = (page - 1) * page_size
-    recordings = list(qs[offset : offset + page_size])
-
-    attempt_ids = [rec.attempt_id for rec in recordings]
-    latest_reviews: Dict[Any, ProctoringReview] = {}
-    if attempt_ids:
-        for rev in (
-            ProctoringReview.objects.filter(attempt_id__in=attempt_ids)
-            .order_by("attempt_id", "-created_at")
-        ):
-            if rev.attempt_id not in latest_reviews:
-                latest_reviews[rev.attempt_id] = rev
-
     items: List[dict] = []
-    for rec in recordings:
-        att = rec.attempt
-        cand = att.candidate
-        rnd = att.round
-        sess = rnd.session
-        is_deleted, is_expired = _is_recording_deleted_or_expired(rec)
-        items.append({
-            "attempt_id": str(att.id),
-            "recording_id": str(rec.id),
-            "candidate": {
-                "id": str(cand.id),
-                "name": cand.name or "",
-                "email": cand.email or "",
-            },
-            "session": {
-                "id": str(sess.id),
-                "name": sess.name,
-                "job_title": sess.job_title,
-            },
-            "round": {
-                "id": str(rnd.id),
-                "name": rnd.name,
-                "round_type": rnd.round_type,
-                "round_number": rnd.round_number,
-            },
-            "attempt_status": att.status,
-            "recording_status": rec.recording_status,
-            "session_state": rec.session_state,
-            "review_status": rec.review_status,
-            "video_chunks_uploaded": int(rec.video_chunks_uploaded or 0),
-            "audio_chunks_uploaded": int(rec.audio_chunks_uploaded or 0),
-            "uploaded_chunks": int(rec.uploaded_chunks or 0),
-            "expected_chunks": int(rec.expected_chunks or 0),
-            "failed_chunks_count": int(rec.failed_chunks_count or 0),
-            "gap_count": int(rec.gap_count or 0),
-            "total_size_bytes": int(rec.total_size_bytes or 0),
-            "duration_seconds": int(rec.duration_seconds or 0),
-            "location_mode": rec.location_mode,
-            "location_samples_count": 0 if (is_deleted or is_expired) else int(rec.location_samples_count or 0),
-            "location_verified": bool(rec.initial_lat is not None and rec.initial_lng is not None and not is_deleted and not is_expired),
-            "location_drift_m": None if (is_deleted or is_expired) else rec.location_drift_m,
-            "event_count": int(getattr(rec, "event_count", 0) or 0),
-            "latest_review": _serialize_review(latest_reviews.get(rec.attempt_id)),
-            "recording_started_at": rec.recording_started_at.isoformat() if rec.recording_started_at else None,
-            "recording_ended_at": rec.recording_ended_at.isoformat() if rec.recording_ended_at else None,
-            "last_heartbeat_at": rec.last_heartbeat_at.isoformat() if rec.last_heartbeat_at else None,
-            "finalized_at": rec.finalized_at.isoformat() if rec.finalized_at else None,
-            "retention_expires_at": rec.retention_expires_at.isoformat() if rec.retention_expires_at else None,
-            "is_deleted": is_deleted,
-            "retention_expired": is_expired,
-            "created_at": rec.created_at.isoformat() if rec.created_at else None,
-        })
+    if missing_only:
+        if query:
+            missing_qs = missing_qs.filter(
+                Q(candidate__name__icontains=query)
+                | Q(candidate__email__icontains=query)
+                | Q(round__name__icontains=query)
+                | Q(round__session__job_title__icontains=query)
+            )
+        total = missing_qs.count()
+        offset = (page - 1) * page_size
+        attempts = list(missing_qs[offset : offset + page_size])
+        for att in attempts:
+            cand = att.candidate
+            rnd = att.round
+            sess = rnd.session
+            items.append({
+                "attempt_id": str(att.id),
+                "recording_id": None,
+                "is_missing_recording": True,
+                "candidate": {
+                    "id": str(cand.id),
+                    "name": cand.name or "",
+                    "email": cand.email or "",
+                },
+                "session": {
+                    "id": str(sess.id),
+                    "name": sess.name,
+                    "job_title": sess.job_title,
+                },
+                "round": {
+                    "id": str(rnd.id),
+                    "name": rnd.name,
+                    "round_type": rnd.round_type,
+                    "round_number": rnd.round_number,
+                },
+                "attempt_status": att.status,
+                "invitation_status": get_invitation_status(att),
+                "recording_status": "missing",
+                "session_state": "not_started",
+                "review_status": "pending_review",
+                "video_chunks_uploaded": 0,
+                "audio_chunks_uploaded": 0,
+                "uploaded_chunks": 0,
+                "expected_chunks": 0,
+                "failed_chunks_count": 0,
+                "gap_count": 0,
+                "total_size_bytes": 0,
+                "duration_seconds": int(att.total_time_seconds or 0),
+                "location_mode": "",
+                "location_samples_count": int(getattr(att, "live_location_samples_count", 0) or 0),
+                "location_verified": False,
+                "location_drift_m": None,
+                "event_count": int(getattr(att, "event_count", 0) or 0),
+                "latest_review": None,
+                "recording_started_at": None,
+                "recording_ended_at": None,
+                "last_heartbeat_at": None,
+                "finalized_at": None,
+                "retention_expires_at": None,
+                "is_deleted": False,
+                "retention_expired": False,
+                "created_at": att.started_at.isoformat() if att.started_at else None,
+            })
+    else:
+        qs = (
+            ProctoringRecording.objects.select_related(
+                "attempt",
+                "attempt__candidate",
+                "attempt__round",
+                "attempt__round__session",
+            )
+            .filter(
+                attempt__candidate__deleted_at__isnull=True,
+                attempt__candidate__session_id=F("attempt__round__session_id"),
+            )
+            .annotate(
+                event_count=Count("attempt__proctoring_events", distinct=True),
+                live_location_samples_count=Count("attempt__proctoring_location_samples", distinct=True),
+            )
+            .order_by("-created_at", "-id")
+        )
+
+        if session_id:
+            qs = qs.filter(attempt__round__session_id=session_id)
+        if candidate_id:
+            qs = qs.filter(attempt__candidate_id=candidate_id)
+
+        review_status = (request.GET.get("review_status") or "").strip().lower()
+        if review_status:
+            if review_status not in VALID_REVIEW_STATUSES:
+                return JsonResponse(error_response("Invalid review_status filter."), status=400)
+            qs = qs.filter(review_status=review_status)
+
+        recording_status = (request.GET.get("recording_status") or "").strip().lower()
+        if recording_status:
+            if recording_status not in VALID_RECORDING_STATUSES:
+                return JsonResponse(error_response("Invalid recording_status filter."), status=400)
+            qs = qs.filter(recording_status=recording_status)
+
+        session_state = (request.GET.get("session_state") or "").strip().lower()
+        if session_state:
+            if session_state not in VALID_SESSION_STATES:
+                return JsonResponse(error_response("Invalid session_state filter."), status=400)
+            qs = qs.filter(session_state=session_state)
+
+        if query:
+            qs = qs.filter(
+                Q(attempt__candidate__name__icontains=query)
+                | Q(attempt__candidate__email__icontains=query)
+                | Q(attempt__round__name__icontains=query)
+                | Q(attempt__round__session__job_title__icontains=query)
+            )
+
+        total = qs.count()
+        offset = (page - 1) * page_size
+        recordings = list(qs[offset : offset + page_size])
+
+        attempt_ids = [rec.attempt_id for rec in recordings]
+        latest_reviews: Dict[Any, ProctoringReview] = {}
+        if attempt_ids:
+            for rev in (
+                ProctoringReview.objects.filter(attempt_id__in=attempt_ids)
+                .order_by("attempt_id", "-created_at")
+            ):
+                if rev.attempt_id not in latest_reviews:
+                    latest_reviews[rev.attempt_id] = rev
+
+        for rec in recordings:
+            att = rec.attempt
+            cand = att.candidate
+            rnd = att.round
+            sess = rnd.session
+            is_deleted, is_expired = _is_recording_deleted_or_expired(rec)
+            live_samples = int(getattr(rec, "live_location_samples_count", rec.location_samples_count) or 0)
+            items.append({
+                "attempt_id": str(att.id),
+                "recording_id": str(rec.id),
+                "is_missing_recording": False,
+                "candidate": {
+                    "id": str(cand.id),
+                    "name": cand.name or "",
+                    "email": cand.email or "",
+                },
+                "session": {
+                    "id": str(sess.id),
+                    "name": sess.name,
+                    "job_title": sess.job_title,
+                },
+                "round": {
+                    "id": str(rnd.id),
+                    "name": rnd.name,
+                    "round_type": rnd.round_type,
+                    "round_number": rnd.round_number,
+                },
+                "attempt_status": att.status,
+                "invitation_status": get_invitation_status(att),
+                "recording_status": rec.recording_status,
+                "session_state": rec.session_state,
+                "review_status": rec.review_status,
+                "video_chunks_uploaded": int(rec.video_chunks_uploaded or 0),
+                "audio_chunks_uploaded": int(rec.audio_chunks_uploaded or 0),
+                "uploaded_chunks": int(rec.uploaded_chunks or 0),
+                "expected_chunks": int(rec.expected_chunks or 0),
+                "failed_chunks_count": int(rec.failed_chunks_count or 0),
+                "gap_count": int(rec.gap_count or 0),
+                "total_size_bytes": int(rec.total_size_bytes or 0),
+                "duration_seconds": int(rec.duration_seconds or 0),
+                "location_mode": rec.location_mode,
+                "location_samples_count": 0 if (is_deleted or is_expired) else live_samples,
+                "location_verified": bool(rec.initial_lat is not None and rec.initial_lng is not None and not is_deleted and not is_expired),
+                "location_drift_m": None if (is_deleted or is_expired) else rec.location_drift_m,
+                "event_count": int(getattr(rec, "event_count", 0) or 0),
+                "latest_review": _serialize_review(latest_reviews.get(rec.attempt_id)),
+                "recording_started_at": rec.recording_started_at.isoformat() if rec.recording_started_at else None,
+                "recording_ended_at": rec.recording_ended_at.isoformat() if rec.recording_ended_at else None,
+                "last_heartbeat_at": rec.last_heartbeat_at.isoformat() if rec.last_heartbeat_at else None,
+                "finalized_at": rec.finalized_at.isoformat() if rec.finalized_at else None,
+                "retention_expires_at": rec.retention_expires_at.isoformat() if rec.retention_expires_at else None,
+                "is_deleted": is_deleted,
+                "retention_expired": is_expired,
+                "created_at": rec.created_at.isoformat() if rec.created_at else None,
+            })
 
     role = _normalized_admin_role(request)
     _audit(
@@ -894,6 +1134,7 @@ def list_proctoring_sessions(request):
             "total": total,
             "page": page,
             "has_search": bool(query),
+            "missing_only": missing_only,
         },
     )
     return JsonResponse(
@@ -902,6 +1143,7 @@ def list_proctoring_sessions(request):
             "total": total,
             "page": page,
             "page_size": page_size,
+            "missing_recordings_count": missing_recordings_count,
             "storage_status": _safe_storage_status(),
             "admin_role": role,
             "permissions": {
@@ -952,6 +1194,7 @@ def get_proctoring_session_detail(request, attempt_id):
     cand = attempt.candidate
     rnd = attempt.round
     sess = rnd.session
+    invitation_status = get_invitation_status(attempt)
 
     _audit(
         request,
@@ -969,6 +1212,7 @@ def get_proctoring_session_detail(request, attempt_id):
         success_response({
             "attempt_id": str(attempt.id),
             "recording_id": str(recording.id) if recording else None,
+            "invitation_status": invitation_status,
             "candidate": {
                 "id": str(cand.id),
                 "name": cand.name or "",
@@ -988,11 +1232,13 @@ def get_proctoring_session_detail(request, attempt_id):
             },
             "attempt": {
                 "status": attempt.status,
+                "invitation_status": invitation_status,
                 "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
                 "submitted_at": attempt.submitted_at.isoformat() if attempt.submitted_at else None,
                 "locked_at": attempt.locked_at.isoformat() if attempt.locked_at else None,
                 "total_time_seconds": attempt.total_time_seconds,
             },
+            "assessment_summary": _build_assessment_summary(attempt),
             "consent_snapshot": {
                 "latest": _serialize_consent(latest_consent) if latest_consent else None,
                 "history": [_serialize_consent(c) for c in consents],
@@ -1006,6 +1252,7 @@ def get_proctoring_session_detail(request, attempt_id):
                 "mime_type": recording.mime_type if recording else "",
                 "video_codec": recording.video_codec if recording else "",
                 "audio_codec": recording.audio_codec if recording else "",
+                "sha256_manifest": recording.sha256_manifest if recording else "",
                 "expected_chunks": int(recording.expected_chunks or 0) if recording else 0,
                 "uploaded_chunks": int(recording.uploaded_chunks or 0) if recording else 0,
                 "failed_chunks_count": int(recording.failed_chunks_count or 0) if recording else 0,
@@ -1229,6 +1476,9 @@ def get_location_evidence(request, attempt_id):
         else (latest_consent.location_mode if latest_consent else "required_gps")
     )
 
+    gps_interval_seconds = int(recording.gps_sampling_interval_seconds or 60) if recording else 60
+    location_gaps = [] if (is_deleted or is_expired) else _safe_compute_location_gaps(samples_data, gps_interval_seconds)
+
     # Audit log intentionally omits raw GPS coordinates.
     _audit(
         request,
@@ -1239,6 +1489,7 @@ def get_location_evidence(request, attempt_id):
             "attempt_id": aid,
             "location_mode": location_mode,
             "sample_count": len(samples_data),
+            "gap_count": len(location_gaps),
             "is_deleted": is_deleted,
             "retention_expired": is_expired,
         },
@@ -1260,10 +1511,12 @@ def get_location_evidence(request, attempt_id):
             "retention_expired": is_expired,
             "samples": samples_data,
             "sample_count": len(samples_data),
+            "gaps": location_gaps,
             "initial_summary": initial_summary,
             "latest_summary": latest_summary,
             "location_drift_m": None if (not recording or is_deleted or is_expired) else recording.location_drift_m,
-            "gps_sampling_interval_seconds": int(recording.gps_sampling_interval_seconds or 60) if recording else 60,
+            "gps_interval_seconds": gps_interval_seconds,
+            "gps_sampling_interval_seconds": gps_interval_seconds,
             "missing_or_unavailable_events": [_serialize_event(ev, strip_coords=True) for ev in loc_events],
             "disclaimer": GPS_DISCLAIMER,
         })
@@ -1514,6 +1767,83 @@ def stream_proctoring_evidence(request, chunk_id):
     }
     ext = ext_map.get(content_type, "webm")
     safe_filename = f"{chunk.media_kind}_{chunk.chunk_index}.{ext}"
+
+    is_full_chunk_response = (status_code == 200) or (
+        status_code == 206 and start == 0 and total_size > 0 and end == total_size - 1
+    )
+    expected_sha256 = (chunk.sha256_checksum or "").strip()
+    if is_full_chunk_response and expected_sha256 and total_size <= MAX_INTEGRITY_VERIFY_BYTES:
+        if isinstance(body, (bytes, bytearray)):
+            buffered = bytes(body)
+            over_cap = len(buffered) > MAX_INTEGRITY_VERIFY_BYTES
+        else:
+            parts: List[bytes] = []
+            read_total = 0
+            over_cap = False
+            try:
+                for piece in body:
+                    if not piece:
+                        continue
+                    read_total += len(piece)
+                    if read_total > MAX_INTEGRITY_VERIFY_BYTES:
+                        over_cap = True
+                        break
+                    parts.append(piece)
+            finally:
+                close_iter = getattr(body, "close", None)
+                if callable(close_iter):
+                    try:
+                        close_iter()
+                    except Exception:
+                        pass
+            buffered = b"".join(parts) if not over_cap else b""
+
+        if over_cap:
+            logger.warning("Proctoring chunk exceeded integrity verify cap (chunk_id=%s)", norm_chunk_id)
+            err_resp = JsonResponse(
+                {
+                    "success": False,
+                    "data": {"code": "chunk_corrupted"},
+                    "error": "Evidence chunk failed integrity verification.",
+                },
+                status=422,
+            )
+            err_resp["X-Content-Type-Options"] = "nosniff"
+            err_resp["Cache-Control"] = "private, no-store"
+            err_resp["Referrer-Policy"] = "no-referrer"
+            return err_resp
+
+        if not verify_chunk_sha256(buffered, expected_sha256):
+            logger.warning("Proctoring chunk failed SHA-256 verification (chunk_id=%s)", norm_chunk_id)
+            _audit(
+                request,
+                action="stream_proctoring_evidence_corrupted",
+                target_type="proctoring_chunk",
+                target_id=norm_chunk_id,
+                details={
+                    "attempt_id": str(recording.attempt_id),
+                    "recording_id": str(recording.id),
+                    "media_kind": chunk.media_kind,
+                    "chunk_index": chunk.chunk_index,
+                    "status_code": 422,
+                    "auth_mode": "signed_url" if using_signed_url else "bearer_jwt",
+                },
+                actor_email=audit_email,
+                actor_role=audit_role,
+            )
+            err_resp = JsonResponse(
+                {
+                    "success": False,
+                    "data": {"code": "chunk_corrupted"},
+                    "error": "Evidence chunk failed integrity verification.",
+                },
+                status=422,
+            )
+            err_resp["X-Content-Type-Options"] = "nosniff"
+            err_resp["Cache-Control"] = "private, no-store"
+            err_resp["Referrer-Policy"] = "no-referrer"
+            return err_resp
+        body = buffered
 
     if isinstance(body, (bytes, bytearray)):
         resp = HttpResponse(bytes(body), status=status_code, content_type=content_type)

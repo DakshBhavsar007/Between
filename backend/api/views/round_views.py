@@ -1148,6 +1148,7 @@ def submit_mcq(request):
 
     # Phase 3C.4: Neutral in-app notification on fresh submission only (zero score/summary).
     _emit_assessment_submitted_notification(attempt)
+    _auto_finalize_proctoring_on_submit(attempt)
 
     # R1: Notify recruiter only (never send unreleased score email to candidate)
     try:
@@ -1438,18 +1439,31 @@ def submit_coding(request):
     clean_idem = (str(idempotency_key).strip()[:128] if idempotency_key else "") or None
 
     # Phase 3A / 3D / 3G coding integrity safeguard: never trust client pass/score flags.
+    if len(submissions) > 50:
+        return JsonResponse(error_response("Too many coding submissions (max 50)."), status=400)
+    allowed_slugs = {
+        str(p.get("slug") if isinstance(p, dict) else p).strip()
+        for p in (attempt.round.coding_problems or [])
+        if p
+    }
     sanitized_submissions = []
     client_reported_passed = 0
     for sub in submissions:
         if not isinstance(sub, dict):
             continue
+        sub_slug = str(sub.get("slug") or "").strip()[:120]
+        if allowed_slugs and sub_slug not in allowed_slugs:
+            return JsonResponse(error_response(f"Unknown coding problem slug '{sub_slug}' for this round."), status=400)
+        sub_code = str(sub.get("code") or "")
+        if len(sub_code) > 100_000:
+            return JsonResponse(error_response("Submitted code exceeds maximum allowed length (100,000 characters)."), status=400)
         reported = bool(sub.get("all_passed", False))
         if reported:
             client_reported_passed += 1
         sanitized_submissions.append({
-            "slug": str(sub.get("slug") or "")[:120],
+            "slug": sub_slug,
             "language": str(sub.get("language") or "")[:32],
-            "code": str(sub.get("code") or ""),
+            "code": sub_code,
             "client_reported_all_passed": reported,
             "verified": False,
             "verification_status": "pending_verification",
@@ -1506,6 +1520,7 @@ def submit_coding(request):
 
     # Phase 3C.4: Neutral in-app notification on fresh submission only (zero score/summary).
     _emit_assessment_submitted_notification(attempt)
+    _auto_finalize_proctoring_on_submit(attempt)
 
     # R1: Notify recruiter that candidate submitted coding round (no authoritative score yet)
     try:
@@ -1642,8 +1657,8 @@ def submit_interview_answer(request):
 
     if not isinstance(answer_text, str):
         answer_text = ""
-    if not isinstance(audio_path, str):
-        audio_path = ""
+    # Never trust client-supplied server filesystem/storage paths for interview audio.
+    audio_path = ""
 
     questions = sr.interview_questions or []
     if q_idx < 0 or q_idx >= len(questions):
@@ -1654,8 +1669,9 @@ def submit_interview_answer(request):
         if locked.locked_at is not None or locked.status in SUBMITTED_STATUSES or locked.submitted_at is not None:
             return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
         time_limit = int(getattr(locked.round, "time_limit_minutes", 0) or 0)
+        grace_secs = int(getattr(locked.round, "late_grace_seconds", 0) or 0)
         if locked.started_at is not None and time_limit > 0:
-            if timezone.now() > locked.started_at + timedelta(minutes=time_limit):
+            if timezone.now() > locked.started_at + timedelta(minutes=time_limit, seconds=max(0, grace_secs)):
                 return JsonResponse(
                     {"success": False, "data": {"code": "deadline_exceeded", "expired": True}, "error": "Assessment time limit has expired."},
                     status=403,
@@ -1832,6 +1848,7 @@ def finalize_interview(request):
     }
 
     _emit_assessment_submitted_notification(attempt)
+    _auto_finalize_proctoring_on_submit(attempt)
 
     # R1: Notify recruiter that candidate submitted the interview round
     try:
@@ -1901,6 +1918,23 @@ def transcribe_audio(request):
         return JsonResponse(error_response("Audio transcription failed. Please try again later."), status=500)
 
 
+def _auto_finalize_proctoring_on_submit(attempt):
+    """Best-effort server-side proctoring finalization when candidate submits an attempt."""
+    try:
+        from api.models import ProctoringRecording
+        rec = ProctoringRecording.objects.filter(attempt=attempt).first()
+        if not rec or rec.session_state in ("completed", "incomplete", "terminated", "withdrawn"):
+            return
+        from api.services.proctoring_session_service import complete_session, record_event
+        try:
+            record_event(attempt, rec, event_type="session_finalized", details={"auto_finalized": True})
+        except Exception:
+            pass
+        complete_session(attempt, attempt.candidate, reason="submitted")
+    except Exception as exc:
+        logger.warning("Auto-finalize proctoring on submit skipped (%s)", type(exc).__name__)
+
+
 @csrf_exempt
 @require_test_token
 def save_proctoring_flag(request):
@@ -1926,6 +1960,9 @@ def save_proctoring_flag(request):
     if not isinstance(flag_type, str) or not flag_type.strip():
         return JsonResponse(error_response("type is required"), status=400)
     clean_flag_type = flag_type.strip()[:64]
+    import re as _re
+    if not _re.fullmatch(r"[a-zA-Z0-9_:-]{1,64}", clean_flag_type):
+        return JsonResponse(error_response("Invalid flag type format"), status=400)
 
     clean_screenshot = None
     if screenshot is not None and screenshot != "":
@@ -1942,6 +1979,8 @@ def save_proctoring_flag(request):
         if locked.locked_at is not None or locked.status in SUBMITTED_STATUSES:
             return JsonResponse(error_response("This attempt has already been submitted and is locked."), status=409)
         flags = list(locked.proctoring_flags or [])
+        if len(flags) >= 200:
+            return JsonResponse(error_response("Maximum proctoring flag records reached for this attempt."), status=429)
         flags.append({
             "type": clean_flag_type,
             "timestamp": timezone.now().isoformat(),

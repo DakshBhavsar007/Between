@@ -403,9 +403,10 @@ def recruitment_mail_send_test(request):
             session_id=data.get("session_id"),
             round_id=data.get("round_id"),
             attempt_id=data.get("attempt_id"),
+            allow_missing_action_url=(data.get("allow_missing_action_url") is True),
         )
     except RecruitmentEmailError as exc:
-        return JsonResponse(error_response(exc.message), status=exc.status_code)
+        return JsonResponse({"success": False, "error": exc.message, "data": {"code": exc.code}}, status=exc.status_code)
 
     log_admin_action(
         request,
@@ -472,28 +473,49 @@ def recruitment_mail_send(request):
             status=429,
         )
 
-    parsed = parse_and_validate_recipients(data.get("recipients"))
-    valid_recipients = parsed["valid"]
-    if not valid_recipients:
-        return JsonResponse(
-            {
-                "success": False,
-                "error": "No valid recipients provided.",
-                "data": {
-                    "total_input": parsed["total_input"],
-                    "invalid_recipients": parsed["invalid"],
-                    "skipped_duplicates": parsed["skipped_duplicates"],
-                },
-            },
-            status=400,
-        )
-
     max_recipients = int(getattr(settings, "RECRUITMENT_BULK_MAX_RECIPIENTS", 50))
-    if len(valid_recipients) > max_recipients:
-        return JsonResponse(
-            error_response(f"Maximum {max_recipients} unique recipients allowed per batch (got {len(valid_recipients)})."),
-            status=400,
-        )
+    raw_items = data.get("items")
+    allow_missing_action_url = data.get("allow_missing_action_url") is True
+
+    if raw_items is not None:
+        if not isinstance(raw_items, list) or len(raw_items) == 0:
+            return JsonResponse(
+                error_response("items must be a non-empty list of per-recipient payloads."),
+                status=400,
+            )
+        if len(raw_items) > max_recipients:
+            return JsonResponse(
+                error_response(f"Maximum {max_recipients} unique recipients allowed per batch (got {len(raw_items)})."),
+                status=400,
+            )
+        parsed = {
+            "total_input": len(raw_items),
+            "valid": raw_items,
+            "skipped_duplicates": [],
+            "invalid": [],
+        }
+    else:
+        parsed = parse_and_validate_recipients(data.get("recipients"))
+        valid_recipients = parsed["valid"]
+        if not valid_recipients:
+            return JsonResponse(
+                {
+                    "success": False,
+                    "error": "No valid recipients provided.",
+                    "data": {
+                        "total_input": parsed["total_input"],
+                        "invalid_recipients": parsed["invalid"],
+                        "skipped_duplicates": parsed["skipped_duplicates"],
+                    },
+                },
+                status=400,
+            )
+
+        if len(valid_recipients) > max_recipients:
+            return JsonResponse(
+                error_response(f"Maximum {max_recipients} unique recipients allowed per batch (got {len(valid_recipients)})."),
+                status=400,
+            )
 
     resolved = _resolve_template_payload(data)
     variables = _merge_variables(resolved["default_values"], data.get("variables") or {})
@@ -503,7 +525,7 @@ def recruitment_mail_send(request):
 
     try:
         dispatch = dispatch_recruitment_emails(
-            recipients=valid_recipients,
+            recipients=[] if raw_items is not None else parsed["valid"],
             template_type=resolved["template_type"] if resolved["template_type"] in _VALID_TYPES else "custom",
             template_slug=resolved["slug"],
             subject_template=resolved["subject_template"],
@@ -520,13 +542,15 @@ def recruitment_mail_send(request):
             round_id=data.get("round_id"),
             attempt_id=data.get("attempt_id"),
             idempotency_key=data.get("idempotency_key"),
+            items=raw_items,
+            allow_missing_action_url=allow_missing_action_url,
         )
     except RecruitmentEmailError as exc:
-        return JsonResponse(error_response(exc.message), status=exc.status_code)
+        return JsonResponse({"success": False, "error": exc.message, "data": {"code": exc.code}}, status=exc.status_code)
 
     summary = {
         "total_input": parsed["total_input"],
-        "unique_count": len(valid_recipients),
+        "unique_count": len(parsed["valid"]),
         "sent_count": dispatch["sent_count"],
         "failed_count": dispatch["failed_count"],
         "unknown_count": dispatch["unknown_count"],
@@ -646,14 +670,15 @@ def recruitment_mail_history(request):
     if include_tests in {"false", "0", "no"}:
         qs = qs.filter(is_test_send=False)
 
-    candidate_id = (request.GET.get("candidate_id") or "").strip()
-    if candidate_id:
-        import uuid as _uuid
-        try:
-            candidate_id = str(_uuid.UUID(candidate_id))
-        except ValueError:
-            return JsonResponse(error_response("Invalid candidate_id UUID."), status=400)
-        qs = qs.filter(candidate_id=candidate_id)
+    import uuid as _uuid
+    for param_name in ("candidate_id", "session_id", "round_id", "attempt_id"):
+        raw_uuid = (request.GET.get(param_name) or "").strip()
+        if raw_uuid:
+            try:
+                norm_uuid = str(_uuid.UUID(raw_uuid))
+            except ValueError:
+                return JsonResponse(error_response(f"Invalid {param_name} UUID."), status=400)
+            qs = qs.filter(**{param_name: norm_uuid})
 
     recipient_email = (request.GET.get("recipient_email") or "").strip().lower()
     if recipient_email:

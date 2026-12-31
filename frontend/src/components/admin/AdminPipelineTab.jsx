@@ -14,10 +14,21 @@ import {
   AlertTriangle,
   GitMerge,
   X,
+  Mail,
+  KeyRound,
 } from 'lucide-react';
-import { adminPipelineAPI } from '../../lib/api';
+import { adminInvitationsAPI, adminPipelineAPI, adminSessionsAPI } from '../../lib/api';
 import AddCandidateModal from './AddCandidateModal';
 import CandidateDetailDrawer from './CandidateDetailDrawer';
+
+const SHORTLISTED_STAGES = [
+  'aptitude',
+  'coding',
+  'ai_interview',
+  'human_interview',
+  'final_selection',
+  'offer',
+];
 
 const STAGE_BADGE_CLASSES = {
   applied: 'bg-slate-100 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300',
@@ -63,11 +74,23 @@ export default function AdminPipelineTab({
   const [search, setSearch] = useState('');
   const [sessionId, setSessionId] = useState('');
   const [stageFilter, setStageFilter] = useState('');
+  const [shortlistedOnly, setShortlistedOnly] = useState(false);
   const [assignedFilter, setAssignedFilter] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [page, setPage] = useState(1);
   const pageSize = viewMode === 'kanban' ? 100 : 25;
+
+  // Multi-select state for bulk assessment invitations (strictly React memory)
+  const [selectedMap, setSelectedMap] = useState({});
+  const [showBulkInviteModal, setShowBulkInviteModal] = useState(false);
+  const [bulkRounds, setBulkRounds] = useState([]);
+  const [bulkRoundsLoading, setBulkRoundsLoading] = useState(false);
+  const [bulkRoundId, setBulkRoundId] = useState('');
+  const [bulkExpiryDays, setBulkExpiryDays] = useState(7);
+  const [bulkRotateExisting, setBulkRotateExisting] = useState(false);
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [bulkError, setBulkError] = useState('');
 
   // Modals / Drawers
   const [showAddModal, setShowAddModal] = useState(false);
@@ -119,19 +142,20 @@ export default function AdminPipelineTab({
     setLoading(true);
     setError('');
     try {
-      const res = await adminPipelineAPI.listCandidates(
-        {
-          q: search.trim(),
-          session_id: sessionId,
-          stage: stageFilter,
-          assigned_recruiter: assignedFilter,
-          date_from: dateFrom,
-          date_to: dateTo,
-          page,
-          page_size: pageSize,
-        },
-        adminToken
-      );
+      const queryParams = {
+        q: search.trim(),
+        session_id: sessionId,
+        stage: shortlistedOnly ? '' : stageFilter,
+        assigned_recruiter: assignedFilter,
+        date_from: dateFrom,
+        date_to: dateTo,
+        page,
+        page_size: pageSize,
+      };
+      if (shortlistedOnly) {
+        queryParams.stages = SHORTLISTED_STAGES.join(',');
+      }
+      const res = await adminPipelineAPI.listCandidates(queryParams, adminToken);
       setItems(res.items || []);
       setStageCounts(res.stage_counts || {});
       setTotal(res.total || 0);
@@ -146,7 +170,7 @@ export default function AdminPipelineTab({
     } finally {
       setLoading(false);
     }
-  }, [adminToken, search, sessionId, stageFilter, assignedFilter, dateFrom, dateTo, page, pageSize]);
+  }, [adminToken, search, sessionId, stageFilter, shortlistedOnly, assignedFilter, dateFrom, dateTo, page, pageSize]);
 
   useEffect(() => {
     loadMeta();
@@ -219,10 +243,138 @@ export default function AdminPipelineTab({
     setSearch('');
     setSessionId('');
     setStageFilter('');
+    setShortlistedOnly(false);
     setAssignedFilter('');
     setDateFrom('');
     setDateTo('');
     setPage(1);
+  };
+
+  const selectedCandidates = useMemo(() => Object.values(selectedMap), [selectedMap]);
+  const selectedSessionIds = useMemo(
+    () => Array.from(new Set(selectedCandidates.map((c) => c.session_id).filter(Boolean))),
+    [selectedCandidates]
+  );
+  const hasMultipleSessions = selectedSessionIds.length > 1;
+  const activeSelectionSessionId = selectedSessionIds.length === 1 ? selectedSessionIds[0] : '';
+  const activeSelectionSessionMeta = useMemo(
+    () => (meta?.sessions || []).find((s) => s.id === activeSelectionSessionId) || null,
+    [meta?.sessions, activeSelectionSessionId]
+  );
+  const shortlistedCount = useMemo(
+    () => SHORTLISTED_STAGES.reduce((acc, st) => acc + (stageCounts[st] ?? 0), 0),
+    [stageCounts]
+  );
+
+  const toggleSelectCandidate = (candidate) => {
+    if (!candidate?.id) return;
+    setSelectedMap((prev) => {
+      const next = { ...prev };
+      if (next[candidate.id]) {
+        delete next[candidate.id];
+      } else {
+        next[candidate.id] = candidate;
+      }
+      return next;
+    });
+  };
+
+  const allVisibleSelected = items.length > 0 && items.every((c) => Boolean(selectedMap[c.id]));
+  const toggleSelectAllVisible = () => {
+    setSelectedMap((prev) => {
+      const next = { ...prev };
+      if (allVisibleSelected) {
+        for (const c of items) delete next[c.id];
+      } else {
+        for (const c of items) next[c.id] = c;
+      }
+      return next;
+    });
+  };
+
+  const openBulkInviteModal = async () => {
+    if (selectedCandidates.length === 0) return;
+    if (hasMultipleSessions || !activeSelectionSessionId) {
+      toast.error('Select candidates from a single job/session to prepare assessment invites.');
+      return;
+    }
+    setBulkError('');
+    setBulkRoundId('');
+    setBulkExpiryDays(7);
+    setBulkRotateExisting(false);
+    setShowBulkInviteModal(true);
+    if (typeof adminSessionsAPI?.getRounds !== 'function') {
+      setBulkRounds([]);
+      setBulkError('Session rounds API is not configured.');
+      return;
+    }
+    setBulkRoundsLoading(true);
+    try {
+      const data = await adminSessionsAPI.getRounds(activeSelectionSessionId, adminToken);
+      const rounds = Array.isArray(data?.rounds) ? data.rounds : [];
+      setBulkRounds(rounds);
+      const firstAssessment = rounds.find((r) => r.round_type !== 'human_interview');
+      if (firstAssessment) setBulkRoundId(firstAssessment.id);
+    } catch (err) {
+      setBulkRounds([]);
+      setBulkError(err.message || 'Failed to load rounds for this session.');
+    } finally {
+      setBulkRoundsLoading(false);
+    }
+  };
+
+  const handleBulkInviteSubmit = async (e) => {
+    e.preventDefault();
+    setBulkError('');
+    if (!activeSelectionSessionId || !bulkRoundId) {
+      setBulkError('Select an assessment round before continuing.');
+      return;
+    }
+    const parsedDays = Number(bulkExpiryDays);
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 30) {
+      setBulkError('Expiry must be an integer between 1 and 30 days.');
+      return;
+    }
+    if (typeof adminInvitationsAPI?.bulkIssue !== 'function') {
+      setBulkError('Bulk invitation API (adminInvitationsAPI.bulkIssue) is not configured yet.');
+      return;
+    }
+    setBulkSubmitting(true);
+    try {
+      const res = await adminInvitationsAPI.bulkIssue(
+        {
+          session_id: activeSelectionSessionId,
+          round_id: bulkRoundId,
+          candidate_ids: selectedCandidates.map((c) => c.id),
+          expires_in_days: parsedDays,
+          rotate_existing: Boolean(bulkRotateExisting),
+        },
+        adminToken
+      );
+      const chosenRound = bulkRounds.find((r) => r.id === bulkRoundId) || null;
+      const handoff = {
+        mode: 'bulk_invites',
+        session: res?.session || activeSelectionSessionMeta || { id: activeSelectionSessionId },
+        round: res?.round || chosenRound || { id: bulkRoundId },
+        items: Array.isArray(res?.results) ? res.results : [],
+      };
+      setShowBulkInviteModal(false);
+      setSelectedMap({});
+      if (typeof onPrepareEmail === 'function') {
+        // Strictly in-memory handoff; never persisted to localStorage/sessionStorage.
+        onPrepareEmail(handoff);
+        toast.success(
+          `Prepared ${res?.issued_count ?? 0} new and ${res?.rotated_count ?? 0} rotated invite(s) in Mail Studio.`
+        );
+      } else {
+        toast.error('Mail Studio handoff callback (onPrepareEmail) is not connected.');
+      }
+      loadCandidates();
+    } catch (err) {
+      setBulkError(err.message || 'Failed to prepare bulk assessment invitations.');
+    } finally {
+      setBulkSubmitting(false);
+    }
   };
 
   const loadMergeCandidates = useCallback(async (sid) => {
@@ -424,7 +576,7 @@ export default function AdminPipelineTab({
         <select
           aria-label="Filter by stage"
           value={stageFilter}
-          onChange={(e) => { setStageFilter(e.target.value); setPage(1); }}
+          onChange={(e) => { setShortlistedOnly(false); setStageFilter(e.target.value); setPage(1); }}
           className="rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-slate-900 dark:text-zinc-100"
         >
           <option value="">All Stages</option>
@@ -474,17 +626,40 @@ export default function AdminPipelineTab({
         </div>
       </div>
 
-      {/* Outcome Counts Strip */}
+      {/* Quick & Outcome Counts Strip */}
       <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            const next = !shortlistedOnly;
+            setShortlistedOnly(next);
+            if (next) setStageFilter('');
+            setPage(1);
+          }}
+          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-2 ${
+            shortlistedOnly
+              ? 'border-indigo-500 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+              : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121217] text-slate-600 dark:text-zinc-300'
+          }`}
+        >
+          <span>Shortlisted</span>
+          <span className="px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-zinc-800 text-[10px] font-bold">
+            {shortlistedCount}
+          </span>
+        </button>
         {outcomeStages.map((out) => (
           <button
             key={out.id}
             type="button"
-            onClick={() => { setStageFilter(stageFilter === out.id ? '' : out.id); setPage(1); }}
+            onClick={() => {
+              setShortlistedOnly(false);
+              setStageFilter(stageFilter === out.id ? '' : out.id);
+              setPage(1);
+            }}
             onDragOver={(e) => { if (permissions.can_transition) e.preventDefault(); }}
             onDrop={() => handleDropOnStage(out.id)}
             className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-2 ${
-              stageFilter === out.id
+              !shortlistedOnly && stageFilter === out.id
                 ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
                 : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121217] text-slate-600 dark:text-zinc-300'
             }`}
@@ -571,12 +746,27 @@ export default function AdminPipelineTab({
                           role="button"
                           tabIndex={0}
                           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') openCandidate(c); }}
-                          className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121217] p-3 space-y-2 hover:border-blue-500/60 transition cursor-pointer shadow-sm"
+                          className={`rounded-xl border bg-white dark:bg-[#121217] p-3 space-y-2 hover:border-blue-500/60 transition cursor-pointer shadow-sm ${
+                            selectedMap[c.id]
+                              ? 'border-blue-500 ring-1 ring-blue-500/40'
+                              : 'border-slate-200 dark:border-zinc-800'
+                          }`}
                         >
                           <div className="flex items-start justify-between gap-2">
-                            <p className="text-xs font-bold text-slate-900 dark:text-white leading-snug">
-                              {c.name}
-                            </p>
+                            <div className="flex items-start gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selectedMap[c.id])}
+                                aria-label={`Select ${c.name}`}
+                                onClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => e.stopPropagation()}
+                                onChange={() => toggleSelectCandidate(c)}
+                                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 shrink-0"
+                              />
+                              <p className="text-xs font-bold text-slate-900 dark:text-white leading-snug break-words">
+                                {c.name}
+                              </p>
+                            </div>
                             {c.match_score !== null && c.match_score !== undefined && (
                               <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 shrink-0">
                                 {c.match_score}%
@@ -612,6 +802,15 @@ export default function AdminPipelineTab({
           <table className="w-full text-left border-collapse text-xs">
             <thead className="bg-slate-50 dark:bg-zinc-900/70 text-slate-500 dark:text-zinc-400 uppercase text-[10px]">
               <tr>
+                <th className="py-3 px-3 w-10">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    aria-label="Select all visible candidates"
+                    onChange={toggleSelectAllVisible}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                  />
+                </th>
                 <th className="py-3 px-4">Candidate</th>
                 <th className="py-3 px-4">Role / Session</th>
                 <th className="py-3 px-4">Stage</th>
@@ -625,8 +824,22 @@ export default function AdminPipelineTab({
                 <tr
                   key={c.id}
                   onClick={() => openCandidate(c)}
-                  className="hover:bg-slate-50 dark:hover:bg-zinc-900/50 cursor-pointer transition"
+                  className={`hover:bg-slate-50 dark:hover:bg-zinc-900/50 cursor-pointer transition ${
+                    selectedMap[c.id] ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''
+                  }`}
                 >
+                  <td
+                    className="py-3 px-3"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedMap[c.id])}
+                      aria-label={`Select ${c.name}`}
+                      onChange={() => toggleSelectCandidate(c)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                    />
+                  </td>
                   <td className="py-3 px-4">
                     <div className="font-bold text-slate-900 dark:text-white">{c.name}</div>
                     <div className="text-[11px] text-slate-500 font-mono">{c.normalized_email}</div>
@@ -672,6 +885,185 @@ export default function AdminPipelineTab({
               Next <ChevronRight className="w-3.5 h-3.5" />
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Sticky Selection Bar for Bulk Invitations */}
+      {selectedCandidates.length > 0 && (
+        <div
+          role="region"
+          aria-label="Selected candidates actions"
+          className="sticky bottom-3 z-30 rounded-2xl border border-blue-300 dark:border-blue-800 bg-white/95 dark:bg-[#121217]/95 backdrop-blur px-4 py-3 shadow-xl flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <span className="px-2.5 py-1 rounded-full bg-blue-600 text-white font-bold">
+              {selectedCandidates.length} selected
+            </span>
+            {hasMultipleSessions ? (
+              <span role="alert" className="inline-flex items-center gap-1.5 text-red-600 dark:text-red-400 font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                Cannot invite across {selectedSessionIds.length} different sessions — select candidates from a single job/session.
+              </span>
+            ) : (
+              <span className="text-slate-600 dark:text-zinc-300 truncate">
+                Same session:{' '}
+                <strong>
+                  {activeSelectionSessionMeta
+                    ? `${activeSelectionSessionMeta.job_title} (${activeSelectionSessionMeta.name})`
+                    : `${selectedCandidates[0]?.job_title || ''} (${selectedCandidates[0]?.session_name || activeSelectionSessionId})`}
+                </strong>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSelectedMap({})}
+              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800"
+            >
+              Clear
+            </button>
+            {permissions.can_manage && (
+              <button
+                type="button"
+                disabled={hasMultipleSessions || !activeSelectionSessionId}
+                onClick={openBulkInviteModal}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold shadow disabled:opacity-40"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                Prepare Assessment Invites
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Prepare Assessment Invites Modal */}
+      {showBulkInviteModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-invite-modal-title"
+        >
+          <form
+            onSubmit={handleBulkInviteSubmit}
+            className="w-full max-w-lg bg-white dark:bg-[#121217] border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 id="bulk-invite-modal-title" className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-blue-500" />
+                  Prepare Assessment Invites ({selectedCandidates.length})
+                </h4>
+                <p className="text-slate-500 dark:text-zinc-400 mt-0.5">
+                  Issues unique SHA-256 hashed invitation links and hands them off in memory to Mail Studio (never saved to browser storage or auto-sent).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={bulkSubmitting}
+                onClick={() => setShowBulkInviteModal(false)}
+                aria-label="Close bulk invite modal"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {bulkError && (
+              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 dark:bg-red-950/40 dark:border-red-900/60 px-3 py-2 text-red-700 dark:text-red-300">
+                {bulkError}
+              </div>
+            )}
+
+            <div className="rounded-xl bg-slate-50 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800 p-3 space-y-1">
+              <div className="font-semibold text-slate-700 dark:text-zinc-200">
+                Session:{' '}
+                {activeSelectionSessionMeta
+                  ? `${activeSelectionSessionMeta.job_title} (${activeSelectionSessionMeta.name})`
+                  : activeSelectionSessionId}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                Candidates: {selectedCandidates.slice(0, 4).map((c) => c.name).join(', ')}
+                {selectedCandidates.length > 4 ? ` +${selectedCandidates.length - 4} more` : ''}
+              </div>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="font-semibold text-slate-700 dark:text-zinc-300">Assessment Round *</span>
+              {bulkRoundsLoading ? (
+                <p className="text-slate-500 py-1.5">Loading rounds...</p>
+              ) : (
+                <select
+                  required
+                  value={bulkRoundId}
+                  onChange={(e) => setBulkRoundId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-slate-900 dark:text-zinc-100"
+                >
+                  <option value="">Select assessment round...</option>
+                  {bulkRounds
+                    .filter((r) => r.round_type !== 'human_interview')
+                    .map((r) => (
+                      <option key={r.id} value={r.id}>
+                        Round {r.round_number}: {r.name} ({r.round_type})
+                      </option>
+                    ))}
+                </select>
+              )}
+              {bulkRounds.some((r) => r.round_type === 'human_interview') && (
+                <span className="text-[11px] text-slate-400 block">
+                  Human interview rounds are excluded — use Interview scheduling inside the candidate drawer.
+                </span>
+              )}
+            </label>
+
+            <label className="block space-y-1">
+              <span className="font-semibold text-slate-700 dark:text-zinc-300">Link Expiry (days, 1–30) *</span>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                required
+                value={bulkExpiryDays}
+                onChange={(e) => setBulkExpiryDays(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-slate-900 dark:text-zinc-100"
+              />
+            </label>
+
+            <label className="flex items-start gap-2 cursor-pointer text-slate-600 dark:text-zinc-300">
+              <input
+                type="checkbox"
+                checked={bulkRotateExisting}
+                onChange={(e) => setBulkRotateExisting(e.target.checked)}
+                className="h-4 w-4 rounded mt-0.5"
+              />
+              <span>
+                <strong className="text-slate-800 dark:text-zinc-200">Rotate existing pending links</strong>
+                <span className="block text-[11px] text-slate-500">
+                  Invalidates and re-issues pending, revoked, or expired links. Submitted, locked, or in-progress attempts are never rotated.
+                </span>
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-zinc-800">
+              <button
+                type="button"
+                disabled={bulkSubmitting}
+                onClick={() => setShowBulkInviteModal(false)}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={bulkSubmitting || bulkRoundsLoading || !bulkRoundId}
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold disabled:opacity-40"
+              >
+                {bulkSubmitting ? 'Issuing Links...' : 'Issue Links & Open Mail Studio'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

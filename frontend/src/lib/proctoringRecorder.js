@@ -3,11 +3,14 @@
  * ────────────────────────────
  * Pure, testable browser controller for Phase 3K continuous proctoring capture:
  * - Separate MediaRecorder instances for video-only and audio-only tracks
- * - Ordered chunk indexing with stable idempotency keys & optional SHA-256
- * - Resilient upload queue with exponential backoff retries & manual retry
- * - Track/network interruption listeners (never claims uninterrupted capture)
- * - Consent-based periodic GPS sampling (stops immediately on assessment end)
- * - Idempotent flushAndStop() releasing all camera/microphone tracks
+ * - Standalone self-contained media chunk per interval (cycles MediaRecorder
+ *   per chunkSeconds so every chunk contains a full EBML/ftyp header)
+ * - Resume-aware sequential chunk indexing & stable idempotency keys + SHA-256
+ * - Resilient upload queue with exponential backoff, offline event queue,
+ *   auto-retry on reconnect/flush, and manual retry
+ * - Immediate stop on 403 consent_withdrawn, permission revocation, and track end
+ * - Consent-based immediate + periodic GPS sampling (stops on assessment end)
+ * - Separate pauseForUnmount() (never finalizes server session) vs flushAndStop()
  */
 
 const VIDEO_MIME_CANDIDATES = [
@@ -25,18 +28,26 @@ const AUDIO_MIME_CANDIDATES = [
 
 const GPS_ENABLED_MODES = new Set(["required_gps", "optional_gps"]);
 const NON_RETRYABLE_STATUSES = new Set([400, 401, 403, 404, 409, 413, 415, 422]);
+const MAX_PENDING_EVENTS = 200;
 
 const EVENT_SEVERITIES = {
   camera_disconnected: "medium",
+  camera_permission_denied: "medium",
+  camera_permission_revoked: "medium",
   mic_disconnected: "medium",
+  mic_permission_denied: "medium",
+  mic_permission_revoked: "medium",
   camera_recording_interrupted: "medium",
   mic_recording_interrupted: "medium",
   network_interrupted: "medium",
   chunk_upload_failed: "medium",
   location_permission_denied: "medium",
+  location_permission_revoked: "medium",
   recorder_unavailable: "medium",
   chunk_upload_retried: "low",
   location_unavailable: "low",
+  visibility_hidden: "low",
+  visibility_visible: "info",
   network_recovered: "info",
   recording_resumed: "info",
   session_finalized: "info",
@@ -71,6 +82,13 @@ function isRetryableError(err) {
     return false;
   }
   return true;
+}
+
+function isConsentWithdrawnError(err) {
+  if (!err || err.status !== 403) return false;
+  const code = String(err?.data?.code || err?.code || "").toLowerCase();
+  const msg = String(err?.message || "").toLowerCase();
+  return code === "consent_withdrawn" || msg.includes("consent has been withdrawn");
 }
 
 export function pickSupportedMime(kind) {
@@ -129,6 +147,12 @@ function extractTracks(stream) {
   return [...video, ...audio];
 }
 
+function hasLiveTrack(stream) {
+  const tracks = extractTracks(stream);
+  if (tracks.length === 0) return false;
+  return tracks.some((t) => !t?.readyState || t.readyState === "live");
+}
+
 export class ProctoringRecorderController {
   constructor({
     api,
@@ -165,18 +189,23 @@ export class ProctoringRecorderController {
 
     this.nonce = generateNonce();
     this._active = false;
+    this._starting = false;
+    this._paused = false;
     this._stopping = false;
     this._stopped = false;
+    this._flushing = false;
     this._withdrawn = false;
     this._finalizePromise = null;
     this._gpsTimer = null;
     this._locationSampleIndex = 0;
     this._eventCounter = 0;
     this._queueRunning = false;
+    this._flushingEvents = false;
     this._queueDrainResolvers = [];
 
     this._uploadQueue = [];
     this._failedChunks = [];
+    this._pendingEvents = [];
     this._trackedTracks = new Set();
     this._cleanupFns = [];
 
@@ -193,7 +222,9 @@ export class ProctoringRecorderController {
     this.state = {
       sessionState: "not_started",
       recorderAvailable: typeof MediaRecorder !== "undefined",
-      cameraState: "idle", // idle | recording | interrupted | disconnected | unavailable | stopped
+      storageUnavailable: false,
+      storageBackend: "",
+      cameraState: "idle", // idle | recording | interrupted | disconnected | denied | unavailable | stopped
       micState: "idle",
       gpsState: this._gpsEligible() ? "idle" : "off", // off | idle | active | denied | unavailable | error | stopped
       videoMimeType: "",
@@ -223,6 +254,9 @@ export class ProctoringRecorderController {
       mimeType: "",
       chunkIndex: 0,
       chunkStartedAtMs: null,
+      cycleTimer: null,
+      ended: false,
+      cancelCycle: null,
       stoppedPromise: null,
       resolveStopped: null,
     };
@@ -260,7 +294,48 @@ export class ProctoringRecorderController {
     this._emitState({});
   }
 
+  _resolveDrainWaiters() {
+    if (this._uploadQueue.length === 0 || this._withdrawn || (this._stopped && !this._flushing)) {
+      const resolvers = this._queueDrainResolvers.splice(0);
+      resolvers.forEach((resolve) => resolve());
+    }
+  }
+
+  _handleRemoteConsentWithdrawn() {
+    if (this._withdrawn) return;
+    this._localStopForWithdrawal();
+  }
+
+  _localStopForWithdrawal() {
+    this._withdrawn = true;
+    this._active = false;
+    this._paused = false;
+    this._stopping = true;
+    this._stopped = true;
+    this._flushing = false;
+    this._stopGpsSampler();
+    this._clearCycleTimer("video");
+    this._clearCycleTimer("audio");
+    this._detachListeners();
+    this._uploadQueue.splice(0);
+    this._pendingEvents.splice(0);
+    this._streams.video.ended = true;
+    this._streams.audio.ended = true;
+    this._stopRecorder("video");
+    this._stopRecorder("audio");
+    this._stopAllTracks();
+    this._resolveDrainWaiters();
+    this._emitState({
+      sessionState: "withdrawn",
+      cameraState: "stopped",
+      micState: "stopped",
+      gpsState: "stopped",
+      lastError: "Consent has been withdrawn. Recording stopped.",
+    });
+  }
+
   async _emitEvent(eventType, details = {}, severity = null, durationMs = null) {
+    if (this._withdrawn) return;
     const resolvedSeverity = severity || EVENT_SEVERITIES[eventType] || "info";
     const occurredAt = new Date().toISOString();
     const idempotencyKey = `evt-${this.nonce}-${++this._eventCounter}-${eventType}`;
@@ -268,20 +343,61 @@ export class ProctoringRecorderController {
     this._emitState({ lastEvent });
 
     if (typeof this.api?.recordProctoringEvent !== "function") return;
+    const payload = {
+      event_type: eventType,
+      severity: resolvedSeverity,
+      occurred_at: occurredAt,
+      details,
+      idempotency_key: idempotencyKey,
+    };
+    if (typeof durationMs === "number" && Number.isFinite(durationMs)) {
+      payload.duration_ms = Math.max(0, Math.round(durationMs));
+    }
     try {
-      const payload = {
-        event_type: eventType,
-        severity: resolvedSeverity,
-        occurred_at: occurredAt,
-        details,
-        idempotency_key: idempotencyKey,
-      };
-      if (typeof durationMs === "number" && Number.isFinite(durationMs)) {
-        payload.duration_ms = Math.max(0, Math.round(durationMs));
-      }
       await this.api.recordProctoringEvent(payload);
-    } catch {
-      // Telemetry event emission is best-effort and must never break capture.
+    } catch (err) {
+      if (isConsentWithdrawnError(err)) {
+        this._handleRemoteConsentWithdrawn();
+        return;
+      }
+      if (err?.status !== 403 && this._pendingEvents.length < MAX_PENDING_EVENTS) {
+        this._pendingEvents.push(payload);
+      }
+    }
+  }
+
+  async _flushPendingEvents() {
+    if (
+      this._flushingEvents ||
+      this._withdrawn ||
+      this._pendingEvents.length === 0 ||
+      typeof this.api?.recordProctoringEvent !== "function"
+    ) {
+      return;
+    }
+    this._flushingEvents = true;
+    try {
+      while (this._pendingEvents.length > 0 && !this._withdrawn) {
+        const payload = this._pendingEvents[0];
+        try {
+          await this.api.recordProctoringEvent(payload);
+          this._pendingEvents.shift();
+        } catch (err) {
+          if (isConsentWithdrawnError(err)) {
+            this._handleRemoteConsentWithdrawn();
+            return;
+          }
+          if (err?.status === 403) {
+            // Do not endlessly retry non-withdrawal 403 responses.
+            this._pendingEvents.shift();
+            continue;
+          }
+          // Network or server error — leave queued for the next flush.
+          break;
+        }
+      }
+    } finally {
+      this._flushingEvents = false;
     }
   }
 
@@ -298,6 +414,35 @@ export class ProctoringRecorderController {
     if (track) this._trackedTracks.add(track);
   }
 
+  _clearCycleTimer(kind) {
+    const ms = this._streams[kind];
+    if (ms && ms.cycleTimer !== null) {
+      clearTimeout(ms.cycleTimer);
+      ms.cycleTimer = null;
+    }
+  }
+
+  _haltKindRecorder(kind) {
+    const ms = this._streams[kind];
+    if (!ms) return;
+    ms.ended = true;
+    this._clearCycleTimer(kind);
+    if (typeof ms.cancelCycle === "function") {
+      ms.cancelCycle();
+    }
+    const recorder = ms.recorder;
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {
+        if (ms.resolveStopped) {
+          ms.resolveStopped();
+          ms.resolveStopped = null;
+        }
+      }
+    }
+  }
+
   _attachTrackListeners(track, kind) {
     if (!track) return;
     const isVideo = kind === "video";
@@ -306,7 +451,8 @@ export class ProctoringRecorderController {
     const interruptedEvent = isVideo ? "camera_recording_interrupted" : "mic_recording_interrupted";
 
     const onEnded = () => {
-      if (this._stopping || this._stopped) return;
+      if (this._stopping || this._stopped || this._paused || this._withdrawn) return;
+      this._haltKindRecorder(kind);
       this._markInterruption(
         disconnectedEvent,
         { [stateKey]: "disconnected", lastError: `${isVideo ? "Camera" : "Microphone"} disconnected.` },
@@ -315,7 +461,7 @@ export class ProctoringRecorderController {
     };
 
     const onMute = () => {
-      if (this._stopping || this._stopped) return;
+      if (this._stopping || this._stopped || this._paused || this._withdrawn) return;
       this._markInterruption(
         interruptedEvent,
         { [stateKey]: "interrupted" },
@@ -324,7 +470,7 @@ export class ProctoringRecorderController {
     };
 
     const onUnmute = () => {
-      if (this._stopping || this._stopped) return;
+      if (this._stopping || this._stopped || this._paused || this._withdrawn) return;
       const ms = this._streams[kind];
       if (ms.recorder && ms.recorder.state === "recording") {
         this._emitState({ [stateKey]: "recording" });
@@ -356,16 +502,97 @@ export class ProctoringRecorderController {
     }
   }
 
+  _attachPermissionListeners() {
+    if (typeof navigator === "undefined" || typeof navigator.permissions?.query !== "function") {
+      return;
+    }
+    const specs = [];
+    if (this.consents.camera) {
+      specs.push({
+        name: "camera",
+        eventType: "camera_permission_revoked",
+        stateKey: "cameraState",
+        mediaKind: "video",
+        message: "Camera permission was revoked.",
+      });
+    }
+    if (this.consents.microphone) {
+      specs.push({
+        name: "microphone",
+        eventType: "mic_permission_revoked",
+        stateKey: "micState",
+        mediaKind: "audio",
+        message: "Microphone permission was revoked.",
+      });
+    }
+    if (this._gpsEligible()) {
+      specs.push({
+        name: "geolocation",
+        eventType: "location_permission_revoked",
+        stateKey: "gpsState",
+        mediaKind: null,
+        message: "Location permission was revoked.",
+      });
+    }
+
+    for (const spec of specs) {
+      try {
+        Promise.resolve(navigator.permissions.query({ name: spec.name }))
+          .then((permStatus) => {
+            if (!permStatus || this._stopped || this._withdrawn) return;
+            const onChange = () => {
+              if (!this._active || this._stopping || this._stopped || this._paused || this._withdrawn) {
+                return;
+              }
+              if (permStatus.state === "denied") {
+                if (spec.mediaKind) {
+                  this._haltKindRecorder(spec.mediaKind);
+                  extractTracks(this._streams[spec.mediaKind]?.stream).forEach((t) => t.stop?.());
+                } else {
+                  this._stopGpsSampler();
+                }
+                this._markInterruption(
+                  spec.eventType,
+                  { [spec.stateKey]: "denied", lastError: spec.message },
+                  { permission: spec.name, state: permStatus.state }
+                );
+              }
+            };
+
+            if (typeof permStatus.addEventListener === "function") {
+              permStatus.addEventListener("change", onChange);
+              this._cleanupFns.push(() => {
+                permStatus.removeEventListener?.("change", onChange);
+              });
+            } else {
+              const prev = permStatus.onchange;
+              permStatus.onchange = onChange;
+              this._cleanupFns.push(() => {
+                if (permStatus.onchange === onChange) permStatus.onchange = prev ?? null;
+              });
+            }
+          })
+          .catch(() => {
+            // Permission query descriptor unsupported in this browser.
+          });
+      } catch {
+        // Ignore synchronous permissions.query errors.
+      }
+    }
+  }
+
   _attachNetworkListeners() {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
     const onOffline = () => {
-      if (this._stopping || this._stopped) return;
+      if (this._stopping || this._stopped || this._paused || this._withdrawn) return;
       this._markInterruption("network_interrupted", { networkOnline: false }, { reason: "browser_offline" });
     };
     const onOnline = () => {
-      if (this._stopping || this._stopped) return;
+      if (this._stopping || this._stopped || this._paused || this._withdrawn) return;
       this._emitState({ networkOnline: true });
       this._emitEvent("network_recovered", { reason: "browser_online" });
+      this._flushPendingEvents();
+      this._requeueFailedChunksOnce("_onlineRetried");
       this._processQueue();
     };
     window.addEventListener("offline", onOffline);
@@ -398,6 +625,9 @@ export class ProctoringRecorderController {
   }
 
   async start({ videoStream = null, audioStream = null, stream = null } = {}) {
+    if (this._active || this._starting) {
+      return this.getState();
+    }
     if (this._stopped || this._withdrawn) {
       extractTracks(videoStream).forEach((t) => t.stop?.());
       extractTracks(audioStream).forEach((t) => t.stop?.());
@@ -405,123 +635,209 @@ export class ProctoringRecorderController {
       return this.getState();
     }
 
-    const rawVideo = videoStream || stream;
-    const rawAudio = audioStream || stream;
-    extractTracks(rawVideo).forEach((t) => this._registerTrack(t));
-    extractTracks(rawAudio).forEach((t) => this._registerTrack(t));
+    this._starting = true;
+    try {
+      const rawVideo = videoStream || stream;
+      const rawAudio = audioStream || stream;
+      extractTracks(rawVideo).forEach((t) => this._registerTrack(t));
+      extractTracks(rawAudio).forEach((t) => this._registerTrack(t));
 
-    // Best-effort session initialization before creating recorders.
-    if (typeof this.api?.initProctoringSession === "function") {
-      try {
-        const initRes = await this.api.initProctoringSession({
-          consents: { ...this.consents },
-          location_mode: this.locationMode,
-        });
-        const nextChunkSec = Number(initRes?.policy?.chunk_seconds ?? initRes?.chunk_seconds);
-        if (nextChunkSec > 0) {
-          this.chunkSeconds = Math.max(1, nextChunkSec);
+      // Best-effort session initialization before creating recorders.
+      if (typeof this.api?.initProctoringSession === "function") {
+        try {
+          const initRes = await this.api.initProctoringSession({
+            consents: { ...this.consents },
+            location_mode: this.locationMode,
+          });
+          const nextChunkSec = Number(initRes?.policy?.chunk_seconds ?? initRes?.chunk_seconds);
+          if (nextChunkSec > 0) {
+            this.chunkSeconds = Math.max(1, nextChunkSec);
+          }
+          const nextGpsSec = Number(
+            initRes?.policy?.gps_sampling_interval_seconds ??
+              initRes?.gps_sampling_interval_seconds ??
+              initRes?.gps_interval_seconds
+          );
+          if (nextGpsSec > 0) {
+            this.gpsIntervalSeconds = Math.max(5, nextGpsSec);
+          }
+
+          // Tab-refresh resume: continue sequentially instead of colliding on chunk_index=0.
+          const nextVideoIdx = Number(initRes?.resume?.next_video_chunk_index);
+          if (Number.isInteger(nextVideoIdx) && nextVideoIdx >= 0) {
+            this._streams.video.chunkIndex = nextVideoIdx;
+          }
+          const nextAudioIdx = Number(initRes?.resume?.next_audio_chunk_index);
+          if (Number.isInteger(nextAudioIdx) && nextAudioIdx >= 0) {
+            this._streams.audio.chunkIndex = nextAudioIdx;
+          }
+
+          // Honest storage status: never claim healthy REC when storage isn't configured.
+          if (initRes?.storage?.configured === false) {
+            this._emitState({
+              storageUnavailable: true,
+              storageBackend: String(initRes.storage.backend || initRes.storage.storage_backend || "none"),
+              lastError: "Proctoring media storage is not configured on the server.",
+            });
+          } else if (initRes?.storage?.configured === true) {
+            this._emitState({
+              storageUnavailable: false,
+              storageBackend: String(initRes.storage.backend || initRes.storage.storage_backend || ""),
+            });
+          }
+        } catch (err) {
+          if (isConsentWithdrawnError(err)) {
+            this._handleRemoteConsentWithdrawn();
+            return this.getState();
+          }
+          this._emitState({ lastError: err?.message || "Could not initialize proctoring session." });
         }
-        const nextGpsSec = Number(
-          initRes?.policy?.gps_sampling_interval_seconds ??
-            initRes?.gps_sampling_interval_seconds ??
-            initRes?.gps_interval_seconds
-        );
-        if (nextGpsSec > 0) {
-          this.gpsIntervalSeconds = Math.max(5, nextGpsSec);
-        }
-      } catch (err) {
-        this._emitState({ lastError: err?.message || "Could not initialize proctoring session." });
-      }
-    }
-
-    // Re-check after async boundary (handles StrictMode unmount cleanly).
-    if (this._stopped || this._withdrawn) {
-      this._stopAllTracks();
-      return this.getState();
-    }
-
-    this._active = true;
-    this._attachNetworkListeners();
-
-    const MR = typeof MediaRecorder !== "undefined" ? MediaRecorder : null;
-    const videoOnlyStream = this.consents.camera ? wrapSingleKindStream(rawVideo, "video") : null;
-    const audioOnlyStream = this.consents.microphone ? wrapSingleKindStream(rawAudio, "audio") : null;
-
-    if (!MR) {
-      this._emitState({
-        recorderAvailable: false,
-        sessionState: "interrupted",
-        cameraState: this.consents.camera ? "unavailable" : "idle",
-        micState: this.consents.microphone ? "unavailable" : "idle",
-        hasInterruptions: true,
-        lastError: "MediaRecorder API is unavailable in this browser. Continuous recording cannot run.",
-      });
-      await this._emitEvent("recorder_unavailable", { reason: "MediaRecorder undefined" });
-    } else {
-      if (videoOnlyStream) {
-        this._startKindRecorder("video", videoOnlyStream);
-      } else if (this.consents.camera) {
-        this._emitState({ cameraState: "unavailable" });
       }
 
-      if (audioOnlyStream) {
-        this._startKindRecorder("audio", audioOnlyStream);
-      } else if (this.consents.microphone) {
-        this._emitState({ micState: "unavailable" });
+      // Re-check after async boundary (handles StrictMode unmount cleanly).
+      if (this._stopped || this._withdrawn) {
+        this._stopAllTracks();
+        return this.getState();
       }
 
-      const recordingActive =
-        this.state.cameraState === "recording" || this.state.micState === "recording";
-      this._emitState({
-        recorderAvailable: true,
-        sessionState: recordingActive ? "active" : "interrupted",
-      });
-    }
+      this._active = true;
+      this._attachNetworkListeners();
+      this._attachPermissionListeners();
 
-    // Best-effort server session start notification.
-    if (typeof this.api?.startProctoringSession === "function") {
-      try {
-        await this.api.startProctoringSession({
-          video_mime_type: this.state.videoMimeType,
-          audio_mime_type: this.state.audioMimeType,
-          recorder_available: this.state.recorderAvailable,
-          chunk_seconds: this.chunkSeconds,
-          gps_interval_seconds: this.gpsIntervalSeconds,
+      const MR = typeof MediaRecorder !== "undefined" ? MediaRecorder : null;
+      const videoOnlyStream = this.consents.camera ? wrapSingleKindStream(rawVideo, "video") : null;
+      const audioOnlyStream = this.consents.microphone ? wrapSingleKindStream(rawAudio, "audio") : null;
+
+      if (!MR) {
+        this._emitState({
+          recorderAvailable: false,
+          sessionState: "interrupted",
+          cameraState: this.consents.camera ? "unavailable" : "idle",
+          micState: this.consents.microphone ? "unavailable" : "idle",
+          hasInterruptions: true,
+          lastError: "MediaRecorder API is unavailable in this browser. Continuous recording cannot run.",
         });
-      } catch (err) {
-        this._emitState({ lastError: err?.message || "Could not start proctoring session." });
+        await this._emitEvent("recorder_unavailable", { reason: "MediaRecorder undefined" });
+      } else {
+        if (videoOnlyStream) {
+          this._startKindRecorder("video", videoOnlyStream);
+        } else if (this.consents.camera) {
+          this._emitState({ cameraState: "unavailable" });
+        }
+
+        if (audioOnlyStream) {
+          this._startKindRecorder("audio", audioOnlyStream);
+        } else if (this.consents.microphone) {
+          this._emitState({ micState: "unavailable" });
+        }
+
+        const recordingActive =
+          this.state.cameraState === "recording" || this.state.micState === "recording";
+        this._emitState({
+          recorderAvailable: true,
+          sessionState: recordingActive ? "active" : "interrupted",
+        });
       }
-    }
 
-    if (this._stopped || this._withdrawn) {
-      this._stopAllTracks();
+      if (this._stopped || this._withdrawn) {
+        this._stopAllTracks();
+        return this.getState();
+      }
+
+      // Best-effort server session start notification with honest track activity.
+      if (typeof this.api?.startProctoringSession === "function") {
+        try {
+          await this.api.startProctoringSession({
+            video_mime_type: this.state.videoMimeType,
+            audio_mime_type: this.state.audioMimeType,
+            recorder_available: this.state.recorderAvailable,
+            video_active: this.state.cameraState === "recording",
+            audio_active: this.state.micState === "recording",
+            chunk_seconds: this.chunkSeconds,
+            gps_interval_seconds: this.gpsIntervalSeconds,
+          });
+        } catch (err) {
+          if (isConsentWithdrawnError(err)) {
+            this._handleRemoteConsentWithdrawn();
+            return this.getState();
+          }
+          this._emitState({ lastError: err?.message || "Could not start proctoring session." });
+        }
+      }
+
+      if (this._stopped || this._withdrawn) {
+        this._stopAllTracks();
+        return this.getState();
+      }
+
+      this._startGpsSampler();
       return this.getState();
+    } finally {
+      this._starting = false;
     }
-
-    this._startGpsSampler();
-    return this.getState();
   }
 
   _startKindRecorder(kind, stream) {
     const ms = this._streams[kind];
+    // Prevent duplicate recorders for the same kind.
+    this._clearCycleTimer(kind);
+    if (typeof ms.cancelCycle === "function") {
+      ms.cancelCycle();
+    }
+    if (ms.recorder && ms.recorder.state !== "inactive") {
+      try {
+        ms.recorder.stop();
+      } catch {
+        // ignore stop error on superseded recorder
+      }
+    }
+
     ms.stream = stream;
-    const isVideo = kind === "video";
-    const stateKey = isVideo ? "cameraState" : "micState";
-    const mimeKey = isVideo ? "videoMimeType" : "audioMimeType";
+    ms.ended = false;
+    ms.mimeType = pickSupportedMime(kind);
 
     extractTracks(stream).forEach((track) => {
       this._registerTrack(track);
       this._attachTrackListeners(track, kind);
     });
 
-    const mimeType = pickSupportedMime(kind);
+    this._launchRecorderCycle(kind);
+  }
+
+  _launchRecorderCycle(kind) {
+    const ms = this._streams[kind];
+    if (
+      !ms ||
+      !ms.stream ||
+      ms.ended ||
+      !this._active ||
+      this._paused ||
+      this._stopping ||
+      this._stopped ||
+      this._withdrawn
+    ) {
+      return;
+    }
+
+    const isVideo = kind === "video";
+    const stateKey = isVideo ? "cameraState" : "micState";
+    const mimeKey = isVideo ? "videoMimeType" : "audioMimeType";
+
+    if (!hasLiveTrack(ms.stream)) {
+      ms.ended = true;
+      this._emitState({ [stateKey]: "disconnected" });
+      return;
+    }
+
+    const mimeType = ms.mimeType || pickSupportedMime(kind);
     ms.mimeType = mimeType;
+
     let recorder;
     try {
-      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorder = mimeType ? new MediaRecorder(ms.stream, { mimeType }) : new MediaRecorder(ms.stream);
     } catch (err) {
       try {
-        recorder = new MediaRecorder(stream);
+        recorder = new MediaRecorder(ms.stream);
       } catch (fallbackErr) {
         this._markInterruption(
           "recorder_unavailable",
@@ -535,39 +851,34 @@ export class ProctoringRecorderController {
       }
     }
 
-    ms.recorder = recorder;
-    ms.chunkStartedAtMs = Date.now();
-    ms.stoppedPromise = new Promise((resolve) => {
-      ms.resolveStopped = resolve;
+    const startedAtMs = Date.now();
+    const recorderChunks = [];
+    let wantsNextCycle = false;
+    let resolveThisStop = null;
+
+    const stoppedPromise = new Promise((resolve) => {
+      resolveThisStop = resolve;
     });
+
+    ms.recorder = recorder;
+    ms.chunkStartedAtMs = startedAtMs;
+    ms.stoppedPromise = stoppedPromise;
+    ms.resolveStopped = resolveThisStop;
+    ms.cancelCycle = () => {
+      wantsNextCycle = false;
+    };
 
     recorder.ondataavailable = (event) => {
       const blob = event?.data;
       if (!blob || blob.size === 0 || this._withdrawn) return;
-      const endedAtMs = Date.now();
-      const startedAtMs = ms.chunkStartedAtMs || endedAtMs;
-      ms.chunkStartedAtMs = endedAtMs;
-      const chunkIndex = ms.chunkIndex++;
-      const durationMs = Math.max(0, endedAtMs - startedAtMs);
-      const effectiveMime = blob.type || mimeType || (isVideo ? "video/webm" : "audio/webm");
-      const idempotencyKey = `${kind}-${chunkIndex}-${this.nonce}`;
-
-      this._enqueueChunk({
-        mediaKind: kind,
-        chunkIndex,
-        blob,
-        mimeType: effectiveMime,
-        startedAt: new Date(startedAtMs).toISOString(),
-        endedAt: new Date(endedAtMs).toISOString(),
-        durationMs,
-        idempotencyKey,
-        attempts: 0,
-      });
+      recorderChunks.push(blob);
     };
 
     recorder.onerror = (event) => {
-      if (this._stopping || this._stopped) return;
+      if (this._stopping || this._stopped || this._paused || this._withdrawn) return;
       const message = event?.error?.message || `${isVideo ? "Video" : "Audio"} recorder error.`;
+      wantsNextCycle = false;
+      this._clearCycleTimer(kind);
       this._markInterruption(
         isVideo ? "camera_recording_interrupted" : "mic_recording_interrupted",
         { [stateKey]: "interrupted", lastError: message },
@@ -576,19 +887,106 @@ export class ProctoringRecorderController {
     };
 
     recorder.onstop = () => {
-      if (ms.resolveStopped) {
-        ms.resolveStopped();
-        ms.resolveStopped = null;
+      if (ms.recorder === recorder) {
+        this._clearCycleTimer(kind);
+      }
+
+      if (recorderChunks.length > 0 && !this._withdrawn) {
+        const endedAtMs = Date.now();
+        const effectiveMime =
+          recorderChunks[0]?.type || recorder.mimeType || mimeType || (isVideo ? "video/webm" : "audio/webm");
+        const blob =
+          recorderChunks.length === 1
+            ? recorderChunks[0]
+            : new Blob(recorderChunks, { type: effectiveMime });
+
+        if (blob.size > 0) {
+          const chunkIndex = ms.chunkIndex++;
+          const durationMs = Math.max(0, endedAtMs - startedAtMs);
+          const idempotencyKey = `${kind}-${chunkIndex}-${this.nonce}`;
+
+          this._enqueueChunk({
+            mediaKind: kind,
+            chunkIndex,
+            blob,
+            mimeType: effectiveMime,
+            startedAt: new Date(startedAtMs).toISOString(),
+            endedAt: new Date(endedAtMs).toISOString(),
+            durationMs,
+            idempotencyKey,
+            attempts: 0,
+            retryable: true,
+          });
+        }
+      }
+
+      if (ms.recorder === recorder) {
+        ms.recorder = null;
+        ms.cancelCycle = null;
+      }
+
+      if (resolveThisStop) {
+        const fn = resolveThisStop;
+        resolveThisStop = null;
+        if (ms.resolveStopped === fn) {
+          ms.resolveStopped = null;
+        }
+        fn();
+      }
+
+      if (
+        wantsNextCycle &&
+        this._active &&
+        !this._paused &&
+        !this._stopping &&
+        !this._stopped &&
+        !this._withdrawn &&
+        !ms.ended &&
+        hasLiveTrack(ms.stream)
+      ) {
+        this._launchRecorderCycle(kind);
       }
     };
 
     try {
-      recorder.start(this.chunkSeconds * 1000);
+      // Start WITHOUT timeslice so every stopped recorder emits a standalone,
+      // self-contained media container with full EBML/ftyp headers.
+      recorder.start();
       this._emitState({
         [stateKey]: "recording",
         [mimeKey]: recorder.mimeType || mimeType || (isVideo ? "video/webm" : "audio/webm"),
       });
+
+      ms.cycleTimer = setTimeout(() => {
+        ms.cycleTimer = null;
+        if (
+          !this._active ||
+          this._paused ||
+          this._stopping ||
+          this._stopped ||
+          this._withdrawn ||
+          ms.ended
+        ) {
+          return;
+        }
+        if (recorder.state === "inactive") return;
+        wantsNextCycle = true;
+        try {
+          recorder.stop();
+        } catch {
+          wantsNextCycle = false;
+          if (resolveThisStop) {
+            const fn = resolveThisStop;
+            resolveThisStop = null;
+            if (ms.resolveStopped === fn) {
+              ms.resolveStopped = null;
+            }
+            fn();
+          }
+        }
+      }, this.chunkSeconds * 1000);
     } catch (err) {
+      this._clearCycleTimer(kind);
       this._markInterruption(
         "recorder_unavailable",
         {
@@ -597,9 +995,13 @@ export class ProctoringRecorderController {
         },
         { media_kind: kind }
       );
-      if (ms.resolveStopped) {
-        ms.resolveStopped();
-        ms.resolveStopped = null;
+      if (resolveThisStop) {
+        const fn = resolveThisStop;
+        resolveThisStop = null;
+        if (ms.resolveStopped === fn) {
+          ms.resolveStopped = null;
+        }
+        fn();
       }
     }
   }
@@ -608,7 +1010,27 @@ export class ProctoringRecorderController {
     this._uploadQueue.push(item);
     const enqKey = item.mediaKind === "audio" ? "audioChunksEnqueued" : "videoChunksEnqueued";
     this._emitState({ [enqKey]: this.state[enqKey] + 1 });
-    this._processQueue();
+    if (!this._paused && (!this._stopped || this._flushing)) {
+      this._processQueue();
+    }
+  }
+
+  _requeueFailedChunksOnce(flagName) {
+    if (this._withdrawn || this._failedChunks.length === 0) return false;
+    const eligible = [];
+    const remaining = [];
+    for (const item of this._failedChunks) {
+      if (!item[flagName] && item.retryable !== false) {
+        eligible.push({ ...item, attempts: 0, [flagName]: true });
+      } else {
+        remaining.push(item);
+      }
+    }
+    this._failedChunks = remaining;
+    if (eligible.length === 0) return false;
+    this._uploadQueue.push(...eligible);
+    this._setPendingState();
+    return true;
   }
 
   async _buildChunkFormData(item) {
@@ -633,25 +1055,42 @@ export class ProctoringRecorderController {
 
   async _processQueue() {
     if (this._queueRunning || this._withdrawn) return;
+    if (this._stopped && !this._flushing) return;
     if (typeof this.api?.uploadProctoringChunk !== "function") return;
     this._queueRunning = true;
     this._setPendingState();
 
     try {
-      while (this._uploadQueue.length > 0 && !this._withdrawn) {
+      while (
+        this._uploadQueue.length > 0 &&
+        !this._withdrawn &&
+        (!this._stopped || this._flushing)
+      ) {
         const item = this._uploadQueue.shift();
         let uploaded = false;
 
-        while (!uploaded && !this._withdrawn) {
+        while (!uploaded && !this._withdrawn && (!this._stopped || this._flushing)) {
           try {
             const fd = await this._buildChunkFormData(item);
             await this.api.uploadProctoringChunk(fd);
             uploaded = true;
             const upKey = item.mediaKind === "audio" ? "audioChunksUploaded" : "videoChunksUploaded";
-            this._emitState({ [upKey]: this.state[upKey] + 1, lastError: "" });
+            // Do NOT clear lastError while failed chunks remain unresolved.
+            const nextError = this._failedChunks.length > 0 ? this.state.lastError : "";
+            this._emitState({ [upKey]: this.state[upKey] + 1, lastError: nextError });
           } catch (err) {
+            if (isConsentWithdrawnError(err)) {
+              this._handleRemoteConsentWithdrawn();
+              return;
+            }
             const message = err?.message || "Chunk upload failed.";
-            const canRetry = isRetryableError(err) && item.attempts < this.maxRetries && !this._withdrawn;
+            const retryable = isRetryableError(err);
+            const canRetry =
+              retryable &&
+              item.attempts < this.maxRetries &&
+              !this._withdrawn &&
+              (!this._stopped || this._flushing);
+
             if (canRetry) {
               item.attempts += 1;
               this._emitState({
@@ -667,7 +1106,7 @@ export class ProctoringRecorderController {
               const backoffMs = this.retryBaseDelayMs * 2 ** (item.attempts - 1);
               if (backoffMs > 0) await delay(backoffMs);
             } else {
-              this._failedChunks.push({ ...item, lastError: message });
+              this._failedChunks.push({ ...item, retryable, lastError: message });
               this._markInterruption(
                 "chunk_upload_failed",
                 { lastError: `Failed to upload ${item.mediaKind} chunk #${item.chunkIndex}: ${message}` },
@@ -686,10 +1125,7 @@ export class ProctoringRecorderController {
     } finally {
       this._queueRunning = false;
       this._setPendingState();
-      if (this._uploadQueue.length === 0) {
-        const resolvers = this._queueDrainResolvers.splice(0);
-        resolvers.forEach((resolve) => resolve());
-      }
+      this._resolveDrainWaiters();
     }
   }
 
@@ -724,7 +1160,7 @@ export class ProctoringRecorderController {
 
   _startGpsSampler() {
     this._stopGpsSampler();
-    if (!this._active || this._stopped || this._withdrawn) return;
+    if (!this._active || this._stopped || this._paused || this._withdrawn) return;
     if (!this._gpsEligible()) {
       this._emitState({ gpsState: "off" });
       return;
@@ -735,6 +1171,9 @@ export class ProctoringRecorderController {
       return;
     }
     this._emitState({ gpsState: "active" });
+    // Take the first periodic GPS sample right after session start.
+    this.captureLocationSample();
+    if (!this._active || this._stopped || this._paused || this._withdrawn) return;
     this._gpsTimer = setInterval(() => {
       this.captureLocationSample();
     }, this.gpsIntervalSeconds * 1000);
@@ -748,7 +1187,7 @@ export class ProctoringRecorderController {
   }
 
   captureLocationSample() {
-    if (!this._active || this._stopping || this._stopped || this._withdrawn) return;
+    if (!this._active || this._stopping || this._stopped || this._paused || this._withdrawn) return;
     if (!this._gpsEligible()) return;
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       this._emitState({ gpsState: "unavailable" });
@@ -758,7 +1197,7 @@ export class ProctoringRecorderController {
 
     navigator.geolocation.getCurrentPosition(
       async (position) => {
-        if (!this._active || this._stopping || this._stopped || this._withdrawn) return;
+        if (!this._active || this._stopping || this._stopped || this._paused || this._withdrawn) return;
         const coords = position?.coords;
         const ts = position?.timestamp;
         const validCoords =
@@ -808,16 +1247,24 @@ export class ProctoringRecorderController {
             });
           }
         } catch (err) {
+          if (isConsentWithdrawnError(err)) {
+            this._handleRemoteConsentWithdrawn();
+            return;
+          }
           if (err?.status === 403) {
             this._stopGpsSampler();
             this._emitState({ gpsState: "denied" });
           } else {
             this._emitState({ gpsState: "error" });
+            await this._emitEvent("location_unavailable", {
+              reason: "sample_upload_failed",
+              status: err?.status ?? null,
+            });
           }
         }
       },
       (geoErr) => {
-        if (!this._active || this._stopping || this._stopped || this._withdrawn) return;
+        if (!this._active || this._stopping || this._stopped || this._paused || this._withdrawn) return;
         if (geoErr?.code === 1) {
           this._stopGpsSampler();
           this._markInterruption(
@@ -840,8 +1287,15 @@ export class ProctoringRecorderController {
 
   _stopRecorder(kind) {
     const ms = this._streams[kind];
+    this._clearCycleTimer(kind);
+    if (typeof ms.cancelCycle === "function") {
+      ms.cancelCycle();
+    }
     const recorder = ms.recorder;
     if (!recorder || recorder.state === "inactive") {
+      if (ms.resolveStopped && ms.stoppedPromise) {
+        return Promise.race([ms.stoppedPromise, delay(this.stopTimeoutMs)]);
+      }
       return Promise.resolve();
     }
     const stoppedWait = ms.stoppedPromise || Promise.resolve();
@@ -856,6 +1310,61 @@ export class ProctoringRecorderController {
     return Promise.race([stoppedWait, delay(this.stopTimeoutMs)]);
   }
 
+  /**
+   * Pause and release local timers, recorders, tracks, and listeners on React unmount
+   * (safe for React StrictMode double-mount). NEVER calls completeProctoringSession.
+   */
+  pauseForUnmount() {
+    this._active = false;
+    this._paused = true;
+    this._stopping = true;
+    this._stopped = true;
+    this._flushing = false;
+    this._stopGpsSampler();
+    this._clearCycleTimer("video");
+    this._clearCycleTimer("audio");
+    this._detachListeners();
+    this._streams.video.ended = true;
+    this._streams.audio.ended = true;
+    this._stopRecorder("video");
+    this._stopRecorder("audio");
+    this._stopAllTracks();
+    this._resolveDrainWaiters();
+    this._emitState({
+      sessionState: this._withdrawn ? "withdrawn" : "paused",
+      cameraState: "stopped",
+      micState: "stopped",
+      gpsState: this._gpsEligible() ? "stopped" : "off",
+    });
+    return Promise.resolve(this.getState());
+  }
+
+  /**
+   * Retry failed chunks once and drain pending chunk/event queues without stopping
+   * capture or finalizing the server session.
+   */
+  async flushOnly() {
+    if (this._withdrawn) {
+      return {
+        ok: false,
+        withdrawn: true,
+        pendingCount: 0,
+        failedCount: this._failedChunks.length,
+      };
+    }
+    this._requeueFailedChunksOnce("_flushOnlyRetried");
+    const drained = await this._waitForQueueDrain(this.flushTimeoutMs);
+    await this._flushPendingEvents();
+    const pendingCount = this._uploadQueue.length + (this._queueRunning ? 1 : 0);
+    const failedCount = this._failedChunks.length;
+    return {
+      ok: drained && pendingCount === 0 && failedCount === 0 && !this._withdrawn,
+      withdrawn: this._withdrawn,
+      pendingCount,
+      failedCount,
+    };
+  }
+
   flushAndStop(reason = "submitted") {
     if (this._finalizePromise) {
       return this._finalizePromise;
@@ -863,17 +1372,30 @@ export class ProctoringRecorderController {
 
     this._finalizePromise = (async () => {
       this._active = false;
+      this._paused = false;
       this._stopping = true;
       this._stopped = true;
+      this._flushing = true;
       this._stopGpsSampler();
+      this._clearCycleTimer("video");
+      this._clearCycleTimer("audio");
       this._detachListeners();
+      this._streams.video.ended = true;
+      this._streams.audio.ended = true;
       this._emitState({ sessionState: "finalizing" });
 
-      // Stop both recorders cleanly so final ondataavailable chunks are enqueued.
+      // Stop both recorders cleanly so final standalone chunks are enqueued.
       await Promise.all([this._stopRecorder("video"), this._stopRecorder("audio")]);
+
+      // Automatically retry retryable failed chunks once during final flush.
+      this._requeueFailedChunksOnce("_flushRetried");
 
       // Drain queued uploads before finalization (bounded timeout).
       const drained = await this._waitForQueueDrain(this.flushTimeoutMs);
+      this._flushing = false;
+
+      // Flush offline-queued telemetry events before completing the session.
+      await this._flushPendingEvents();
 
       // Always release webcam & microphone hardware immediately.
       this._stopAllTracks();
@@ -881,14 +1403,18 @@ export class ProctoringRecorderController {
       const pendingCount = this._uploadQueue.length + (this._queueRunning ? 1 : 0);
       const failedCount = this._failedChunks.length;
       const isIncomplete =
+        this._withdrawn ||
         !drained ||
         pendingCount > 0 ||
         failedCount > 0 ||
         this.state.hasInterruptions ||
+        this.state.storageUnavailable ||
         !this.state.recorderAvailable;
 
       const completionPayload = {
         reason,
+        expected_video_chunks: this._streams.video.chunkIndex,
+        expected_audio_chunks: this._streams.audio.chunkIndex,
         video_chunks_uploaded: this.state.videoChunksUploaded,
         audio_chunks_uploaded: this.state.audioChunksUploaded,
         failed_chunks_count: failedCount,
@@ -898,10 +1424,10 @@ export class ProctoringRecorderController {
         recorder_unavailable: !this.state.recorderAvailable,
       };
 
-      let ok = true;
-      let error = "";
+      let ok = !this._withdrawn;
+      let error = this._withdrawn ? "Consent has been withdrawn." : "";
       let summary = null;
-      if (typeof this.api?.completeProctoringSession === "function") {
+      if (!this._withdrawn && typeof this.api?.completeProctoringSession === "function") {
         try {
           summary = await this.api.completeProctoringSession(completionPayload);
         } catch (err) {
@@ -920,6 +1446,7 @@ export class ProctoringRecorderController {
 
       return {
         ok,
+        withdrawn: this._withdrawn,
         incomplete: isIncomplete,
         summary,
         error,
@@ -931,27 +1458,24 @@ export class ProctoringRecorderController {
   }
 
   stop() {
-    return this.flushAndStop("unmounted");
+    return this.pauseForUnmount();
   }
 
-  withdraw() {
-    this._withdrawn = true;
-    this._active = false;
-    this._stopping = true;
-    this._stopped = true;
-    this._stopGpsSampler();
-    this._detachListeners();
-    this._uploadQueue.splice(0);
-    this._stopRecorder("video");
-    this._stopRecorder("audio");
-    this._stopAllTracks();
-    this._emitState({
-      sessionState: "withdrawn",
-      cameraState: "stopped",
-      micState: "stopped",
-      gpsState: "stopped",
-    });
-    return this.getState();
+  async withdraw() {
+    this._localStopForWithdrawal();
+    let serverError = "";
+    if (typeof this.api?.recordProctoringConsent === "function") {
+      try {
+        await this.api.recordProctoringConsent({ withdraw: true });
+      } catch (err) {
+        serverError = err?.message || "Failed to persist consent withdrawal.";
+        this._emitState({ lastError: serverError });
+      }
+    }
+    return {
+      ...this.getState(),
+      serverError,
+    };
   }
 }
 

@@ -4,6 +4,7 @@ Admin Assessment Invitation Lifecycle APIs (Phase 3L)
 Endpoints for Integrator to wire into `backend/api/urls.py`:
 - `GET  /api/v1/admin/recruitment/invitations`                       -> admin_invitations.admin_invitations_root
 - `POST /api/v1/admin/recruitment/invitations`                       -> admin_invitations.admin_invitations_root
+- `POST /api/v1/admin/recruitment/invitations/bulk`                  -> admin_invitations.admin_invitations_bulk
 - `POST /api/v1/admin/recruitment/invitations/<str:attempt_id>/resend` -> admin_invitations.admin_invitation_resend
 - `POST /api/v1/admin/recruitment/invitations/<str:attempt_id>/revoke` -> admin_invitations.admin_invitation_revoke
 
@@ -22,16 +23,26 @@ import json
 import logging
 import uuid
 
+from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
 from api.decorators import require_admin_role
-from api.models import AdminAuditLog, ApplicantRoundAttempt, Candidate, RoundType, SessionRound
+from api.models import (
+    AdminAuditLog,
+    ApplicantRoundAttempt,
+    Candidate,
+    RecruitmentEmailLog,
+    RoundType,
+    Session,
+    SessionRound,
+)
 from api.services.assessment_invitation_service import (
     DEFAULT_INVITATION_EXPIRY_DAYS,
     InvitationServiceError,
     build_assessment_url,
     build_invitation_payload,
+    issue_bulk_round_invitations,
     issue_round_invitation,
     resend_round_invitation,
     revoke_round_invitation,
@@ -136,11 +147,38 @@ def admin_invitations_root(request):
         if round_uuid:
             qs = qs.filter(round_id=round_uuid)
 
+        attempts = [
+            att
+            for att in qs[:200]
+            if str(att.candidate.session_id) == str(att.round.session_id)
+        ]
+
+        # Batch-query latest non-test email log per attempt_id in a single query (zero N+1)
+        attempt_ids = [att.id for att in attempts]
+        latest_email_by_attempt = {}
+        if attempt_ids:
+            for row in (
+                RecruitmentEmailLog.objects.filter(
+                    attempt_id__in=attempt_ids,
+                    is_test_send=False,
+                )
+                .order_by("-created_at", "-id")
+                .values("id", "attempt_id", "status", "provider", "created_at")
+            ):
+                aid = row["attempt_id"]
+                if aid not in latest_email_by_attempt:
+                    latest_email_by_attempt[aid] = {
+                        "status": row["status"],
+                        "provider": row["provider"] or "",
+                        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                        "log_id": str(row["id"]),
+                    }
+
         invitations = []
-        for att in qs[:200]:
-            if str(att.candidate.session_id) != str(att.round.session_id):
-                continue
-            invitations.append(build_invitation_payload(att))
+        for att in attempts:
+            item = build_invitation_payload(att)
+            item["email_status"] = latest_email_by_attempt.get(att.id)
+            invitations.append(item)
 
         return JsonResponse(
             success_response({
@@ -257,6 +295,133 @@ def admin_invitations_root(request):
         )
 
     return JsonResponse(error_response("Method not allowed"), status=405)
+
+
+@csrf_exempt
+@require_admin_role("super_admin", "hiring_manager")
+def admin_invitations_bulk(request):
+    """
+    POST /api/v1/admin/recruitment/invitations/bulk
+    Bulk-issue (or selectively rotate pending/revoked/expired) assessment invitations
+    for candidates in a single session. Returns one-time assessment_url ONLY for
+    newly issued or rotated attempts. Audit log stores token_prefixes ONLY.
+    """
+    if request.method != "POST":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+
+    actor_email, _actor_role = _get_actor(request)
+    try:
+        data = _parse_json(request)
+        candidate_ids = data.get("candidate_ids")
+        if not isinstance(candidate_ids, list) or len(candidate_ids) == 0:
+            raise InvitationServiceError(
+                "candidate_ids must be a non-empty list.",
+                400,
+                "missing_field",
+            )
+        max_recipients = int(getattr(settings, "RECRUITMENT_BULK_MAX_RECIPIENTS", 50))
+        if len(candidate_ids) > max_recipients:
+            raise InvitationServiceError(
+                f"Maximum {max_recipients} candidates allowed per bulk invitation batch (got {len(candidate_ids)}).",
+                400,
+                "batch_limit_exceeded",
+            )
+
+        session_uuid = _parse_uuid(data.get("session_id"), "session_id", required=True)
+        round_uuid = _parse_uuid(data.get("round_id"), "round_id", required=True)
+        expires_in_days = validate_expiry_days(
+            data.get("expires_in_days"), default=DEFAULT_INVITATION_EXPIRY_DAYS
+        )
+        raw_rotate = data.get("rotate_existing", False)
+        if not isinstance(raw_rotate, bool):
+            raise InvitationServiceError(
+                "rotate_existing must be a boolean.",
+                400,
+                "invalid_rotate_existing",
+            )
+
+        results = issue_bulk_round_invitations(
+            candidate_ids,
+            session_id=str(session_uuid),
+            round_id=str(round_uuid),
+            expires_in_days=expires_in_days,
+            rotate_existing=raw_rotate,
+            actor_email=actor_email,
+        )
+    except InvitationServiceError as exc:
+        return _err_resp(exc)
+
+    issued_count = sum(1 for r in results if not r["already_issued"] and r["assessment_url"])
+    rotated_count = sum(1 for r in results if r["rotated"] and r["assessment_url"])
+    skipped_count = sum(1 for r in results if r["skipped_reason"])
+    token_prefixes = [r["token_prefix"] for r in results if r.get("token_prefix")]
+
+    _audit(
+        request,
+        "invitations_bulk_issued",
+        target_id=str(round_uuid),
+        details={
+            "session_id": str(session_uuid),
+            "round_id": str(round_uuid),
+            "total_requested": len(candidate_ids),
+            "total_processed": len(results),
+            "issued_count": issued_count,
+            "rotated_count": rotated_count,
+            "skipped_count": skipped_count,
+            "expires_in_days": expires_in_days,
+            "rotate_existing": raw_rotate,
+            "token_prefixes": token_prefixes,
+        },
+    )
+
+    session_obj = Session.objects.select_related("company").filter(id=session_uuid).first()
+    round_obj = SessionRound.objects.filter(id=round_uuid).first()
+
+    session_info = (
+        {
+            "id": str(session_obj.id),
+            "name": session_obj.name,
+            "job_title": session_obj.job_title,
+            "company_name": session_obj.company.name if session_obj.company else "",
+            "work_location": session_obj.work_location or "",
+            "stipend_display": session_obj.stipend_display or "",
+        }
+        if session_obj
+        else {"id": str(session_uuid)}
+    )
+    round_info = (
+        {
+            "id": str(round_obj.id),
+            "name": round_obj.name,
+            "round_type": round_obj.round_type,
+            "round_number": round_obj.round_number,
+            "time_limit_minutes": round_obj.time_limit_minutes,
+            "question_count": results[0]["question_count"] if results else 0,
+            "passing_score": round_obj.passing_score,
+            "instructions": round_obj.instructions or "",
+            "proctoring_policy": (
+                dict(round_obj.proctoring_policy)
+                if isinstance(round_obj.proctoring_policy, dict)
+                else {}
+            ),
+        }
+        if round_obj
+        else {"id": str(round_uuid)}
+    )
+
+    return JsonResponse(
+        success_response({
+            "session": session_info,
+            "round": round_info,
+            "results": results,
+            "total_requested": len(candidate_ids),
+            "total_processed": len(results),
+            "issued_count": issued_count,
+            "rotated_count": rotated_count,
+            "skipped_count": skipped_count,
+        }),
+        status=200,
+    )
 
 
 @csrf_exempt

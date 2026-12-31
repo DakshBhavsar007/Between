@@ -18,6 +18,7 @@ Private, modular object storage abstraction for continuous proctoring chunks:
 """
 
 from abc import ABC, abstractmethod
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -75,6 +76,7 @@ _OBJECT_KEY_RE = re.compile(
 )
 
 _R2_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _normalize_uuid(value, label: str = "id") -> str:
@@ -125,6 +127,19 @@ def compute_sha256(raw_bytes: bytes) -> str:
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise StorageValidationError("Payload must be bytes.")
     return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def verify_chunk_sha256(raw_bytes: bytes, expected_hex: str) -> bool:
+    """Verify media chunk SHA-256 digest in constant time using hmac.compare_digest."""
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        return False
+    if not isinstance(expected_hex, str):
+        return False
+    expected_norm = expected_hex.strip().lower()
+    if not _HEX64_RE.fullmatch(expected_norm):
+        return False
+    actual_hex = compute_sha256(bytes(raw_bytes))
+    return hmac.compare_digest(actual_hex, expected_norm)
 
 
 def detect_media_container_mime(raw_bytes: bytes, media_kind: str) -> Optional[str]:
@@ -410,18 +425,54 @@ class R2ProctoringStorage(ProctoringStorageBackend):
             )
         return self._client
 
+    @staticmethod
+    def _build_put_object_kwargs(
+        bucket_name: str,
+        key: str,
+        payload: bytes,
+        content_type: str,
+    ) -> Dict[str, object]:
+        kwargs: Dict[str, object] = {
+            "Bucket": bucket_name,
+            "Key": key,
+            "Body": payload,
+            "ContentType": (content_type or "application/octet-stream").strip(),
+        }
+        if payload:
+            checksum_b64 = base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii")
+            kwargs["ChecksumSHA256"] = checksum_b64
+        return kwargs
+
     def put_chunk(self, object_key: str, raw_bytes: bytes, content_type: str) -> Dict[str, object]:
         key = _validate_object_key(object_key)
         if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
             raise StorageValidationError("Media chunk payload is empty or invalid.")
         client = self._get_client()
         payload = bytes(raw_bytes)
-        client.put_object(
-            Bucket=self._bucket_name,
-            Key=key,
-            Body=payload,
-            ContentType=(content_type or "application/octet-stream").strip(),
+        put_kwargs = self._build_put_object_kwargs(
+            self._bucket_name,
+            key,
+            payload,
+            content_type,
         )
+        try:
+            client.put_object(**put_kwargs)
+        except TypeError as exc:
+            if "ChecksumSHA256" in put_kwargs and "ChecksumSHA256" in str(exc):
+                put_kwargs.pop("ChecksumSHA256", None)
+                client.put_object(**put_kwargs)
+            else:
+                raise
+        except Exception as exc:
+            if (
+                "ChecksumSHA256" in put_kwargs
+                and type(exc).__name__ == "ParamValidationError"
+                and "ChecksumSHA256" in str(exc)
+            ):
+                put_kwargs.pop("ChecksumSHA256", None)
+                client.put_object(**put_kwargs)
+            else:
+                raise
         return {
             "object_key": key,
             "size_bytes": len(payload),
