@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { testAPI } from "../../lib/api";
 import { TestShell } from "../../components/test/TestShell";
@@ -18,6 +18,7 @@ export default function MCQRound() {
   const [answers, setAnswers] = useState({});
   const [flagged, setFlagged] = useState(new Set());
   const [submitting, setSubmitting] = useState(false);
+  const recorderRef = useRef(null);
 
   useEffect(() => {
     if (!token) {
@@ -90,6 +91,16 @@ export default function MCQRound() {
     setSubmitting(true);
 
     try {
+      const flushRes = await recorderRef.current?.flushAndStop("submitted");
+      if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
+        toast("Some recording chunks could not finish uploading. Submitting assessment.", { icon: "⚠️" });
+      }
+    } catch (flushErr) {
+      console.error("Proctoring flush failed", flushErr);
+      toast("Recording flush was interrupted. Submitting assessment.", { icon: "⚠️" });
+    }
+
+    try {
       await testAPI.submitMcq(answers);
       toast.success("Submission received and pending human review.");
       if (context?.application_id) {
@@ -139,6 +150,8 @@ export default function MCQRound() {
       companyName={context.company_name}
       siblingRounds={context.sibling_rounds}
       onExpiry={handleSubmit}
+      recorderRef={recorderRef}
+      proctoringContext={context}
     >
       <div className="grid h-full grid-cols-12 gap-5 p-5 overflow-hidden">
         {/* Question Panel */}

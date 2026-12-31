@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { testAPI } from "../../lib/api";
 import { TestShell } from "../../components/test/TestShell";
@@ -20,6 +20,7 @@ export default function CodingRound() {
   const [consoleOutput, setConsoleOutput] = useState("Run your code to see results here.");
   const [running, setRunning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const recorderRef = useRef(null);
 
   // Custom Input Testing States
   const [useCustomInput, setUseCustomInput] = useState(false);
@@ -176,6 +177,16 @@ export default function CodingRound() {
     setSubmitting(true);
 
     try {
+      const flushRes = await recorderRef.current?.flushAndStop("submitted");
+      if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
+        toast("Some recording chunks could not finish uploading. Submitting assessment.", { icon: "⚠️" });
+      }
+    } catch (flushErr) {
+      console.error("Proctoring flush failed", flushErr);
+      toast("Recording flush was interrupted. Submitting assessment.", { icon: "⚠️" });
+    }
+
+    try {
       const submissions = problems.map((p) => {
         const result = problemResults[p.slug] || {};
         return {
@@ -245,6 +256,8 @@ export default function CodingRound() {
       companyName={context.company_name}
       siblingRounds={context.sibling_rounds}
       onExpiry={handleSubmit}
+      recorderRef={recorderRef}
+      proctoringContext={context}
     >
       <div className="grid h-full grid-cols-12 gap-5 p-5 overflow-hidden">
         {/* Problem Panel */}

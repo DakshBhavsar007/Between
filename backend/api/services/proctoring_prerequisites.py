@@ -60,6 +60,18 @@ def is_location_waived(candidate) -> bool:
     return bool(auth_by) and auth_role in AUTHORIZED_WAIVER_ROLES
 
 
+def _safe_positive_int(value, fallback: int, minimum: int = 1, maximum: Optional[int] = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        result = fallback
+    elif value < minimum:
+        result = fallback
+    else:
+        result = value
+    if maximum is not None and result > maximum:
+        result = maximum
+    return result
+
+
 def get_round_policy_snapshot(session_round, candidate=None) -> Dict[str, object]:
     """Return a normalized server-authoritative policy snapshot for a recruitment round."""
     raw = getattr(session_round, "proctoring_policy", None)
@@ -69,9 +81,60 @@ def get_round_policy_snapshot(session_round, candidate=None) -> Dict[str, object
     if mode not in VALID_LOCATION_MODES:
         mode = LocationMode.REQUIRED_GPS.value
 
-    retention_days = policy.get("retention_days")
-    if not isinstance(retention_days, int) or retention_days <= 0:
-        retention_days = int(getattr(settings, "PROCTORING_DEFAULT_RETENTION_DAYS", 30))
+    default_retention = int(getattr(settings, "PROCTORING_DEFAULT_RETENTION_DAYS", 30))
+    retention_days = _safe_positive_int(policy.get("retention_days"), default_retention, minimum=1)
+
+    default_chunk_seconds = _safe_positive_int(
+        getattr(settings, "PROCTORING_CHUNK_SECONDS", 30), 30, minimum=5, maximum=300
+    )
+    chunk_seconds = _safe_positive_int(
+        policy.get("chunk_seconds"), default_chunk_seconds, minimum=5, maximum=300
+    )
+
+    default_gps_interval = _safe_positive_int(
+        getattr(settings, "PROCTORING_GPS_INTERVAL_SECONDS", None)
+        or getattr(settings, "PROCTORING_GPS_SAMPLING_INTERVAL_SECONDS", 60),
+        60,
+        minimum=10,
+        maximum=3600,
+    )
+    gps_sampling_interval_seconds = _safe_positive_int(
+        policy.get("gps_sampling_interval_seconds"), default_gps_interval, minimum=10, maximum=3600
+    )
+
+    default_video_bps = _safe_positive_int(
+        getattr(settings, "PROCTORING_VIDEO_BPS", 160000), 160000, minimum=16000, maximum=5_000_000
+    )
+    raw_video_bps = policy.get("video_bps") if "video_bps" in policy else policy.get("max_video_bps")
+    video_bps = _safe_positive_int(raw_video_bps, default_video_bps, minimum=16000, maximum=5_000_000)
+
+    default_audio_bps = _safe_positive_int(
+        getattr(settings, "PROCTORING_AUDIO_BPS", 32000), 32000, minimum=8000, maximum=512_000
+    )
+    raw_audio_bps = policy.get("audio_bps") if "audio_bps" in policy else policy.get("max_audio_bps")
+    audio_bps = _safe_positive_int(raw_audio_bps, default_audio_bps, minimum=8000, maximum=512_000)
+
+    raw_max_chunk_bytes = policy.get("max_chunk_bytes")
+    settings_max_chunk_bytes = getattr(settings, "PROCTORING_MAX_CHUNK_BYTES", None)
+    if not isinstance(raw_max_chunk_bytes, bool) and isinstance(raw_max_chunk_bytes, int) and raw_max_chunk_bytes > 0:
+        max_chunk_bytes = min(raw_max_chunk_bytes, 50 * 1024 * 1024)
+    elif (
+        not isinstance(settings_max_chunk_bytes, bool)
+        and isinstance(settings_max_chunk_bytes, int)
+        and settings_max_chunk_bytes > 0
+    ):
+        max_chunk_bytes = min(settings_max_chunk_bytes, 50 * 1024 * 1024)
+    else:
+        from api.services.storage_status import calculate_recording_quota
+
+        duration_minutes = max(1, int(getattr(session_round, "time_limit_minutes", 30) or 30))
+        quota = calculate_recording_quota(
+            duration_minutes=duration_minutes,
+            video_bps=video_bps,
+            audio_bps=audio_bps,
+            chunk_seconds=chunk_seconds,
+        )
+        max_chunk_bytes = int(quota["max_chunk_bytes"])
 
     return {
         "policy_version": PROCTORING_POLICY_VERSION,
@@ -83,6 +146,11 @@ def get_round_policy_snapshot(session_round, candidate=None) -> Dict[str, object
         "require_camera": bool(policy.get("require_camera", True)),
         "require_microphone": bool(policy.get("require_microphone", True)),
         "location_waived": is_location_waived(candidate) if candidate is not None else False,
+        "chunk_seconds": chunk_seconds,
+        "gps_sampling_interval_seconds": gps_sampling_interval_seconds,
+        "max_chunk_bytes": max_chunk_bytes,
+        "video_bps": video_bps,
+        "audio_bps": audio_bps,
     }
 
 
@@ -209,10 +277,12 @@ def evaluate_proctoring_prerequisites(attempt) -> Dict[str, object]:
     require_mic = snapshot["require_microphone"]
     requires_gps = snapshot["location_mode"] == LocationMode.REQUIRED_GPS.value and not snapshot["location_waived"]
 
+    camera_consent_ok = bool(latest_consent and latest_consent.consent_camera)
+    mic_consent_ok = bool(latest_consent and latest_consent.consent_microphone)
     media_consent_ok = bool(
         latest_consent
-        and (not require_camera or latest_consent.consent_camera)
-        and (not require_mic or latest_consent.consent_microphone)
+        and (not require_camera or camera_consent_ok)
+        and (not require_mic or mic_consent_ok)
     )
     location_consent_ok = bool(latest_consent and latest_consent.consent_location)
     location_verified = _has_valid_stored_location(recording)
@@ -245,8 +315,13 @@ def evaluate_proctoring_prerequisites(attempt) -> Dict[str, object]:
         "coordinate_rounding_decimals": snapshot["coordinate_rounding_decimals"],
         "require_camera": require_camera,
         "require_microphone": require_mic,
+        "chunk_seconds": snapshot["chunk_seconds"],
+        "gps_interval_seconds": snapshot["gps_sampling_interval_seconds"],
+        "gps_sampling_interval_seconds": snapshot["gps_sampling_interval_seconds"],
         "location_waived": snapshot["location_waived"],
         "requires_location_gps": requires_gps,
+        "camera_consent_recorded": camera_consent_ok,
+        "microphone_consent_recorded": mic_consent_ok,
         "media_consent_recorded": media_consent_ok,
         "location_consent_recorded": location_consent_ok,
         "location_verified": location_verified,

@@ -41,6 +41,7 @@ export default function InterviewRound() {
   const canvasRef = useRef(null);
   const audioContextRef = useRef(null);
   const animationFrameRef = useRef(null);
+  const recorderRef = useRef(null);
 
   // Initialize Voice Interview hook
   const {
@@ -339,6 +340,16 @@ export default function InterviewRound() {
     setSubmitting(true);
 
     try {
+      const flushRes = await recorderRef.current?.flushAndStop("submitted");
+      if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
+        toast("Some recording chunks could not finish uploading. Submitting assessment.", { icon: "⚠️" });
+      }
+    } catch (flushErr) {
+      console.error("Proctoring flush failed", flushErr);
+      toast("Recording flush was interrupted. Submitting assessment.", { icon: "⚠️" });
+    }
+
+    try {
       // Release camera streams
       if (localStream) {
         localStream.getTracks().forEach((t) => t.stop());
@@ -469,6 +480,8 @@ export default function InterviewRound() {
       companyName={context.company_name}
       siblingRounds={context.sibling_rounds}
       onExpiry={handleFinalSubmit}
+      recorderRef={recorderRef}
+      proctoringContext={context}
     >
       <div className="flex h-full items-center justify-center p-5 overflow-hidden font-sans">
         <div className="flex h-full w-full max-w-5xl flex-col rounded-2xl border border-gray-200 bg-white shadow-sm overflow-hidden">

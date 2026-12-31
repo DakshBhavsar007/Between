@@ -30,6 +30,7 @@ import { API_HOST } from '../../lib/api';
 import AdminMailStudioTab from '../../components/admin/AdminMailStudioTab';
 import AdminPipelineTab from '../../components/admin/AdminPipelineTab';
 import AdminReviewsTab from '../../components/admin/AdminReviewsTab';
+import AdminProctoringTab from '../../components/admin/AdminProctoringTab';
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
@@ -82,6 +83,7 @@ export default function AdminDashboard() {
   const [newGroqLabel, setNewGroqLabel] = useState('');
   const [addingGroqKey, setAddingGroqKey] = useState(false);
   const [mailPrefill, setMailPrefill] = useState(null);
+  const [proctoringFocus, setProctoringFocus] = useState(null);
 
   const fetchDashboardData = async () => {
     setLoading(true);
@@ -566,6 +568,12 @@ export default function AdminDashboard() {
                 Assessment Reviews
               </button>
               <button 
+                onClick={() => { setActiveTab('proctoring'); setSearchQuery(''); setProctoringFocus(null); }}
+                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'proctoring' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+              >
+                Proctoring
+              </button>
+              <button 
                 onClick={() => { setActiveTab('recruitment-mail'); setSearchQuery(''); }}
                 className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'recruitment-mail' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
               >
@@ -603,6 +611,12 @@ export default function AdminDashboard() {
             />
           ) : activeTab === 'reviews' ? (
             <AdminReviewsTab adminToken={getAdminToken()} />
+          ) : activeTab === 'proctoring' ? (
+            <AdminProctoringTab
+              adminToken={getAdminToken()}
+              initialAttemptId={proctoringFocus?.attemptId || ''}
+              initialSearch={proctoringFocus?.q || ''}
+            />
           ) : activeTab === 'recruitment-mail' ? (
             <AdminMailStudioTab adminToken={getAdminToken()} prefillCandidate={mailPrefill} />
           ) : activeTab === 'llm' ? (

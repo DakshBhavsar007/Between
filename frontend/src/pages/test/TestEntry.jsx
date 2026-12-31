@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { testAPI } from "../../lib/api";
 
 const DEFAULT_LOCATION_PURPOSE =
-  "Minimum rounded location coordinates are verified once before the assessment for recruitment eligibility and integrity review by authorized admins. Location verification is not proof of identity and is never automatic evidence of cheating.";
+  "Minimum rounded location coordinates are verified before and periodically during the assessment for recruitment eligibility and integrity review by authorized admins. Location verification is not proof of identity and is never automatic evidence of cheating.";
 const DEFAULT_LOCATION_ALTERNATIVE =
   "If your device cannot share location or you need an accessibility accommodation, contact support@between.indevs.in before starting the assessment.";
 const MAX_ACCEPTABLE_ACCURACY_M = 5000;
@@ -76,10 +76,13 @@ export default function TestEntry() {
   const [error, setError] = useState("");
   const [data, setData] = useState(null);
 
-  // Separate consent checkboxes (hydrated from server when returning/refreshing)
-  const [mediaConsent, setMediaConsent] = useState(false);
+  // Three separate explicit consent checkboxes (hydrated from server when returning/refreshing)
+  const [cameraConsent, setCameraConsent] = useState(false);
+  const [micConsent, setMicConsent] = useState(false);
   const [locationConsent, setLocationConsent] = useState(false);
-  const [mediaConsentSaved, setMediaConsentSaved] = useState(false);
+
+  const [cameraConsentSaved, setCameraConsentSaved] = useState(false);
+  const [micConsentSaved, setMicConsentSaved] = useState(false);
   const [locationConsentSaved, setLocationConsentSaved] = useState(false);
 
   // Separate Camera/Microphone permission state
@@ -93,19 +96,29 @@ export default function TestEntry() {
   const [locationError, setLocationError] = useState("");
   const [locationSummary, setLocationSummary] = useState(null);
 
+  // Consent withdrawal state
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const [withdrawMessage, setWithdrawMessage] = useState("");
+
   const hydrateFromServer = (res) => {
     setData(res);
-    if (res?.media_consent_recorded) {
-      setMediaConsent(true);
-      setMediaConsentSaved(true);
-    }
-    if (res?.location_consent_recorded) {
-      setLocationConsent(true);
-      setLocationConsentSaved(true);
-    }
+    const camSaved = Boolean(res?.camera_consent_recorded ?? res?.consent_camera);
+    const micSaved = Boolean(res?.microphone_consent_recorded ?? res?.consent_microphone);
+    const locSaved = Boolean(res?.location_consent_recorded ?? res?.consent_location);
+
+    setCameraConsent(camSaved);
+    setCameraConsentSaved(camSaved);
+    setMicConsent(micSaved);
+    setMicConsentSaved(micSaved);
+    setLocationConsent(locSaved);
+    setLocationConsentSaved(locSaved);
+
     if (res?.location_verified && res?.location_summary) {
       setLocationSummary(res.location_summary);
       setLocationStatus("granted");
+    } else if (!res?.location_verified) {
+      setLocationSummary(null);
+      setLocationStatus("idle");
     }
   };
 
@@ -131,34 +144,56 @@ export default function TestEntry() {
 
   const locationMode = data?.location_mode || "required_gps";
   const locationWaived = Boolean(data?.location_waived);
+  const requireCamera = data?.require_camera !== false;
+  const requireMic = data?.require_microphone !== false;
   const requiresGps = locationMode === "required_gps" && !locationWaived;
-  const showsGpsCheck = (locationMode === "required_gps" || locationMode === "optional_gps") && !locationWaived;
+  const showsGpsCheck =
+    (locationMode === "required_gps" || locationMode === "optional_gps") && !locationWaived;
   const locationPurpose = data?.location_purpose || DEFAULT_LOCATION_PURPOSE;
   const locationAlternative = data?.location_alternative || DEFAULT_LOCATION_ALTERNATIVE;
   const retentionDays = data?.retention_days ?? 30;
   const roundingDecimals = data?.coordinate_rounding_decimals ?? 3;
+  const gpsIntervalSeconds = data?.gps_interval_seconds ?? 60;
+
+  const hasAnySavedConsent = cameraConsentSaved || micConsentSaved || locationConsentSaved;
 
   const requestMediaPermissions = async () => {
     setMediaError("");
-    if (!mediaConsent) {
-      setMediaError("Please review and accept the camera and microphone consent notice first.");
+    setWithdrawMessage("");
+    if ((requireCamera && !cameraConsent) || (requireMic && !micConsent)) {
+      setMediaError(
+        "Please accept both the continuous camera video recording consent and the continuous microphone audio recording consent before granting device permissions."
+      );
       return;
     }
+    if (!cameraConsent && !micConsent) {
+      setMediaError("Please select at least one camera or microphone consent option first.");
+      return;
+    }
+
     setMediaBusy(true);
     try {
       // Persist explicit consent server-side BEFORE calling getUserMedia.
-      if (!mediaConsentSaved) {
+      const needsConsentSave =
+        (cameraConsent && !cameraConsentSaved) || (micConsent && !micConsentSaved);
+      if (needsConsentSave) {
         const updated = await testAPI.recordProctoringConsent({
-          consent_camera: true,
-          consent_microphone: true,
+          consent_camera: cameraConsent,
+          consent_microphone: micConsent,
+          consent_recording: cameraConsent || micConsent,
         });
-        setMediaConsentSaved(true);
+        if (cameraConsent) setCameraConsentSaved(true);
+        if (micConsent) setMicConsentSaved(true);
         setData((prev) => ({ ...(prev || {}), ...updated }));
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: Boolean(cameraConsent),
+        audio: Boolean(micConsent),
+      });
       stream.getTracks().forEach((track) => track.stop());
-      setCameraGranted(true);
-      setMicGranted(true);
+      setCameraGranted(Boolean(cameraConsent));
+      setMicGranted(Boolean(micConsent));
     } catch (err) {
       console.error("Camera/microphone check failed", err);
       setCameraGranted(false);
@@ -166,7 +201,7 @@ export default function TestEntry() {
       setMediaError(
         err?.message && !String(err.message).includes("Permission")
           ? err.message
-          : "Camera and microphone access is required. Allow both permissions in your browser site settings and try again."
+          : "Camera and microphone access is required. If permission is denied or revoked, recording is interrupted and logged for human review. Allow both permissions in your browser site settings and try again."
       );
     } finally {
       setMediaBusy(false);
@@ -175,8 +210,11 @@ export default function TestEntry() {
 
   const requestLocationPermission = async () => {
     setLocationError("");
+    setWithdrawMessage("");
     if (!locationConsent) {
-      setLocationError("Please review and accept the location notice before sharing your location.");
+      setLocationError(
+        "Please review and accept the periodic GPS location collection consent notice before sharing your location."
+      );
       return;
     }
 
@@ -191,7 +229,9 @@ export default function TestEntry() {
         setData((prev) => ({ ...(prev || {}), ...updated }));
       } catch (err) {
         setLocationStatus("error");
-        setLocationError(err?.message || "Could not record location consent on server. Please retry.");
+        setLocationError(
+          err?.message || "Could not record location consent on server. Please retry."
+        );
         return;
       }
     }
@@ -252,14 +292,55 @@ export default function TestEntry() {
     );
   };
 
-  const mediaReady = cameraGranted && micGranted && mediaConsentSaved;
+  const handleWithdrawConsent = async () => {
+    setWithdrawBusy(true);
+    setWithdrawMessage("");
+    setMediaError("");
+    setLocationError("");
+    try {
+      const updated = await testAPI.recordProctoringConsent({ withdraw: true });
+      setCameraConsent(false);
+      setMicConsent(false);
+      setLocationConsent(false);
+      setCameraConsentSaved(false);
+      setMicConsentSaved(false);
+      setLocationConsentSaved(false);
+      setCameraGranted(false);
+      setMicGranted(false);
+      setLocationStatus("idle");
+      setLocationSummary(null);
+      setData((prev) => ({
+        ...(prev || {}),
+        ...(updated || {}),
+        media_consent_recorded: false,
+        camera_consent_recorded: false,
+        microphone_consent_recorded: false,
+        location_consent_recorded: false,
+        location_verified: false,
+        prerequisites_satisfied: false,
+      }));
+      setWithdrawMessage(
+        "Consent withdrawn. Camera, microphone, and location collection will not run unless you grant consent again."
+      );
+    } catch (err) {
+      setMediaError(err?.message || "Failed to withdraw consent. Please retry.");
+    } finally {
+      setWithdrawBusy(false);
+    }
+  };
+
+  const cameraReady = !requireCamera || (cameraConsent && cameraConsentSaved && cameraGranted);
+  const micReady = !requireMic || (micConsent && micConsentSaved && micGranted);
+  const mediaReady = cameraReady && micReady;
   const serverPrereqsOk = Boolean(data?.prerequisites_satisfied);
   const locationReady = !requiresGps || (locationConsentSaved && locationStatus === "granted");
-  const canStart = mediaConsent && mediaReady && locationReady && serverPrereqsOk;
+  const canStart = mediaReady && locationReady && serverPrereqsOk;
 
   const handleStart = () => {
-    if (!mediaConsent || !mediaReady) {
-      setMediaError("Camera and microphone consent and permissions are required to start this assessment.");
+    if (!mediaReady) {
+      setMediaError(
+        "Camera and microphone recording consents and live device permissions are required to start this assessment."
+      );
       return;
     }
     if (requiresGps && (!locationConsentSaved || locationStatus !== "granted")) {
@@ -343,40 +424,88 @@ export default function TestEntry() {
           </div>
         </div>
 
-        {/* Assessment Rules */}
+        {/* Continuous Recording & Privacy Disclosure */}
         <div className="mt-6">
-          <h3 className="font-semibold text-gray-900 text-sm">Important Instructions</h3>
-          <ul className="mt-2.5 space-y-2 text-xs text-gray-600 list-disc pl-5">
-            <li>This assessment is proctored. Your camera and microphone remain active during the test.</li>
-            <li>Do not switch tabs or open other applications during the assessment.</li>
-            <li>Keep your face clearly visible in a quiet, well-lit room.</li>
+          <h3 className="font-semibold text-gray-900 text-sm">Proctoring Disclosure &amp; Important Instructions</h3>
+          <ul className="mt-2.5 space-y-2 text-xs text-gray-600 list-disc pl-5 leading-relaxed">
             <li>
-              Location coordinates and consent metadata are subject to a <strong>{retentionDays}-day</strong>{" "}
-              retention policy (scheduled for removal/anonymization once the cleanup job runs;
-              assessment scores remain separate) and restricted to authorized hiring admins/reviewers.
-              Review signals and location checks are never proof of identity and are never treated as
-              automatic evidence of cheating.
+              <strong>Continuous webcam video &amp; microphone audio recording:</strong> When
+              consented, your camera video and microphone audio are recorded continuously as
+              separate streams during the assessment and uploaded in chunks to secure private
+              storage for authorized recruiter/admin review.
+            </li>
+            <li>
+              <strong>Periodic GPS collection:</strong> During the assessment (when enabled and
+              consented), approximate location is checked periodically (every ~{gpsIntervalSeconds}s).
+            </li>
+            <li>
+              <strong>Stops automatically when finished:</strong> All video recording, audio
+              recording, and GPS sampling stop immediately when you submit, time expires, the
+              session is terminated, or you leave the assessment. Nothing is recorded afterward.
+            </li>
+            <li>
+              <strong>Access &amp; retention:</strong> Recordings, location coordinates, and consent
+              metadata are restricted to authorized reviewers/admins and subject to a{" "}
+              <strong>{retentionDays}-day</strong> retention policy (scheduled for removal or
+              anonymization once the cleanup job runs; assessment scores remain separate).
+            </li>
+            <li>
+              <strong>Denied or revoked permissions:</strong> If camera, microphone, or required
+              location permission is denied or revoked, entry may be blocked or the interruption is
+              logged honestly for human review. Browser limitations (such as missing{" "}
+              <code>MediaRecorder</code> support, network drops, or coarse Wi-Fi location estimates)
+              may cause incomplete capture. Review signals and location checks are{" "}
+              <strong>not proof of identity</strong> and are{" "}
+              <strong>never treated as automatic evidence of cheating</strong>.
             </li>
           </ul>
         </div>
 
-        {/* Separate Section 1: Camera & Microphone Consent & Permission */}
+        {/* Separate Section 1: Camera & Microphone Consents (A & B) & Device Check */}
         <div className="mt-6 rounded-xl border border-blue-100 bg-blue-50/30 p-5 space-y-3">
           <h3 className="text-xs font-bold text-blue-800 uppercase tracking-wider">
             1. Camera &amp; Microphone Check
           </h3>
-          <label className="flex items-start gap-2.5 text-xs text-gray-700 cursor-pointer">
+
+          <label
+            htmlFor="consent-camera"
+            className="flex items-start gap-2.5 text-xs text-gray-700 cursor-pointer"
+          >
             <input
+              id="consent-camera"
               type="checkbox"
-              checked={mediaConsent}
-              disabled={mediaConsentSaved}
-              onChange={(e) => setMediaConsent(e.target.checked)}
+              aria-label="Consent to continuous camera video recording"
+              checked={cameraConsent}
+              disabled={cameraConsentSaved}
+              onChange={(e) => setCameraConsent(e.target.checked)}
               className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600"
             />
             <span>
-              I have read the privacy notice and consent to camera and microphone access during this
-              proctored assessment. Subject to a {retentionDays}-day retention policy; access is
-              restricted to authorized reviewers/admins.
+              <strong>A. Camera (continuous video recording):</strong> I consent to continuous
+              webcam video recording stored privately for authorized reviewers/admins during this
+              assessment only, subject to a {retentionDays}-day retention policy. Recording stops
+              when the assessment ends or is terminated.
+            </span>
+          </label>
+
+          <label
+            htmlFor="consent-microphone"
+            className="flex items-start gap-2.5 text-xs text-gray-700 cursor-pointer"
+          >
+            <input
+              id="consent-microphone"
+              type="checkbox"
+              aria-label="Consent to continuous microphone audio recording"
+              checked={micConsent}
+              disabled={micConsentSaved}
+              onChange={(e) => setMicConsent(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600"
+            />
+            <span>
+              <strong>B. Microphone (continuous audio recording):</strong> I consent to continuous
+              microphone audio recording stored privately for authorized reviewers/admins during
+              this assessment only, subject to a {retentionDays}-day retention policy. Recording
+              stops when the assessment ends or is terminated.
             </span>
           </label>
 
@@ -396,7 +525,11 @@ export default function TestEntry() {
               <button
                 type="button"
                 onClick={requestMediaPermissions}
-                disabled={!mediaConsent || mediaBusy}
+                disabled={
+                  (requireCamera && !cameraConsent) ||
+                  (requireMic && !micConsent) ||
+                  mediaBusy
+                }
                 className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 shadow-sm disabled:opacity-40"
               >
                 {mediaBusy ? "Saving..." : "Allow Camera & Microphone"}
@@ -411,7 +544,7 @@ export default function TestEntry() {
           )}
         </div>
 
-        {/* Separate Section 2: Location Verification Consent & Permission */}
+        {/* Separate Section 2: Periodic GPS Location Verification Consent (C) & Permission */}
         {showsGpsCheck && (
           <div className="mt-4 rounded-xl border border-indigo-100 bg-indigo-50/30 p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -443,24 +576,31 @@ export default function TestEntry() {
               <strong>111m latitude-grid resolution</strong>). Browser location may use Wi-Fi or
               network estimates and is <strong>not guaranteed to be precise GPS</strong>. Under our{" "}
               <strong>{retentionDays}-day retention policy</strong>, location coordinates are cleared
-              and consent metadata is anonymized when the cleanup job runs (assessment scores remain
+              and consent metadata is anonymized once the cleanup job runs (assessment scores remain
               separate). Access is restricted to authorized admins/reviewers, is{" "}
               <strong>not proof of identity</strong>, and is{" "}
               <strong>never treated as automatic evidence of cheating</strong>.
             </p>
             <p className="text-[11px] text-gray-500">{locationAlternative}</p>
 
-            <label className="flex items-start gap-2.5 text-xs text-gray-700 cursor-pointer">
+            <label
+              htmlFor="consent-location"
+              className="flex items-start gap-2.5 text-xs text-gray-700 cursor-pointer"
+            >
               <input
+                id="consent-location"
                 type="checkbox"
+                aria-label="Consent to periodic GPS location collection"
                 checked={locationConsent}
                 disabled={locationConsentSaved}
                 onChange={(e) => setLocationConsent(e.target.checked)}
                 className="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600"
               />
               <span>
-                I understand why location is collected, its rounding and accuracy limitations, and
-                consent to recording a fresh location check for this assessment.
+                <strong>C. Periodic GPS location collection:</strong> I understand why location is
+                collected, its rounding and browser accuracy limitations, and consent to an initial
+                location check plus periodic location sampling during this assessment (stopping when
+                the assessment ends or is terminated).
               </span>
             </label>
 
@@ -520,6 +660,28 @@ export default function TestEntry() {
           <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-4 text-xs text-gray-600">
             This round uses approximate IP region verification only. Browser geolocation is not
             requested. Location metadata is never proof of identity or automatic evidence of cheating.
+          </div>
+        )}
+
+        {hasAnySavedConsent && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3">
+            <span className="text-[11px] text-gray-600">
+              Changed your mind? You can withdraw saved proctoring consents before starting.
+            </span>
+            <button
+              type="button"
+              onClick={handleWithdrawConsent}
+              disabled={withdrawBusy}
+              className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+            >
+              {withdrawBusy ? "Withdrawing..." : "Withdraw Consent"}
+            </button>
+          </div>
+        )}
+
+        {withdrawMessage && (
+          <div role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            {withdrawMessage}
           </div>
         )}
 

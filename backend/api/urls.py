@@ -32,6 +32,7 @@ from api.views import (
     admin_mail_studio,
     admin_pipeline,
     admin_reviews,
+    admin_proctoring,
     documents,
     reviews,
 )
@@ -335,6 +336,13 @@ urlpatterns = [
     path('api/v1/test/proctoring-flag', round_views.save_proctoring_flag),
     path('api/v1/test/proctoring/consent', proctoring.record_proctoring_consent, name='test-proctoring-consent'),
     path('api/v1/test/proctoring/location', proctoring.submit_proctoring_location, name='test-proctoring-location'),
+    path('api/v1/test/proctoring/session/init', proctoring.init_proctoring_session, name='test-proctoring-session-init'),
+    path('api/v1/test/proctoring/session/start', proctoring.start_proctoring_session, name='test-proctoring-session-start'),
+    path('api/v1/test/proctoring/chunks', proctoring.upload_proctoring_chunk, name='test-proctoring-chunks'),
+    path('api/v1/test/proctoring/location/samples', proctoring.submit_proctoring_location_sample, name='test-proctoring-location-samples'),
+    path('api/v1/test/proctoring/events', proctoring.record_proctoring_event, name='test-proctoring-events'),
+    path('api/v1/test/proctoring/session/complete', proctoring.complete_proctoring_session, name='test-proctoring-session-complete'),
+    path('api/v1/test/proctoring/session/status', proctoring.get_proctoring_session_status, name='test-proctoring-session-status'),
     path('api/v1/test/mock-submit', round_views.mock_submit),
     path('api/v1/test/mock-switch-round', round_views.mock_switch_round),
 
@@ -405,6 +413,17 @@ urlpatterns = [
     path('api/v1/admin/recruitment/reviews/<str:attempt_id>/send-email', admin_reviews.review_send_email, name='admin-review-send-email'),
     path('api/v1/admin/recruitment/reviews/<str:attempt_id>/reconcile-email', admin_reviews.review_reconcile_email, name='admin-review-reconcile-email'),
     path('api/v1/admin/recruitment/reviews/<str:attempt_id>/history', admin_reviews.review_history, name='admin-review-history'),
+
+    # ── Admin Continuous Proctoring Evidence Review (Phase 3K) ────────────────
+    path('api/v1/admin/recruitment/proctoring/sessions', admin_proctoring.list_proctoring_sessions, name='admin-proctoring-sessions'),
+    path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>', admin_proctoring.get_proctoring_session_detail, name='admin-proctoring-session-detail'),
+    path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>/video', admin_proctoring.get_video_evidence, name='admin-proctoring-video'),
+    path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>/audio', admin_proctoring.get_audio_evidence, name='admin-proctoring-audio'),
+    path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>/location', admin_proctoring.get_location_evidence, name='admin-proctoring-location'),
+    path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>/timeline', admin_proctoring.get_proctoring_timeline, name='admin-proctoring-timeline'),
+    path('api/v1/admin/recruitment/proctoring/sessions/<str:attempt_id>/review', admin_proctoring.submit_proctoring_review, name='admin-proctoring-review'),
+    path('api/v1/admin/recruitment/proctoring/evidence/<str:chunk_id>', admin_proctoring.stream_proctoring_evidence, name='admin-proctoring-evidence-stream'),
+    path('api/v1/admin/recruitment/proctoring/events/<str:event_id>/acknowledge', admin_proctoring.acknowledge_proctoring_event, name='admin-proctoring-event-acknowledge'),
 
     path('api/v1/support/ticket', admin_views.create_support_ticket, name='support-ticket-create'),
     path('api/v1/support/lookup', admin_views.public_ticket_lookup, name='support-ticket-lookup'),

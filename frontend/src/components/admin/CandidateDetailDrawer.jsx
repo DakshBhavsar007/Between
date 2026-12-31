@@ -17,8 +17,14 @@ import {
   Users,
   Lock,
   ExternalLink,
+  Video,
+  Mic,
+  MapPin,
+  ShieldAlert,
+  Eye,
 } from 'lucide-react';
-import { adminPipelineAPI } from '../../lib/api';
+import { adminPipelineAPI, adminProctoringAPI } from '../../lib/api';
+import AdminProctoringTab from './AdminProctoringTab';
 
 function formatDate(iso) {
   if (!iso) return '—';
@@ -49,6 +55,7 @@ export default function CandidateDetailDrawer({
   onClose,
   onUpdated,
   onPrepareEmail,
+  onOpenProctoring,
 }) {
   const [candidate, setCandidate] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -77,6 +84,25 @@ export default function CandidateDetailDrawer({
   const [editForm, setEditForm] = useState({ name: '', email: '', phone: '', location: '' });
   const [savingProfile, setSavingProfile] = useState(false);
 
+  // Proctoring summary state (lazy-loaded on Proctoring tab)
+  const [proctoringSessions, setProctoringSessions] = useState([]);
+  const [proctoringStorageStatus, setProctoringStorageStatus] = useState(null);
+  const [proctoringLoading, setProctoringLoading] = useState(false);
+  const [proctoringError, setProctoringError] = useState('');
+  const [proctoringDenied, setProctoringDenied] = useState(false);
+  const [proctoringLoadedId, setProctoringLoadedId] = useState(null);
+  const [proctoringModalAttemptId, setProctoringModalAttemptId] = useState(null);
+  const [prevCandidateId, setPrevCandidateId] = useState(candidateId);
+  if (candidateId !== prevCandidateId) {
+    setPrevCandidateId(candidateId);
+    setLoading(true);
+    setProctoringSessions([]);
+    setProctoringLoadedId(null);
+    setProctoringError('');
+    setProctoringDenied(false);
+    setProctoringModalAttemptId(null);
+  }
+
   const loadDetail = async () => {
     setLoading(true);
     setError('');
@@ -101,8 +127,94 @@ export default function CandidateDetailDrawer({
   };
 
   useEffect(() => {
-    if (candidateId) loadDetail();
-  }, [candidateId, sessionId]);
+    if (candidateId) {
+      let cancelled = false;
+      adminPipelineAPI
+        .getCandidate(candidateId, sessionId, adminToken)
+        .then((data) => {
+          if (cancelled) return;
+          setCandidate(data);
+          setError('');
+          setRecruiterEmail(data.assigned_recruiter_email || '');
+          setEditForm({
+            name: data.name || '',
+            email: data.email || '',
+            phone: data.phone || '',
+            location: data.location || '',
+          });
+          setTargetStage(data.allowed_next_stages?.[0] || '');
+          setTransitionError('');
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err.message || 'Failed to load candidate details.');
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [candidateId, sessionId, adminToken]);
+
+  const loadProctoring = async (targetCandId) => {
+    const cid = targetCandId || candidate?.id;
+    if (!cid) return;
+    setProctoringLoading(true);
+    setProctoringError('');
+    setProctoringDenied(false);
+    try {
+      const data = await adminProctoringAPI.listSessions({ candidate_id: cid }, adminToken);
+      setProctoringSessions(data?.items || []);
+      setProctoringStorageStatus(data?.storage_status || null);
+      setProctoringLoadedId(cid);
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        setProctoringDenied(true);
+        setProctoringSessions([]);
+        setProctoringLoadedId(cid);
+      } else {
+        setProctoringError(err.message || 'Failed to load proctoring sessions.');
+        setProctoringLoadedId(cid);
+      }
+    } finally {
+      setProctoringLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeSection !== 'proctoring' || !candidate?.id || proctoringLoadedId === candidate.id) {
+      return;
+    }
+    const cid = candidate.id;
+    let cancelled = false;
+    adminProctoringAPI
+      .listSessions({ candidate_id: cid }, adminToken)
+      .then((data) => {
+        if (cancelled) return;
+        setProctoringDenied(false);
+        setProctoringError('');
+        setProctoringSessions(data?.items || []);
+        setProctoringStorageStatus(data?.storage_status || null);
+        setProctoringLoadedId(cid);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err.status === 401 || err.status === 403) {
+          setProctoringDenied(true);
+          setProctoringSessions([]);
+        } else {
+          setProctoringError(err.message || 'Failed to load proctoring sessions.');
+        }
+        setProctoringLoadedId(cid);
+      })
+      .finally(() => {
+        if (!cancelled) setProctoringLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, candidate?.id, proctoringLoadedId, adminToken]);
 
   const handleTransition = async (e) => {
     e.preventDefault();
@@ -319,6 +431,7 @@ export default function CandidateDetailDrawer({
           {[
             ['overview', 'Overview & Stage'],
             ['assessments', 'Assessments'],
+            ['proctoring', 'Proctoring'],
             ['history', 'Stage History'],
             ['notes', 'Internal Notes'],
             ['emails', 'Email History'],
@@ -591,6 +704,140 @@ export default function CandidateDetailDrawer({
                 </div>
               )}
 
+              {activeSection === 'proctoring' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-slate-500 dark:text-zinc-400">
+                      Human evidence review only — proctoring never automatically rejects, disqualifies, or hires a candidate.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => loadProctoring(candidate.id)}
+                      disabled={proctoringLoading}
+                      className="px-3 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-semibold flex items-center gap-1.5 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${proctoringLoading ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                  </div>
+
+                  {proctoringStorageStatus &&
+                    (proctoringStorageStatus.configured === false || proctoringStorageStatus.verified_live === false) && (
+                      <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>Storage not live-verified / unconfigured — metadata is shown, media playback may be unavailable.</span>
+                      </div>
+                    )}
+
+                  {proctoringDenied ? (
+                    <div className="p-6 rounded-xl border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-center space-y-1.5">
+                      <ShieldAlert className="w-6 h-6 text-red-500 mx-auto" />
+                      <div className="text-xs font-bold text-red-700 dark:text-red-300">Access Restricted</div>
+                      <p className="text-[11px] text-red-600 dark:text-red-400">
+                        Your role does not have permission to view this candidate&apos;s proctoring evidence.
+                      </p>
+                    </div>
+                  ) : proctoringLoading ? (
+                    <div className="py-12 text-center text-xs text-slate-500 dark:text-zinc-400">
+                      Loading proctoring sessions...
+                    </div>
+                  ) : proctoringError ? (
+                    <div role="alert" className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3.5 text-xs text-red-700 dark:text-red-300">
+                      {proctoringError}
+                    </div>
+                  ) : proctoringSessions.length === 0 ? (
+                    <div className="py-10 text-center rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 text-xs text-slate-500 dark:text-zinc-400">
+                      No proctoring sessions recorded for this candidate.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {proctoringSessions.map((ps) => {
+                        const attId = ps.attempt_id || ps.id;
+                        const videoCount = Number(ps.video_chunks_uploaded ?? ps.video_chunks_count ?? 0);
+                        const audioCount = Number(ps.audio_chunks_uploaded ?? ps.audio_chunks_count ?? 0);
+                        const gpsCount = Number(ps.location_samples_count ?? 0);
+                        const gapCount = Number(ps.gap_count ?? 0);
+                        const failCount = Number(ps.failed_chunks_count ?? 0);
+                        const reviewLabel = String(ps.review_status || 'pending_review').replace(/[_-]+/g, ' ');
+                        const recLabel = String(ps.recording_status || 'pending').replace(/[_-]+/g, ' ');
+                        return (
+                          <div
+                            key={attId}
+                            className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121217] p-4 space-y-3 text-xs"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div>
+                                <div className="font-bold text-slate-900 dark:text-white">
+                                  {ps.round?.name || ps.round_name || 'Assessment Round'}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                                  Recording: <span className="capitalize">{recLabel}</span>
+                                  {ps.session_state ? ` · State: ${String(ps.session_state).replace(/[_-]+/g, ' ')}` : ''}
+                                  {' · '}Updated {formatDate(ps.last_heartbeat_at || ps.recording_ended_at || ps.updated_at || ps.created_at)}
+                                </div>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                                  ps.review_status === 'cleared'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+                                    : ps.review_status === 'flagged'
+                                      ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900'
+                                      : ps.review_status === 'needs_investigation'
+                                        ? 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-900'
+                                        : ps.review_status === 'in_review'
+                                          ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-900'
+                                          : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900'
+                                }`}
+                              >
+                                {reviewLabel}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 font-semibold">
+                                <Video className="w-3.5 h-3.5 text-blue-500" />
+                                Camera: {videoCount} seg
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 font-semibold">
+                                <Mic className="w-3.5 h-3.5 text-indigo-500" />
+                                Audio: {audioCount} seg
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 font-semibold">
+                                <MapPin className="w-3.5 h-3.5 text-emerald-500" />
+                                GPS: {ps.location_mode ? `${String(ps.location_mode).replace(/[_-]+/g, ' ')} (${gpsCount})` : `${gpsCount} pts`}
+                              </span>
+                              {(gapCount > 0 || failCount > 0) && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900 font-semibold">
+                                  <AlertTriangle className="w-3.5 h-3.5" />
+                                  {gapCount} gap{gapCount === 1 ? '' : 's'} · {failCount} fail
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex justify-end pt-1 border-t border-slate-100 dark:border-zinc-800">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (onOpenProctoring) {
+                                    onOpenProctoring(candidate, ps);
+                                  } else {
+                                    setProctoringModalAttemptId(attId);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-bold flex items-center gap-1.5 hover:opacity-90 transition"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                Open Evidence Review
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {activeSection === 'history' && (
                 <div className="space-y-3">
                   <p className="text-xs text-slate-500 dark:text-zinc-400">
@@ -729,6 +976,39 @@ export default function CandidateDetailDrawer({
           ) : null}
         </div>
       </div>
+
+      {proctoringModalAttemptId && (
+        <div className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-6xl max-h-[92vh] bg-white dark:bg-[#09090b] border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between bg-slate-50 dark:bg-[#121217]">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-blue-500" />
+                <span className="text-sm font-bold text-slate-900 dark:text-white">
+                  Proctoring Evidence Review — {candidate?.name || 'Candidate'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setProctoringModalAttemptId(null);
+                  if (candidate?.id) loadProctoring(candidate.id);
+                }}
+                aria-label="Close evidence review modal"
+                className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5">
+              <AdminProctoringTab
+                adminToken={adminToken}
+                initialAttemptId={proctoringModalAttemptId}
+                initialSearch={candidate?.email || candidate?.normalized_email || ''}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

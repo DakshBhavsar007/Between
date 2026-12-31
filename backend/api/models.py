@@ -1165,7 +1165,7 @@ class ProctoringConsent(models.Model):
 
 
 class ProctoringRecording(models.Model):
-    """Metadata and external object-storage references only (NO video BLOBs in Postgres)."""
+    """Unified proctoring session & external object-storage metadata (NO media BLOBs in Postgres)."""
     RECORDING_STATUS_CHOICES = [
         ("pending", "Pending"),
         ("recording", "Recording"),
@@ -1175,6 +1175,23 @@ class ProctoringRecording(models.Model):
         ("corrupted", "Corrupted"),
         ("deleted", "Deleted"),
         ("failed", "Failed"),
+    ]
+    SESSION_STATE_CHOICES = [
+        ("not_started", "Not Started"),
+        ("active", "Active"),
+        ("interrupted", "Interrupted"),
+        ("finalizing", "Finalizing"),
+        ("completed", "Completed"),
+        ("incomplete", "Incomplete"),
+        ("terminated", "Terminated"),
+        ("withdrawn", "Consent Withdrawn"),
+    ]
+    REVIEW_STATUS_CHOICES = [
+        ("pending_review", "Pending Review"),
+        ("in_review", "In Review"),
+        ("cleared", "Cleared"),
+        ("flagged", "Flagged"),
+        ("needs_investigation", "Needs Investigation"),
     ]
     STORAGE_CHOICES = [
         ("r2", "Cloudflare R2"),
@@ -1198,10 +1215,22 @@ class ProctoringRecording(models.Model):
     quota_max_bytes = models.BigIntegerField(default=0)
     expected_chunks = models.IntegerField(default=0)
     uploaded_chunks = models.IntegerField(default=0)
+    video_chunks_uploaded = models.IntegerField(default=0)
+    audio_chunks_uploaded = models.IntegerField(default=0)
+    failed_chunks_count = models.IntegerField(default=0)
+    gap_count = models.IntegerField(default=0)
     total_size_bytes = models.BigIntegerField(default=0)
     duration_seconds = models.IntegerField(default=0)
     sha256_manifest = models.CharField(max_length=64, blank=True, default="")
     recording_status = models.CharField(max_length=20, choices=RECORDING_STATUS_CHOICES, default="pending", db_index=True)
+    session_state = models.CharField(max_length=24, choices=SESSION_STATE_CHOICES, default="not_started", db_index=True)
+    review_status = models.CharField(max_length=24, choices=REVIEW_STATUS_CHOICES, default="pending_review", db_index=True)
+    recording_started_at = models.DateTimeField(null=True, blank=True)
+    recording_ended_at = models.DateTimeField(null=True, blank=True)
+    last_heartbeat_at = models.DateTimeField(null=True, blank=True)
+    finalized_at = models.DateTimeField(null=True, blank=True)
+    gps_sampling_interval_seconds = models.IntegerField(default=60)
+    location_samples_count = models.IntegerField(default=0)
 
     location_mode = models.CharField(
         max_length=20,
@@ -1231,6 +1260,10 @@ class ProctoringRecording(models.Model):
 
 class ProctoringRecordingChunk(models.Model):
     """Per-chunk upload metadata and checksums (NO binary media stored in PostgreSQL)."""
+    MEDIA_KIND_CHOICES = [
+        ("video", "Video"),
+        ("audio", "Audio"),
+    ]
     UPLOAD_STATUS_CHOICES = [
         ("presigned", "Presigned"),
         ("uploaded", "Uploaded"),
@@ -1243,21 +1276,57 @@ class ProctoringRecordingChunk(models.Model):
     recording = models.ForeignKey(
         ProctoringRecording, on_delete=models.CASCADE, related_name="chunks", db_column="recording_id"
     )
+    media_kind = models.CharField(max_length=10, choices=MEDIA_KIND_CHOICES, default="video", db_index=True)
     chunk_index = models.IntegerField()
+    idempotency_key = models.CharField(max_length=128, null=True, blank=True, unique=True)
     object_key = models.CharField(max_length=500)
     mime_type = models.CharField(max_length=100, default="video/webm")
     size_bytes = models.BigIntegerField(default=0)
     duration_ms = models.IntegerField(default=0)
+    started_at = models.DateTimeField(null=True, blank=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
     sha256_checksum = models.CharField(max_length=64, blank=True, default="")
     upload_status = models.CharField(max_length=20, choices=UPLOAD_STATUS_CHOICES, default="presigned", db_index=True)
     retry_count = models.IntegerField(default=0)
+    error_message = models.CharField(max_length=255, blank=True, default="")
     verified_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
         db_table = "proctoring_recording_chunks"
-        unique_together = [("recording", "chunk_index")]
-        ordering = ["chunk_index"]
+        unique_together = [("recording", "media_kind", "chunk_index")]
+        indexes = [
+            models.Index(fields=["recording", "media_kind", "chunk_index"], name="idx_proct_chunk_rec_kind_idx"),
+        ]
+        ordering = ["media_kind", "chunk_index"]
+
+
+class ProctoringLocationSample(models.Model):
+    """Consent-based rounded periodic GPS sample linked to candidate & assessment attempt."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate = models.ForeignKey(
+        Candidate, on_delete=models.CASCADE, related_name="proctoring_location_samples", db_column="candidate_id"
+    )
+    attempt = models.ForeignKey(
+        ApplicantRoundAttempt, on_delete=models.CASCADE, related_name="proctoring_location_samples", db_column="attempt_id"
+    )
+    recording = models.ForeignKey(
+        ProctoringRecording, on_delete=models.CASCADE, null=True, blank=True, related_name="location_samples", db_column="recording_id"
+    )
+    latitude = models.FloatField()
+    longitude = models.FloatField()
+    accuracy_m = models.FloatField()
+    captured_at = models.DateTimeField(db_index=True)
+    source = models.CharField(max_length=32, default="browser_geolocation")
+    idempotency_key = models.CharField(max_length=128, null=True, blank=True, unique=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "proctoring_location_samples"
+        indexes = [
+            models.Index(fields=["attempt", "captured_at"], name="idx_proct_loc_att_time"),
+        ]
+        ordering = ["captured_at"]
 
 
 class ProctoringEvent(models.Model):
@@ -1281,13 +1350,49 @@ class ProctoringEvent(models.Model):
     occurred_at = models.DateTimeField(default=timezone.now, db_index=True)
     duration_ms = models.IntegerField(null=True, blank=True)
     details = models.JSONField(default=dict)
+    idempotency_key = models.CharField(max_length=128, null=True, blank=True, unique=True)
     snapshot_object_key = models.CharField(max_length=500, blank=True, default="")
     acknowledged_by = models.CharField(max_length=255, blank=True, default="")
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
         db_table = "proctoring_events"
+        indexes = [
+            models.Index(fields=["attempt", "occurred_at"], name="idx_proct_evt_att_time"),
+        ]
         ordering = ["occurred_at"]
+
+
+class ProctoringReview(models.Model):
+    """Append-only human proctoring evidence reviews (never auto-rejects/hires)."""
+    REVIEW_STATUS_CHOICES = ProctoringRecording.REVIEW_STATUS_CHOICES
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate = models.ForeignKey(
+        Candidate, on_delete=models.CASCADE, related_name="proctoring_reviews", db_column="candidate_id"
+    )
+    attempt = models.ForeignKey(
+        ApplicantRoundAttempt, on_delete=models.CASCADE, related_name="proctoring_reviews", db_column="attempt_id"
+    )
+    recording = models.ForeignKey(
+        ProctoringRecording, on_delete=models.SET_NULL, null=True, blank=True, related_name="reviews", db_column="recording_id"
+    )
+    reviewer_email = models.CharField(max_length=255)
+    reviewer_role = models.CharField(max_length=50, default="reviewer")
+    previous_status = models.CharField(max_length=24, choices=REVIEW_STATUS_CHOICES, blank=True, default="")
+    review_status = models.CharField(max_length=24, choices=REVIEW_STATUS_CHOICES, default="pending_review", db_index=True)
+    internal_notes = models.TextField(blank=True, default="")
+    evidence_checked = models.JSONField(default=dict)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "proctoring_reviews"
+        indexes = [
+            models.Index(fields=["attempt", "created_at"], name="idx_proct_rev_att_time"),
+        ]
+        ordering = ["-created_at"]
 
 
 class VerificationReview(models.Model):

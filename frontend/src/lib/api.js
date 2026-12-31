@@ -679,14 +679,28 @@ const getTestHeaders = (isFile = false) => {
 };
 
 async function testReq(method, path, body = null, isFile = false) {
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
+  const multipart = isFile || isFormData;
   const opts = {
     method,
-    headers: getTestHeaders(isFile),
-    body: body ? (isFile ? body : JSON.stringify(body)) : undefined
+    headers: getTestHeaders(multipart),
+    body: body ? (multipart ? body : JSON.stringify(body)) : undefined
   };
   const res = await fetch(`${API_HOST}/api/v1/test${path}`, opts);
-  const data = await res.json();
-  if (!data.success) throw new Error(data.error || "Request failed");
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    const err = new Error(`Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  if (!data.success) {
+    const err = new Error(data.error || "Request failed");
+    err.status = res.status;
+    err.data = data.data;
+    throw err;
+  }
   return data.data;
 }
 
@@ -706,6 +720,13 @@ export const testAPI = {
   saveProctoringFlag: (type, screenshot) => testReq("POST", "/proctoring-flag", { type, screenshot_base64: screenshot }),
   recordProctoringConsent: (payload) => testReq("POST", "/proctoring/consent", payload),
   submitProctoringLocation: (payload) => testReq("POST", "/proctoring/location", payload),
+  initProctoringSession: (payload = {}) => testReq("POST", "/proctoring/session/init", payload),
+  startProctoringSession: (payload = {}) => testReq("POST", "/proctoring/session/start", payload),
+  uploadProctoringChunk: (formData) => testReq("POST", "/proctoring/chunks", formData, true),
+  submitProctoringLocationSample: (payload) => testReq("POST", "/proctoring/location/samples", payload),
+  recordProctoringEvent: (payload) => testReq("POST", "/proctoring/events", payload),
+  completeProctoringSession: (payload = {}) => testReq("POST", "/proctoring/session/complete", payload),
+  getProctoringSessionStatus: () => testReq("GET", "/proctoring/session/status"),
   transcribeAudio: (audioBlob) => {
     const fd = new FormData();
     fd.append("audio", audioBlob, "audio.webm");
@@ -879,6 +900,31 @@ export const adminReviewsAPI = {
     const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return adminReq('GET', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/history${qs}`, null, token);
   },
+};
+
+export const adminProctoringAPI = {
+  listSessions: (params = {}, token) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/proctoring/sessions${qs ? '?' + qs : ''}`, null, token);
+  },
+  getSessionDetail: (attemptId, token) =>
+    adminReq('GET', `/api/v1/admin/recruitment/proctoring/sessions/${encodeURIComponent(attemptId)}`, null, token),
+  getVideoEvidence: (attemptId, token) =>
+    adminReq('GET', `/api/v1/admin/recruitment/proctoring/sessions/${encodeURIComponent(attemptId)}/video`, null, token),
+  getAudioEvidence: (attemptId, token) =>
+    adminReq('GET', `/api/v1/admin/recruitment/proctoring/sessions/${encodeURIComponent(attemptId)}/audio`, null, token),
+  getLocationEvidence: (attemptId, token) =>
+    adminReq('GET', `/api/v1/admin/recruitment/proctoring/sessions/${encodeURIComponent(attemptId)}/location`, null, token),
+  getTimeline: (attemptId, token) =>
+    adminReq('GET', `/api/v1/admin/recruitment/proctoring/sessions/${encodeURIComponent(attemptId)}/timeline`, null, token),
+  submitReview: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/proctoring/sessions/${encodeURIComponent(attemptId)}/review`, payload, token),
+  acknowledgeEvent: (eventId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/proctoring/events/${encodeURIComponent(eventId)}/acknowledge`, payload, token),
 };
 
 

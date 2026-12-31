@@ -11,7 +11,8 @@ from api.models import (
     GeminiApiKey, AgentModelConfig, GroqApiKey, AdminAuditLog,
     AdminUser, CandidateStageEvent, CandidateNote, EmailTemplate, RecruitmentEmailLog,
     ProctoringConsent, ProctoringRecording, ProctoringRecordingChunk,
-    ProctoringEvent, VerificationReview, CandidatePortalSession,
+    ProctoringLocationSample, ProctoringEvent, ProctoringReview,
+    VerificationReview, CandidatePortalSession,
     DataDeletionRequest,
 )
 
@@ -470,10 +471,90 @@ class ProctoringRecordingChunkAdmin(admin.ModelAdmin):
     list_filter = ('upload_status',)
 
 
+@admin.register(ProctoringLocationSample)
+class ProctoringLocationSampleAdmin(admin.ModelAdmin):
+    # Keep raw latitude/longitude strictly out of admin list displays and search fields.
+    list_display = ('id', 'candidate', 'attempt', 'accuracy_m', 'captured_at', 'source')
+    list_filter = ('source',)
+    search_fields = ()
+    readonly_fields = [f.name for f in ProctoringLocationSample._meta.fields]
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self.has_view_permission(request):
+            obj = self.get_object(request, object_id)
+            if obj is not None:
+                _log_admin_sensitive_read(
+                    request,
+                    action='view_proctoring_location_sample',
+                    target_type='proctoring_location_sample',
+                    target_id=str(obj.id),
+                    details={
+                        'attempt_id': str(obj.attempt_id),
+                        'source': obj.source,
+                        'accuracy_m': obj.accuracy_m,
+                    },
+                )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
+
+
 @admin.register(ProctoringEvent)
 class ProctoringEventAdmin(admin.ModelAdmin):
     list_display = ('attempt', 'event_type', 'severity', 'occurred_at', 'acknowledged_by')
     list_filter = ('event_type', 'severity')
+
+
+@admin.register(ProctoringReview)
+class ProctoringReviewAdmin(admin.ModelAdmin):
+    list_display = ('id', 'candidate', 'attempt', 'reviewer_email', 'reviewer_role', 'previous_status', 'review_status', 'created_at')
+    list_filter = ('review_status', 'reviewer_role')
+    search_fields = ('reviewer_email',)
+    readonly_fields = [f.name for f in ProctoringReview._meta.fields]
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self.has_view_permission(request):
+            obj = self.get_object(request, object_id)
+            if obj is not None:
+                _log_admin_sensitive_read(
+                    request,
+                    action='view_proctoring_review',
+                    target_type='proctoring_review',
+                    target_id=str(obj.id),
+                    details={
+                        'attempt_id': str(obj.attempt_id),
+                        'review_status': obj.review_status,
+                    },
+                )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
 
 
 @admin.register(VerificationReview)

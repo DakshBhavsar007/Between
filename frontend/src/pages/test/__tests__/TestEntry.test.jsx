@@ -107,7 +107,7 @@ describe('TestEntry — Backend-Enforced Consent, GPS & Mock-Bypass Immunity', (
     expect(screen.getByText(/not guaranteed to be precise GPS/i)).toBeInTheDocument();
     expect(screen.getAllByText(/30-day/i).length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText(/retention policy/i).length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText(/once the cleanup job runs/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/once the cleanup job runs/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/not proof of identity/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/never treated as automatic evidence of cheating/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole('button', { name: /Start Round 1/ })).toBeDisabled();
@@ -130,7 +130,9 @@ describe('TestEntry — Backend-Enforced Consent, GPS & Mock-Bypass Immunity', (
     renderEntry();
     await screen.findByText(/Location Verification \(Required\)/);
 
-    const [, locationConsentBox] = screen.getAllByRole('checkbox');
+    const locationConsentBox = screen.getByRole('checkbox', {
+      name: /Consent to periodic GPS location collection/i,
+    });
     fireEvent.click(locationConsentBox);
     fireEvent.click(screen.getByRole('button', { name: 'Allow Location Access' }));
 
@@ -148,7 +150,9 @@ describe('TestEntry — Backend-Enforced Consent, GPS & Mock-Bypass Immunity', (
 
     renderEntry();
     await screen.findByText(/Location Verification \(Required\)/);
-    fireEvent.click(screen.getAllByRole('checkbox')[1]);
+    fireEvent.click(
+      screen.getByRole('checkbox', { name: /Consent to periodic GPS location collection/i })
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Allow Location Access' }));
 
     const alert1 = await screen.findByRole('alert');
@@ -177,8 +181,19 @@ describe('TestEntry — Backend-Enforced Consent, GPS & Mock-Bypass Immunity', (
     renderEntry();
     await screen.findByText(/Location Verification \(Required\)/);
 
-    const [mediaBox, locBox] = screen.getAllByRole('checkbox');
-    fireEvent.click(mediaBox);
+    const cameraBox = screen.getByRole('checkbox', {
+      name: /Consent to continuous camera video recording/i,
+    });
+    const micBox = screen.getByRole('checkbox', {
+      name: /Consent to continuous microphone audio recording/i,
+    });
+    const locBox = screen.getByRole('checkbox', {
+      name: /Consent to periodic GPS location collection/i,
+    });
+    fireEvent.click(cameraBox);
+    // Separate consent required: button stays disabled until BOTH camera and microphone are accepted
+    expect(screen.getByRole('button', { name: 'Allow Camera & Microphone' })).toBeDisabled();
+    fireEvent.click(micBox);
     fireEvent.click(screen.getByRole('button', { name: 'Allow Camera & Microphone' }));
     await waitFor(() => expect(getUserMediaMock).toHaveBeenCalledTimes(1));
 
@@ -194,6 +209,8 @@ describe('TestEntry — Backend-Enforced Consent, GPS & Mock-Bypass Immunity', (
   it('hydrates verified consent/location after refresh and navigates only once server prerequisites pass', async () => {
     testAPI.validateToken.mockResolvedValue({
       ...BASE_VALIDATE_RES,
+      camera_consent_recorded: true,
+      microphone_consent_recorded: true,
       media_consent_recorded: true,
       location_consent_recorded: true,
       location_verified: true,
@@ -234,7 +251,12 @@ describe('TestEntry — Backend-Enforced Consent, GPS & Mock-Bypass Immunity', (
     await screen.findByText(/Camera & Microphone Check/);
     expect(screen.queryByText(/Location Verification/)).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(
+      screen.getByRole('checkbox', { name: /Consent to continuous camera video recording/i })
+    );
+    fireEvent.click(
+      screen.getByRole('checkbox', { name: /Consent to continuous microphone audio recording/i })
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Allow Camera & Microphone' }));
     await waitFor(() => expect(getUserMediaMock).toHaveBeenCalledTimes(1));
     expect(screen.getByRole('button', { name: /Start Round 1/ })).toBeEnabled();

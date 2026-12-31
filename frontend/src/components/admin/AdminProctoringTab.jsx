@@ -1,0 +1,2249 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from 'react-hot-toast';
+import {
+  Video,
+  Mic,
+  MapPin,
+  Clock,
+  ShieldCheck,
+  ShieldAlert,
+  Search,
+  RefreshCw,
+  AlertTriangle,
+  CheckCircle2,
+  HardDrive,
+  ExternalLink,
+  X,
+  FileCheck2,
+  Info,
+  Volume2,
+  Layers,
+  WifiOff,
+  ChevronLeft,
+  ChevronRight,
+} from 'lucide-react';
+import { API_HOST, adminProctoringAPI } from '../../lib/api';
+
+const REVIEW_STATUS_OPTIONS = [
+  { value: 'pending_review', label: 'Pending Review' },
+  { value: 'in_review', label: 'In Review' },
+  { value: 'cleared', label: 'Cleared' },
+  { value: 'flagged', label: 'Flagged' },
+  { value: 'needs_investigation', label: 'Needs Investigation' },
+];
+
+const RECORDING_STATUS_OPTIONS = [
+  { value: 'pending', label: 'Pending' },
+  { value: 'recording', label: 'Recording' },
+  { value: 'uploading', label: 'Uploading' },
+  { value: 'completed', label: 'Completed' },
+  { value: 'incomplete', label: 'Incomplete' },
+  { value: 'corrupted', label: 'Corrupted' },
+  { value: 'failed', label: 'Failed' },
+  { value: 'deleted', label: 'Deleted' },
+];
+
+const REVIEW_BADGE = {
+  pending_review:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900',
+  in_review:
+    'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-900',
+  cleared:
+    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900',
+  flagged:
+    'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900',
+  needs_investigation:
+    'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-900',
+};
+
+const REVIEW_LABEL = {
+  pending_review: 'Pending Review',
+  in_review: 'In Review',
+  cleared: 'Cleared',
+  flagged: 'Flagged',
+  needs_investigation: 'Needs Investigation',
+};
+
+const RECORDING_BADGE = {
+  pending:
+    'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
+  recording:
+    'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-900',
+  uploading:
+    'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900',
+  completed:
+    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900',
+  incomplete:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900',
+  corrupted:
+    'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900',
+  failed:
+    'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900',
+  deleted:
+    'bg-slate-100 text-slate-500 border-slate-200 dark:bg-zinc-900 dark:text-zinc-500 dark:border-zinc-800',
+};
+
+const CHUNK_BADGE = {
+  verified:
+    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900',
+  uploaded:
+    'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-900',
+  presigned:
+    'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
+  failed:
+    'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900',
+  missing:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900',
+};
+
+const SEVERITY_BADGE = {
+  info: 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
+  low: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-900',
+  medium:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900',
+  high: 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-900',
+};
+
+const EVIDENCE_ITEMS = [
+  { key: 'video', label: 'Camera / Video segments reviewed' },
+  { key: 'audio', label: 'Audio segments & gaps reviewed' },
+  { key: 'location', label: 'Location samples & disclaimer reviewed' },
+  { key: 'timeline', label: 'Unified timeline events reviewed' },
+];
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return String(iso);
+  }
+}
+
+function fmtShortTime(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return String(iso);
+  }
+}
+
+function fmtBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtDurationMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n < 1000) return `${Math.round(n)} ms`;
+  const totalSec = Math.round(n / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+}
+
+function fmtMeters(m) {
+  const n = Number(m);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n >= 1000) return `${(n / 1000).toFixed(2)} km`;
+  return `${Math.round(n)} m`;
+}
+
+function humanizeToken(raw) {
+  if (!raw) return '—';
+  return String(raw)
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function buildSafeMediaUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  if (!rawUrl.startsWith('/api/v1/')) return '';
+  if (rawUrl.startsWith('//') || rawUrl.includes('\\') || /[\r\n\0]/.test(rawUrl)) return '';
+  return `${API_HOST}${rawUrl}`;
+}
+
+function getChunkRawUrl(chunk) {
+  if (!chunk) return '';
+  return chunk.playback_url || chunk.signed_url || chunk.url || '';
+}
+
+function buildSafeOsmUrl(lat, lng) {
+  const la = Number(lat);
+  const ln = Number(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(ln) || la < -90 || la > 90 || ln < -180 || ln > 180) {
+    return '';
+  }
+  const fLat = la.toFixed(6);
+  const fLng = ln.toFixed(6);
+  return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(fLat)}&mlon=${encodeURIComponent(fLng)}#map=15/${encodeURIComponent(fLat)}/${encodeURIComponent(fLng)}`;
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const a1 = Number(lat1);
+  const o1 = Number(lng1);
+  const a2 = Number(lat2);
+  const o2 = Number(lng2);
+  if (![a1, o1, a2, o2].every(Number.isFinite)) return null;
+  const R = 6371000;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(a2 - a1);
+  const dLng = toRad(o2 - o1);
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLng = Math.sin(dLng / 2);
+  const h = sinDLat * sinDLat + Math.cos(toRad(a1)) * Math.cos(toRad(a2)) * sinDLng * sinDLng;
+  return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+}
+
+function classifyEventCategory(evt) {
+  const explicit = String(evt?.category || evt?.source || '').toLowerCase();
+  const type = String(evt?.event_type || '').toLowerCase();
+  const mediaKind = String(evt?.details?.media_kind || '').toLowerCase();
+  if (explicit === 'audio' || mediaKind === 'audio' || type.includes('audio') || type.includes('mic')) {
+    return 'audio';
+  }
+  if (explicit === 'video' || explicit === 'camera' || mediaKind === 'video' || type.includes('camera') || type.includes('video') || type.includes('recording')) {
+    return 'camera';
+  }
+  if (explicit === 'location' || explicit === 'gps' || type.includes('location') || type.includes('gps') || type.includes('geo')) {
+    return 'location';
+  }
+  if (explicit === 'consent' || type.includes('consent') || type.includes('waiver') || type.includes('accommodation')) {
+    return 'consent';
+  }
+  return 'lifecycle';
+}
+
+function isStorageUnverified(status) {
+  if (!status) return true;
+  return status.configured === false || status.verified_live === false;
+}
+
+function StorageBanner({ storageStatus, compact = false }) {
+  const unverified = isStorageUnverified(storageStatus);
+  if (!unverified) {
+    return (
+      <div
+        className={`rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 flex items-center gap-2 text-emerald-800 dark:text-emerald-300 ${
+          compact ? 'px-3 py-2 text-[11px]' : 'px-4 py-2.5 text-xs'
+        }`}
+      >
+        <HardDrive className="w-4 h-4 shrink-0" />
+        <span>
+          <strong>Storage configured &amp; live-verified</strong>
+          {storageStatus?.backend ? ` (${storageStatus.backend})` : ''}. Signed media playback links are time-limited and scoped to authorized reviewers.
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div
+      className={`rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 flex items-start gap-2.5 text-amber-900 dark:text-amber-200 ${
+        compact ? 'px-3 py-2 text-[11px]' : 'px-4 py-3 text-xs'
+      }`}
+    >
+      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+      <div className="space-y-0.5">
+        <div className="font-bold">Storage not live-verified / unconfigured</div>
+        <p className="opacity-90">
+          {storageStatus?.message ||
+            'Object storage is either unconfigured or not yet live-verified in this environment. Session metadata, timelines, and location logs remain viewable, while video/audio playback may be unavailable.'}
+          {storageStatus?.backend ? ` (backend: ${storageStatus.backend})` : ''}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function GapList({ gaps, kindLabel }) {
+  if (!Array.isArray(gaps) || gaps.length === 0) {
+    return (
+      <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+        No missing {kindLabel} segment gaps detected.
+      </p>
+    );
+  }
+  return (
+    <ul className="space-y-1.5">
+      {gaps.map((g, idx) => {
+        if (typeof g === 'number' || typeof g === 'string') {
+          return (
+            <li
+              key={`gap-${idx}`}
+              className="px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 text-[11px] text-amber-800 dark:text-amber-200"
+            >
+              Missing segment #{g}
+            </li>
+          );
+        }
+        const label =
+          g.start_index !== undefined && g.end_index !== undefined && g.start_index !== g.end_index
+            ? `Segments #${g.start_index}–#${g.end_index}`
+            : g.chunk_index !== undefined
+              ? `Segment #${g.chunk_index}`
+              : g.expected_index !== undefined
+                ? `Segment #${g.expected_index}`
+                : `Gap #${idx + 1}`;
+        return (
+          <li
+            key={`gap-${idx}-${g.chunk_index ?? g.start_index ?? idx}`}
+            className="px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 text-[11px] text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span className="font-semibold">{label}</span>
+            <span className="opacity-90">
+              {g.started_at || g.ended_at
+                ? `${fmtShortTime(g.started_at)} → ${fmtShortTime(g.ended_at)}`
+                : g.duration_ms
+                  ? fmtDurationMs(g.duration_ms)
+                  : g.reason || g.message || 'Not uploaded / missing'}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function LocationSvgPlot({ samples, selectedIndex, onSelect, initialPoint }) {
+  const layout = useMemo(() => {
+    const valid = [];
+    samples.forEach((s, idx) => {
+      const lat = Number(s?.latitude);
+      const lng = Number(s?.longitude);
+      if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+        const acc = Number(s?.accuracy_m);
+        valid.push({
+          ...s,
+          _idx: idx,
+          _lat: lat,
+          _lng: lng,
+          _acc: Number.isFinite(acc) && acc >= 0 ? acc : 0,
+        });
+      }
+    });
+    if (valid.length === 0) return null;
+
+    const width = 620;
+    const height = 290;
+    const padX = 48;
+    const padY = 36;
+    const innerW = width - padX * 2;
+    const innerH = height - padY * 2;
+
+    let minLat = Math.min(...valid.map((p) => p._lat));
+    let maxLat = Math.max(...valid.map((p) => p._lat));
+    let minLng = Math.min(...valid.map((p) => p._lng));
+    let maxLng = Math.max(...valid.map((p) => p._lng));
+
+    const spanLatRaw = maxLat - minLat;
+    const spanLngRaw = maxLng - minLng;
+    const minSpan = 0.0005; // ~55m viewport minimum so single/identical points stay centered
+    const midLat = (minLat + maxLat) / 2;
+    const midLng = (minLng + maxLng) / 2;
+    const spanLat = Math.max(spanLatRaw * 1.25, minSpan);
+    const cosLat = Math.max(0.2, Math.cos((midLat * Math.PI) / 180));
+    const spanLng = Math.max(spanLngRaw * 1.25, minSpan / cosLat);
+
+    minLat = midLat - spanLat / 2;
+    maxLat = midLat + spanLat / 2;
+    minLng = midLng - spanLng / 2;
+    maxLng = midLng + spanLng / 2;
+
+    const metersW = haversineMeters(midLat, minLng, midLat, maxLng) || 1;
+    const metersH = haversineMeters(minLat, midLng, maxLat, midLng) || 1;
+    const pxPerMeter = Math.min(innerW / metersW, innerH / metersH);
+
+    const project = (lat, lng) => ({
+      x: padX + ((lng - minLng) / (maxLng - minLng)) * innerW,
+      y: padY + ((maxLat - lat) / (maxLat - minLat)) * innerH,
+    });
+
+    const points = valid.map((p, seq) => {
+      const { x, y } = project(p._lat, p._lng);
+      const ringRadius = p._acc > 0 ? Math.min(68, Math.max(9, p._acc * pxPerMeter)) : 0;
+      return { ...p, seq, x, y, ringRadius };
+    });
+
+    const polyline = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    return { width, height, padX, padY, innerW, innerH, minLat, maxLat, minLng, maxLng, metersW, metersH, points, polyline };
+  }, [samples]);
+
+  if (!layout) {
+    return (
+      <div className="h-56 rounded-xl border border-dashed border-slate-300 dark:border-zinc-700 flex items-center justify-center text-xs text-slate-500 dark:text-zinc-400">
+        No valid GPS coordinates recorded for plotting.
+      </div>
+    );
+  }
+
+  const { width, height, padX, padY, innerW, innerH, minLat, maxLat, minLng, maxLng, metersW, metersH, points, polyline } = layout;
+  const selected = points.find((p) => p._idx === selectedIndex) || points[0];
+
+  return (
+    <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/70 p-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+        <span className="font-semibold text-slate-700 dark:text-zinc-200">
+          Interactive Coordinate Plot ({points.length} {points.length === 1 ? 'sample' : 'samples'})
+        </span>
+        <span className="font-mono">
+          Viewport ≈ {fmtMeters(metersW)} × {fmtMeters(metersH)}
+        </span>
+      </div>
+
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-auto rounded-lg bg-white dark:bg-[#0d0d12] border border-slate-200 dark:border-zinc-800"
+        role="img"
+        aria-label="Interactive GPS coordinate plot showing chronological location samples and accuracy rings"
+      >
+        {/* Grid lines */}
+        {[0, 0.25, 0.5, 0.75, 1].map((t) => {
+          const x = padX + innerW * t;
+          const y = padY + innerH * t;
+          return (
+            <g key={`grid-${t}`}>
+              <line
+                x1={x}
+                y1={padY}
+                x2={x}
+                y2={padY + innerH}
+                className="stroke-slate-200/80 dark:stroke-zinc-800"
+                strokeDasharray="3 4"
+                strokeWidth="1"
+              />
+              <line
+                x1={padX}
+                y1={y}
+                x2={padX + innerW}
+                y2={y}
+                className="stroke-slate-200/80 dark:stroke-zinc-800"
+                strokeDasharray="3 4"
+                strokeWidth="1"
+              />
+            </g>
+          );
+        })}
+
+        {/* Axis bounds labels */}
+        <text x={padX} y={18} className="fill-slate-400 dark:fill-zinc-500 text-[9px] font-mono">
+          N {maxLat.toFixed(4)}°
+        </text>
+        <text x={padX} y={height - 10} className="fill-slate-400 dark:fill-zinc-500 text-[9px] font-mono">
+          S {minLat.toFixed(4)}° · W {minLng.toFixed(4)}°
+        </text>
+        <text x={width - padX} y={height - 10} textAnchor="end" className="fill-slate-400 dark:fill-zinc-500 text-[9px] font-mono">
+          E {maxLng.toFixed(4)}°
+        </text>
+
+        {/* Path connecting chronological samples */}
+        {points.length > 1 && (
+          <polyline
+            fill="none"
+            points={polyline}
+            className="stroke-blue-500/70 dark:stroke-blue-400/70"
+            strokeWidth="2"
+            strokeDasharray="5 3"
+          />
+        )}
+
+        {/* Selected crosshair */}
+        {selected && (
+          <g>
+            <line
+              x1={selected.x}
+              y1={padY}
+              x2={selected.x}
+              y2={padY + innerH}
+              className="stroke-indigo-400/40"
+              strokeWidth="1"
+            />
+            <line
+              x1={padX}
+              y1={selected.y}
+              x2={padX + innerW}
+              y2={selected.y}
+              className="stroke-indigo-400/40"
+              strokeWidth="1"
+            />
+          </g>
+        )}
+
+        {/* Accuracy rings */}
+        {points.map((p) => {
+          if (p.ringRadius <= 0) return null;
+          const isSelected = p._idx === selectedIndex;
+          return (
+            <circle
+              key={`ring-${p._idx}`}
+              cx={p.x}
+              cy={p.y}
+              r={p.ringRadius}
+              fill={isSelected ? 'rgba(59, 130, 246, 0.16)' : 'rgba(100, 116, 139, 0.08)'}
+              stroke={isSelected ? 'rgba(59, 130, 246, 0.65)' : 'rgba(100, 116, 139, 0.3)'}
+              strokeWidth={isSelected ? 1.5 : 1}
+              strokeDasharray="3 2"
+            />
+          );
+        })}
+
+        {/* Numbered sample pins */}
+        {points.map((p) => {
+          const isFirst = p.seq === 0;
+          const isLast = p.seq === points.length - 1;
+          const isSelected = p._idx === selectedIndex;
+          const fill = isFirst ? '#10b981' : isLast ? '#2563eb' : '#475569';
+          return (
+            <g
+              key={`pin-${p._idx}`}
+              role="button"
+              tabIndex={0}
+              aria-label={`Select location sample ${p.seq + 1}, latitude ${p._lat.toFixed(5)}, longitude ${p._lng.toFixed(5)}`}
+              onClick={() => onSelect(p._idx)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelect(p._idx);
+                }
+              }}
+              className="cursor-pointer outline-none"
+            >
+              {isSelected && (
+                <circle
+                  cx={p.x}
+                  cy={p.y}
+                  r="14"
+                  fill="none"
+                  stroke="#3b82f6"
+                  strokeWidth="2"
+                  opacity="0.9"
+                />
+              )}
+              <circle
+                cx={p.x}
+                cy={p.y}
+                r="9.5"
+                fill={fill}
+                stroke="#ffffff"
+                strokeWidth="1.5"
+              />
+              <text
+                x={p.x}
+                y={p.y + 3.2}
+                textAnchor="middle"
+                fill="#ffffff"
+                fontSize="9"
+                fontWeight="700"
+              >
+                {p.seq + 1}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+
+      {/* Legend */}
+      <div className="flex flex-wrap items-center gap-4 text-[10px] text-slate-500 dark:text-zinc-400">
+        <span className="flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" /> Initial sample
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-blue-600 inline-block" /> Latest sample
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full border border-dashed border-slate-500 inline-block" /> Reported accuracy radius (clamped)
+        </span>
+        {initialPoint && Number.isFinite(Number(initialPoint.latitude)) && Number.isFinite(Number(initialPoint.longitude)) && (
+          <span className="ml-auto font-mono">
+            Anchor: {Number(initialPoint.latitude).toFixed(4)}, {Number(initialPoint.longitude).toFixed(4)}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function AdminProctoringTab({
+  adminToken,
+  initialAttemptId = '',
+  initialSearch = '',
+}) {
+  const [sessions, setSessions] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [storageStatus, setStorageStatus] = useState(null);
+  const [adminRole, setAdminRole] = useState('');
+  const [permissions, setPermissions] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [permissionDenied, setPermissionDenied] = useState(false);
+
+  const [search, setSearch] = useState(initialSearch || '');
+  const [prevInitialSearch, setPrevInitialSearch] = useState(initialSearch);
+  if (initialSearch !== prevInitialSearch) {
+    setPrevInitialSearch(initialSearch);
+    setSearch(initialSearch || '');
+    setPage(1);
+  }
+  const [reviewStatusFilter, setReviewStatusFilter] = useState('');
+  const [recordingStatusFilter, setRecordingStatusFilter] = useState('');
+
+  // Detail drawer state
+  const [selectedAttemptId, setSelectedAttemptId] = useState(null);
+  const [activePanelTab, setActivePanelTab] = useState('camera');
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
+  const [detail, setDetail] = useState(null);
+  const [videoEvidence, setVideoEvidence] = useState(null);
+  const [audioEvidence, setAudioEvidence] = useState(null);
+  const [locationEvidence, setLocationEvidence] = useState(null);
+  const [timelineEvents, setTimelineEvents] = useState([]);
+
+  // Media player selection & error tracking
+  const [selectedVideoChunkId, setSelectedVideoChunkId] = useState(null);
+  const [videoPlaybackError, setVideoPlaybackError] = useState('');
+  const [selectedAudioChunkId, setSelectedAudioChunkId] = useState(null);
+  const [audioPlaybackError, setAudioPlaybackError] = useState('');
+
+  // Location plot selection
+  const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
+
+  // Timeline filter & acknowledgement state
+  const [timelineFilter, setTimelineFilter] = useState('all');
+  const [ackTargetId, setAckTargetId] = useState(null);
+  const [ackNote, setAckNote] = useState('');
+  const [ackBusyId, setAckBusyId] = useState(null);
+
+  // Human review form state
+  const [reviewStatusDraft, setReviewStatusDraft] = useState('in_review');
+  const [reviewNotesDraft, setReviewNotesDraft] = useState('');
+  const [evidenceChecked, setEvidenceChecked] = useState({
+    video: false,
+    audio: false,
+    location: false,
+    timeline: false,
+  });
+  const [submittingReview, setSubmittingReview] = useState(false);
+
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [prevInitialAttemptId, setPrevInitialAttemptId] = useState('');
+
+  const clearSensitiveState = useCallback(() => {
+    setSessions([]);
+    setTotal(0);
+    setSelectedAttemptId(null);
+    setDetail(null);
+    setVideoEvidence(null);
+    setAudioEvidence(null);
+    setLocationEvidence(null);
+    setTimelineEvents([]);
+  }, []);
+
+  const loadSessions = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    setPermissionDenied(false);
+    try {
+      const data = await adminProctoringAPI.listSessions(
+        {
+          q: search.trim(),
+          review_status: reviewStatusFilter,
+          recording_status: recordingStatusFilter,
+          page,
+          page_size: pageSize,
+        },
+        adminToken
+      );
+      setSessions(data?.items || []);
+      setTotal(Number(data?.total) || 0);
+      if (data?.page_size) setPageSize(Number(data.page_size));
+      setStorageStatus(data?.storage_status || null);
+      setAdminRole(data?.admin_role || '');
+      setPermissions(data?.permissions || {});
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        setPermissionDenied(true);
+        clearSensitiveState();
+      } else {
+        setError(err.message || 'Failed to load proctoring sessions.');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [search, reviewStatusFilter, recordingStatusFilter, page, pageSize, adminToken, clearSensitiveState]);
+
+  useEffect(() => {
+    let cancelled = false;
+    adminProctoringAPI
+      .listSessions(
+        {
+          q: search.trim(),
+          review_status: reviewStatusFilter,
+          recording_status: recordingStatusFilter,
+          page,
+          page_size: pageSize,
+        },
+        adminToken
+      )
+      .then((data) => {
+        if (cancelled) return;
+        setError('');
+        setPermissionDenied(false);
+        setSessions(data?.items || []);
+        setTotal(Number(data?.total) || 0);
+        if (data?.page_size) setPageSize(Number(data.page_size));
+        setStorageStatus(data?.storage_status || null);
+        setAdminRole(data?.admin_role || '');
+        setPermissions(data?.permissions || {});
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err.status === 401 || err.status === 403) {
+          setPermissionDenied(true);
+          clearSensitiveState();
+        } else {
+          setError(err.message || 'Failed to load proctoring sessions.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [search, reviewStatusFilter, recordingStatusFilter, page, pageSize, adminToken, refreshTick, clearSensitiveState]);
+
+  const applySessionBundle = useCallback(
+    (results, keepTab) => {
+      const [detRes, vidRes, audRes, locRes, tlRes] = results;
+
+      const authFailure = results.find(
+        (r) => r.status === 'rejected' && (r.reason?.status === 401 || r.reason?.status === 403)
+      );
+      if (authFailure) {
+        setPermissionDenied(true);
+        clearSensitiveState();
+        return;
+      }
+
+      if (detRes.status === 'fulfilled') {
+        const det = detRes.value;
+        setDetail(det);
+        setDetailError('');
+        if (det?.storage_status) setStorageStatus(det.storage_status);
+        if (det?.permissions) setPermissions((prev) => ({ ...prev, ...det.permissions }));
+        const rec = det?.recording || det || {};
+        setReviewStatusDraft(rec.review_status || 'pending_review');
+        setReviewNotesDraft('');
+        setEvidenceChecked({
+          video: false,
+          audio: false,
+          location: false,
+          timeline: false,
+        });
+      } else {
+        setDetail(null);
+        setDetailError(detRes.reason?.message || 'Failed to load session detail.');
+      }
+
+      if (vidRes.status === 'fulfilled') {
+        const v = vidRes.value;
+        setVideoEvidence(v);
+        if (v?.storage_status) setStorageStatus(v.storage_status);
+        const sorted = [...(v?.chunks || [])].sort(
+          (a, b) => (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
+        );
+        const firstPlayable = sorted.find((c) => buildSafeMediaUrl(getChunkRawUrl(c))) || sorted[0];
+        setSelectedVideoChunkId((prev) =>
+          keepTab && prev && sorted.some((c) => (c.id ?? c.chunk_index) === prev)
+            ? prev
+            : firstPlayable
+              ? firstPlayable.id ?? firstPlayable.chunk_index
+              : null
+        );
+      } else {
+        setVideoEvidence({ chunks: [], gaps: [], failed_count: 0, error: vidRes.reason?.message || 'Failed to load video evidence.' });
+      }
+
+      if (audRes.status === 'fulfilled') {
+        const a = audRes.value;
+        setAudioEvidence(a);
+        const sorted = [...(a?.chunks || [])].sort(
+          (x, y) => (Number(x.chunk_index) || 0) - (Number(y.chunk_index) || 0)
+        );
+        const firstPlayable = sorted.find((c) => buildSafeMediaUrl(getChunkRawUrl(c))) || sorted[0];
+        setSelectedAudioChunkId((prev) =>
+          keepTab && prev && sorted.some((c) => (c.id ?? c.chunk_index) === prev)
+            ? prev
+            : firstPlayable
+              ? firstPlayable.id ?? firstPlayable.chunk_index
+              : null
+        );
+      } else {
+        setAudioEvidence({ chunks: [], gaps: [], failed_count: 0, error: audRes.reason?.message || 'Failed to load audio evidence.' });
+      }
+
+      if (locRes.status === 'fulfilled') {
+        setLocationEvidence(locRes.value);
+        setSelectedSampleIdx((prev) => {
+          const count = locRes.value?.samples?.length || 0;
+          return keepTab && prev < count ? prev : 0;
+        });
+      } else {
+        setLocationEvidence({
+          samples: [],
+          missing_or_unavailable_events: [],
+          error: locRes.reason?.message || 'Failed to load location evidence.',
+        });
+      }
+
+      if (tlRes.status === 'fulfilled') {
+        setTimelineEvents(tlRes.value?.entries || tlRes.value?.events || []);
+      } else {
+        setTimelineEvents([]);
+      }
+    },
+    [clearSensitiveState]
+  );
+
+  const openSession = useCallback(
+    async (attemptId, keepTab = false) => {
+      if (!attemptId) return;
+      setSelectedAttemptId(attemptId);
+      if (!keepTab) setActivePanelTab('camera');
+      setDetailLoading(true);
+      setDetailError('');
+      setVideoPlaybackError('');
+      setAudioPlaybackError('');
+      setAckTargetId(null);
+      setAckNote('');
+
+      try {
+        const results = await Promise.allSettled([
+          adminProctoringAPI.getSessionDetail(attemptId, adminToken),
+          adminProctoringAPI.getVideoEvidence(attemptId, adminToken),
+          adminProctoringAPI.getAudioEvidence(attemptId, adminToken),
+          adminProctoringAPI.getLocationEvidence(attemptId, adminToken),
+          adminProctoringAPI.getTimeline(attemptId, adminToken),
+        ]);
+        applySessionBundle(results, keepTab);
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [adminToken, applySessionBundle]
+  );
+
+  if (initialAttemptId && initialAttemptId !== prevInitialAttemptId) {
+    setPrevInitialAttemptId(initialAttemptId);
+    setSelectedAttemptId(initialAttemptId);
+    setActivePanelTab('camera');
+    setDetailLoading(true);
+    setDetailError('');
+    setVideoPlaybackError('');
+    setAudioPlaybackError('');
+    setAckTargetId(null);
+    setAckNote('');
+  }
+
+  useEffect(() => {
+    if (!initialAttemptId) return;
+    let cancelled = false;
+    Promise.allSettled([
+      adminProctoringAPI.getSessionDetail(initialAttemptId, adminToken),
+      adminProctoringAPI.getVideoEvidence(initialAttemptId, adminToken),
+      adminProctoringAPI.getAudioEvidence(initialAttemptId, adminToken),
+      adminProctoringAPI.getLocationEvidence(initialAttemptId, adminToken),
+      adminProctoringAPI.getTimeline(initialAttemptId, adminToken),
+    ])
+      .then((results) => {
+        if (!cancelled) applySessionBundle(results, false);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialAttemptId, adminToken, applySessionBundle]);
+
+  const videoChunks = useMemo(() => {
+    return [...(videoEvidence?.chunks || [])].sort(
+      (a, b) => (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
+    );
+  }, [videoEvidence]);
+
+  const audioChunks = useMemo(() => {
+    return [...(audioEvidence?.chunks || [])].sort(
+      (a, b) => (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
+    );
+  }, [audioEvidence]);
+
+  const selectedVideoChunk = useMemo(
+    () => videoChunks.find((c) => (c.id ?? c.chunk_index) === selectedVideoChunkId) || null,
+    [videoChunks, selectedVideoChunkId]
+  );
+  const selectedAudioChunk = useMemo(
+    () => audioChunks.find((c) => (c.id ?? c.chunk_index) === selectedAudioChunkId) || null,
+    [audioChunks, selectedAudioChunkId]
+  );
+
+  const selectedVideoUrl = buildSafeMediaUrl(getChunkRawUrl(selectedVideoChunk));
+  const selectedAudioUrl = buildSafeMediaUrl(getChunkRawUrl(selectedAudioChunk));
+
+  const failedVideoChunks = useMemo(
+    () => videoChunks.filter((c) => c.upload_status === 'failed' || c.upload_status === 'missing'),
+    [videoChunks]
+  );
+  const failedAudioChunks = useMemo(
+    () => audioChunks.filter((c) => c.upload_status === 'failed' || c.upload_status === 'missing'),
+    [audioChunks]
+  );
+
+  const sortedTimeline = useMemo(() => {
+    return [...timelineEvents].sort((a, b) => {
+      const ta = new Date(a?.occurred_at || a?.timestamp || a?.created_at || 0).getTime();
+      const tb = new Date(b?.occurred_at || b?.timestamp || b?.created_at || 0).getTime();
+      return ta - tb;
+    });
+  }, [timelineEvents]);
+
+  const audioEvents = useMemo(() => {
+    const dedicated = Array.isArray(audioEvidence?.audio_events) ? audioEvidence.audio_events : [];
+    const seen = new Set(dedicated.map((e) => e.id));
+    const merged = [...dedicated];
+    sortedTimeline.forEach((e) => {
+      if (classifyEventCategory(e) === 'audio' && (!e.id || !seen.has(e.id))) {
+        merged.push(e);
+      }
+    });
+    return merged;
+  }, [audioEvidence, sortedTimeline]);
+
+  const videoGaps = useMemo(
+    () => videoEvidence?.gap_summary?.missing_indices ?? videoEvidence?.gap_summary?.gaps ?? videoEvidence?.gaps ?? [],
+    [videoEvidence]
+  );
+  const audioGaps = useMemo(
+    () => audioEvidence?.gap_summary?.missing_indices ?? audioEvidence?.gap_summary?.gaps ?? audioEvidence?.gaps ?? [],
+    [audioEvidence]
+  );
+  const locationPermissionEvents = useMemo(
+    () => locationEvidence?.missing_or_unavailable_events ?? locationEvidence?.permission_events ?? [],
+    [locationEvidence]
+  );
+
+  const filteredTimeline = useMemo(() => {
+    if (timelineFilter === 'all') return sortedTimeline;
+    if (timelineFilter === 'unacked') {
+      return sortedTimeline.filter((e) => e?.source === 'proctoring_event' && e?.id && !e.acknowledged_at && !e.acknowledged_by);
+    }
+    return sortedTimeline.filter((e) => classifyEventCategory(e) === timelineFilter);
+  }, [sortedTimeline, timelineFilter]);
+
+  const locationSamples = locationEvidence?.samples || [];
+  const selectedSample = locationSamples[selectedSampleIdx] || locationSamples[0] || null;
+  const initialLoc = locationEvidence?.initial_summary || locationEvidence?.initial || (locationSamples[0] || null);
+  const latestLoc = locationEvidence?.latest_summary || locationEvidence?.latest || (locationSamples.length > 0 ? locationSamples[locationSamples.length - 1] : null);
+
+  const handleAcknowledgeEvent = async (evt) => {
+    if (!evt?.id || evt.source !== 'proctoring_event') return;
+    setAckBusyId(evt.id);
+    try {
+      await adminProctoringAPI.acknowledgeEvent(
+        evt.id,
+        { review_note: ackNote.trim() },
+        adminToken
+      );
+      toast.success('Event marked as reviewed.');
+      setAckTargetId(null);
+      setAckNote('');
+      const tl = await adminProctoringAPI.getTimeline(selectedAttemptId, adminToken);
+      setTimelineEvents(tl?.entries || tl?.events || []);
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        setPermissionDenied(true);
+        clearSensitiveState();
+      } else {
+        toast.error(err.message || 'Failed to mark event reviewed');
+      }
+    } finally {
+      setAckBusyId(null);
+    }
+  };
+
+  const handleSubmitReview = async (e) => {
+    e.preventDefault();
+    if (!selectedAttemptId) return;
+    setSubmittingReview(true);
+    try {
+      await adminProctoringAPI.submitReview(
+        selectedAttemptId,
+        {
+          review_status: reviewStatusDraft,
+          internal_notes: reviewNotesDraft.trim(),
+          evidence_checked: evidenceChecked,
+        },
+        adminToken
+      );
+      toast.success('Proctoring review saved.');
+      setReviewNotesDraft('');
+      await Promise.all([openSession(selectedAttemptId, true), loadSessions()]);
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        setPermissionDenied(true);
+        clearSensitiveState();
+      } else {
+        toast.error(err.message || 'Failed to submit proctoring review');
+      }
+    } finally {
+      setSubmittingReview(false);
+    }
+  };
+
+  const closeDrawer = () => {
+    setSelectedAttemptId(null);
+    setDetail(null);
+    setVideoEvidence(null);
+    setAudioEvidence(null);
+    setLocationEvidence(null);
+    setTimelineEvents([]);
+    setVideoPlaybackError('');
+    setAudioPlaybackError('');
+  };
+
+  if (permissionDenied) {
+    return (
+      <div className="p-8 rounded-xl border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-center space-y-2">
+        <ShieldAlert className="w-8 h-8 text-red-500 mx-auto" />
+        <h3 className="text-sm font-bold text-red-700 dark:text-red-300">Access Restricted</h3>
+        <p className="text-xs text-red-600 dark:text-red-400">
+          Your role does not have permission to view proctoring recordings, location logs, or submit evidence reviews.
+        </p>
+      </div>
+    );
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const detailRec = detail?.recording || detail || {};
+  const detailCandidateName = detail?.candidate_name || detail?.candidate?.name || 'Candidate';
+  const detailCandidateEmail = detail?.candidate_email || detail?.candidate?.email || '';
+  const detailRoundName = detail?.round_name || detail?.round?.name || 'Assessment Round';
+  const detailJobTitle = detail?.job_title || detail?.session?.job_title || '';
+  const reviewHistory = detail?.reviews || detail?.review_history || [];
+  const canReview = permissions?.can_review !== false;
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Human-Only Notice */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-blue-500" />
+            Proctoring Evidence Review
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+            Proctoring review never automatically rejects, disqualifies, or hires a candidate.
+            {adminRole ? ` Signed in as ${adminRole}.` : ''}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setRefreshTick((t) => t + 1);
+            loadSessions();
+          }}
+          className="self-start sm:self-auto px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 border border-slate-200 dark:border-zinc-700 flex items-center gap-1.5 transition"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh Sessions
+        </button>
+      </div>
+
+      {/* Honest Storage Status Banner */}
+      <StorageBanner storageStatus={storageStatus} />
+
+      {/* Filters */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="relative">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search candidate, email, job, or round..."
+            className="w-full pl-9 pr-3 py-2 text-xs rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100"
+          />
+        </div>
+        <select
+          aria-label="Filter by review status"
+          value={reviewStatusFilter}
+          onChange={(e) => {
+            setReviewStatusFilter(e.target.value);
+            setPage(1);
+          }}
+          className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100"
+        >
+          <option value="">All Review Statuses</option>
+          {REVIEW_STATUS_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Filter by recording status"
+          value={recordingStatusFilter}
+          onChange={(e) => {
+            setRecordingStatusFilter(e.target.value);
+            setPage(1);
+          }}
+          className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-zinc-100"
+        >
+          <option value="">All Recording Statuses</option>
+          {RECORDING_STATUS_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Sessions Table */}
+      {loading ? (
+        <div className="py-14 text-center text-xs text-slate-500 dark:text-zinc-400">
+          Loading proctoring sessions...
+        </div>
+      ) : error ? (
+        <div className="p-4 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      ) : sessions.length === 0 ? (
+        <div className="py-12 text-center rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 text-xs text-slate-500 dark:text-zinc-400">
+          No proctoring sessions match these filters.
+        </div>
+      ) : (
+        <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="bg-slate-50 dark:bg-zinc-900/80 text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-[10px]">
+              <tr>
+                <th className="py-3 px-4">Candidate</th>
+                <th className="py-3 px-4">Assessment Round</th>
+                <th className="py-3 px-4">Recording / State</th>
+                <th className="py-3 px-4">Evidence Summary</th>
+                <th className="py-3 px-4">Review Status</th>
+                <th className="py-3 px-4">Last Activity</th>
+                <th className="py-3 px-4 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-zinc-800">
+              {sessions.map((item) => {
+                const attemptId = item.attempt_id || item.id;
+                const videoCount = Number(item.video_chunks_uploaded ?? item.video_chunks_count ?? 0);
+                const audioCount = Number(item.audio_chunks_uploaded ?? item.audio_chunks_count ?? 0);
+                const gpsCount = Number(item.location_samples_count ?? 0);
+                const gapCount = Number(item.gap_count ?? 0);
+                const failCount = Number(item.failed_chunks_count ?? 0);
+                return (
+                  <tr key={attemptId} className="hover:bg-slate-50/70 dark:hover:bg-zinc-900/40">
+                    <td className="py-3 px-4">
+                      <div className="font-semibold text-slate-900 dark:text-white">
+                        {item.candidate?.name || item.candidate_name || 'Candidate'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {item.candidate?.email || item.candidate_email || '—'}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="font-medium text-slate-800 dark:text-zinc-200">
+                        {item.round?.name || item.round_name || 'Round'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {item.session?.job_title || item.job_title || item.session?.name || item.session_name || '—'}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 space-y-1">
+                      <div>
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                            RECORDING_BADGE[item.recording_status] || RECORDING_BADGE.pending
+                          }`}
+                        >
+                          {humanizeToken(item.recording_status || 'pending')}
+                        </span>
+                      </div>
+                      {item.session_state && (
+                        <div className="text-[10px] text-slate-500 dark:text-zinc-400">
+                          State: {humanizeToken(item.session_state)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300">
+                          <Video className="w-3 h-3" /> {videoCount}
+                        </span>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300">
+                          <Mic className="w-3 h-3" /> {audioCount}
+                        </span>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300">
+                          <MapPin className="w-3 h-3" /> {gpsCount}
+                        </span>
+                        {(gapCount > 0 || failCount > 0) && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900">
+                            <AlertTriangle className="w-3 h-3" />
+                            {gapCount > 0 ? `${gapCount} gap${gapCount > 1 ? 's' : ''}` : ''}
+                            {gapCount > 0 && failCount > 0 ? ' · ' : ''}
+                            {failCount > 0 ? `${failCount} fail` : ''}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={`inline-flex px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                          REVIEW_BADGE[item.review_status] || REVIEW_BADGE.pending_review
+                        }`}
+                      >
+                        {REVIEW_LABEL[item.review_status] || humanizeToken(item.review_status || 'pending_review')}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 text-[11px] text-slate-500 dark:text-zinc-400">
+                      {fmtDate(item.last_heartbeat_at || item.recording_ended_at || item.updated_at || item.recording_started_at || item.created_at)}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <button
+                        type="button"
+                        onClick={() => openSession(attemptId, false)}
+                        className="px-3 py-1 rounded-lg bg-slate-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-semibold text-xs hover:opacity-90 transition"
+                      >
+                        Inspect
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Pagination */}
+      {total > pageSize && (
+        <div className="flex items-center justify-between text-xs text-slate-500 dark:text-zinc-400">
+          <span>
+            Page {page} of {totalPages} ({total} total)
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-3 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 disabled:opacity-40 flex items-center gap-1"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" /> Prev
+            </button>
+            <button
+              type="button"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-3 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 disabled:opacity-40 flex items-center gap-1"
+            >
+              Next <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Detail Slide-Over Drawer (z-[70] so it layers cleanly even over CandidateDetailDrawer modal) */}
+      {selectedAttemptId && (
+        <div className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-sm flex justify-end">
+          <div className="w-full max-w-4xl h-full bg-white dark:bg-[#0d0d11] border-l border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden">
+            {/* Drawer Header */}
+            <div className="p-4 border-b border-slate-200 dark:border-zinc-800 flex items-start justify-between gap-3 bg-slate-50/70 dark:bg-[#121217]">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                    {detail ? `${detailCandidateName} — ${detailRoundName}` : 'Loading Proctoring Evidence...'}
+                  </h3>
+                  {detail && (
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                        REVIEW_BADGE[detailRec.review_status] || REVIEW_BADGE.pending_review
+                      }`}
+                    >
+                      {REVIEW_LABEL[detailRec.review_status] || humanizeToken(detailRec.review_status || 'pending_review')}
+                    </span>
+                  )}
+                </div>
+                {detail && (
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
+                    {detailCandidateEmail ? `${detailCandidateEmail} · ` : ''}
+                    {detailJobTitle ? `${detailJobTitle} · ` : ''}
+                    Recording: {humanizeToken(detailRec.recording_status || 'pending')}
+                    {detailRec.session_state ? ` · State: ${humanizeToken(detailRec.session_state)}` : ''}
+                    <span className="font-mono ml-2 text-[10px] opacity-75">{selectedAttemptId}</span>
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openSession(selectedAttemptId, true)}
+                  className="p-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                  title="Refresh evidence"
+                >
+                  <RefreshCw className={`w-4 h-4 ${detailLoading ? 'animate-spin' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={closeDrawer}
+                  aria-label="Close proctoring drawer"
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Policy reminder strip */}
+            <div className="px-4 py-2 border-b border-slate-200 dark:border-zinc-800 bg-blue-50/50 dark:bg-blue-950/20 text-[11px] text-blue-800 dark:text-blue-200 flex items-center gap-2">
+              <Info className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Proctoring review never automatically rejects, disqualifies, or hires a candidate. All decisions require human judgment.
+              </span>
+            </div>
+
+            {/* 5 Sub-Tabs */}
+            <div className="px-4 py-2 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap gap-1.5 bg-white dark:bg-[#121217]">
+              {[
+                { id: 'camera', label: 'A. Camera Review', icon: <Video className="w-3.5 h-3.5" />, badge: videoChunks.length },
+                { id: 'audio', label: 'B. Audio Review', icon: <Mic className="w-3.5 h-3.5" />, badge: audioChunks.length },
+                { id: 'location', label: 'C. Location Review', icon: <MapPin className="w-3.5 h-3.5" />, badge: locationSamples.length },
+                { id: 'timeline', label: 'D. Unified Timeline', icon: <Clock className="w-3.5 h-3.5" />, badge: sortedTimeline.length },
+                { id: 'review', label: 'E. Human Review Decision', icon: <FileCheck2 className="w-3.5 h-3.5" />, badge: reviewHistory.length },
+              ].map(({ id, label, icon, badge }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActivePanelTab(id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                    activePanelTab === id
+                      ? 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-950 shadow-sm'
+                      : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  {icon}
+                  <span>{label}</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      activePanelTab === id
+                        ? 'bg-white/20 text-white dark:bg-zinc-900/15 dark:text-zinc-900'
+                        : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {/* Panel Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
+              {detailLoading && !detail ? (
+                <div className="py-20 text-center text-slate-500 dark:text-zinc-400">
+                  Loading proctoring evidence...
+                </div>
+              ) : (
+                <>
+                  {detailError && (
+                    <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300">
+                      {detailError}
+                    </div>
+                  )}
+
+                  {/* A. Camera Review */}
+                  {activePanelTab === 'camera' && (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50 px-3.5 py-2.5 text-[11px] text-slate-600 dark:text-zinc-300 flex items-start gap-2">
+                        <Info className="w-4 h-4 shrink-0 mt-0.5 text-slate-400" />
+                        <span>
+                          <strong>Capture reliability notice:</strong> Browser camera capture is not guaranteed to be uninterrupted. Network instability, device sleep, hardware disconnects, or revoked permissions can produce missing segments without indicating misconduct.
+                        </span>
+                      </div>
+
+                      {isStorageUnverified(videoEvidence?.storage_status || storageStatus) && (
+                        <StorageBanner storageStatus={videoEvidence?.storage_status || storageStatus} compact />
+                      )}
+
+                      {videoEvidence?.error && (
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px]">
+                          {videoEvidence.error}
+                        </div>
+                      )}
+
+                      {/* Video Player */}
+                      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-950 overflow-hidden">
+                        {selectedVideoChunk && selectedVideoUrl ? (
+                          <div className="space-y-2 p-2">
+                            <video
+                              key={selectedVideoUrl}
+                              controls
+                              preload="metadata"
+                              playsInline
+                              src={selectedVideoUrl}
+                              onLoadedData={() => setVideoPlaybackError('')}
+                              onError={() =>
+                                setVideoPlaybackError(
+                                  'Unable to play this video segment. The signed URL may have expired, storage may be unconfigured, or the browser cannot decode this codec.'
+                                )
+                              }
+                              className="w-full max-h-[380px] rounded-lg bg-black"
+                            />
+                            <div className="px-2 pb-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-300">
+                              <span className="font-semibold">
+                                Segment #{selectedVideoChunk.chunk_index} ({fmtShortTime(selectedVideoChunk.started_at)} → {fmtShortTime(selectedVideoChunk.ended_at)})
+                              </span>
+                              <span className="font-mono text-zinc-400">
+                                {fmtBytes(selectedVideoChunk.size_bytes)} · {fmtDurationMs(selectedVideoChunk.duration_ms)}
+                              </span>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="h-52 flex flex-col items-center justify-center gap-2 text-zinc-400 px-6 text-center">
+                            <WifiOff className="w-7 h-7 opacity-60" />
+                            <p className="text-xs font-medium">
+                              {selectedVideoChunk
+                                ? 'No valid signed playback URL is available for this video segment.'
+                                : 'No camera segments uploaded for this session.'}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {videoPlaybackError && (
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex items-start gap-2 text-[11px]">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{videoPlaybackError}</span>
+                        </div>
+                      )}
+
+                      {/* Segment Selector */}
+                      <div className="space-y-2">
+                        <h4 className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                          <Layers className="w-4 h-4 text-blue-500" />
+                          Ordered Camera Segments ({videoChunks.length})
+                        </h4>
+                        {videoChunks.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">No camera chunks recorded.</p>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {videoChunks.map((chunk) => {
+                              const cid = chunk.id ?? chunk.chunk_index;
+                              const active = cid === selectedVideoChunkId;
+                              const safeUrl = buildSafeMediaUrl(getChunkRawUrl(chunk));
+                              return (
+                                <button
+                                  key={cid}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedVideoChunkId(cid);
+                                    setVideoPlaybackError('');
+                                  }}
+                                  className={`text-left p-3 rounded-xl border transition space-y-1 ${
+                                    active
+                                      ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30'
+                                      : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 hover:border-slate-300 dark:hover:border-zinc-700'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      Segment #{chunk.chunk_index}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                        CHUNK_BADGE[chunk.upload_status] || CHUNK_BADGE.presigned
+                                      }`}
+                                    >
+                                      {humanizeToken(chunk.upload_status || 'presigned')}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                                    {fmtShortTime(chunk.started_at)} → {fmtShortTime(chunk.ended_at)}
+                                  </div>
+                                  <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-zinc-400 font-mono">
+                                    <span>{fmtBytes(chunk.size_bytes)} · {fmtDurationMs(chunk.duration_ms)}</span>
+                                    <span>{safeUrl ? 'Playable URL' : 'No URL'}</span>
+                                  </div>
+                                  {chunk.error_message && (
+                                    <p className="text-[10px] text-red-600 dark:text-red-400 truncate" title={chunk.error_message}>
+                                      {chunk.error_message}
+                                    </p>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Missing Segment Gaps */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Missing Segment Gaps ({videoGaps.length})
+                        </h4>
+                        <GapList gaps={videoGaps} kindLabel="video" />
+                      </div>
+
+                      {/* Upload Failures */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Upload Failures ({Math.max(Number(videoEvidence?.failed_count) || 0, failedVideoChunks.length)})
+                        </h4>
+                        {failedVideoChunks.length === 0 && !Number(videoEvidence?.failed_count) ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">No failed camera uploads recorded.</p>
+                        ) : (
+                          <ul className="space-y-1.5">
+                            {failedVideoChunks.map((c) => (
+                              <li
+                                key={`vf-${c.id ?? c.chunk_index}`}
+                                className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-[11px] text-red-800 dark:text-red-200 flex flex-wrap justify-between gap-2"
+                              >
+                                <span className="font-semibold">
+                                  Segment #{c.chunk_index} ({humanizeToken(c.upload_status)}) · Retries: {c.retry_count || 0}
+                                </span>
+                                <span>{c.error_message || 'Upload failed'}</span>
+                              </li>
+                            ))}
+                            {failedVideoChunks.length === 0 && Number(videoEvidence?.failed_count) > 0 && (
+                              <li className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-[11px] text-red-800 dark:text-red-200">
+                                {videoEvidence.failed_count} failed upload(s) reported by server.
+                              </li>
+                            )}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* B. Audio Review */}
+                  {activePanelTab === 'audio' && (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50 px-3.5 py-2.5 text-[11px] text-slate-600 dark:text-zinc-300 flex items-start gap-2">
+                        <Info className="w-4 h-4 shrink-0 mt-0.5 text-slate-400" />
+                        <span>
+                          <strong>No automated voice or cheating detection:</strong> No automated voice, speech, background-noise, or cheating detection is performed on audio recordings. Review is strictly human-led.
+                        </span>
+                      </div>
+
+                      {isStorageUnverified(audioEvidence?.storage_status || storageStatus) && (
+                        <StorageBanner storageStatus={audioEvidence?.storage_status || storageStatus} compact />
+                      )}
+
+                      {audioEvidence?.error && (
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px]">
+                          {audioEvidence.error}
+                        </div>
+                      )}
+
+                      {/* Audio Player */}
+                      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/70 p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <Volume2 className="w-4 h-4 text-blue-500" />
+                            {selectedAudioChunk ? `Audio Segment #${selectedAudioChunk.chunk_index}` : 'Audio Playback'}
+                          </span>
+                          {selectedAudioChunk && (
+                            <span className="font-mono text-[10px] text-slate-500 dark:text-zinc-400">
+                              {fmtBytes(selectedAudioChunk.size_bytes)} · {fmtDurationMs(selectedAudioChunk.duration_ms)}
+                            </span>
+                          )}
+                        </div>
+                        {selectedAudioChunk && selectedAudioUrl ? (
+                          <audio
+                            key={selectedAudioUrl}
+                            controls
+                            preload="metadata"
+                            src={selectedAudioUrl}
+                            onLoadedData={() => setAudioPlaybackError('')}
+                            onError={() =>
+                              setAudioPlaybackError(
+                                'Unable to play this audio segment. The signed URL may have expired, storage may be unconfigured, or the browser cannot decode this audio format.'
+                              )
+                            }
+                            className="w-full"
+                          />
+                        ) : (
+                          <div className="py-5 text-center text-[11px] text-slate-500 dark:text-zinc-400">
+                            {selectedAudioChunk
+                              ? 'No valid signed playback URL is available for this audio segment.'
+                              : 'No audio segments uploaded for this session.'}
+                          </div>
+                        )}
+                      </div>
+
+                      {audioPlaybackError && (
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex items-start gap-2 text-[11px]">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{audioPlaybackError}</span>
+                        </div>
+                      )}
+
+                      {/* Audio Segment Selector */}
+                      <div className="space-y-2">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Ordered Audio Segments ({audioChunks.length})
+                        </h4>
+                        {audioChunks.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">No audio chunks recorded.</p>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {audioChunks.map((chunk) => {
+                              const cid = chunk.id ?? chunk.chunk_index;
+                              const active = cid === selectedAudioChunkId;
+                              const safeUrl = buildSafeMediaUrl(getChunkRawUrl(chunk));
+                              return (
+                                <button
+                                  key={cid}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedAudioChunkId(cid);
+                                    setAudioPlaybackError('');
+                                  }}
+                                  className={`text-left p-3 rounded-xl border transition space-y-1 ${
+                                    active
+                                      ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30'
+                                      : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 hover:border-slate-300 dark:hover:border-zinc-700'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      Audio #{chunk.chunk_index}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                        CHUNK_BADGE[chunk.upload_status] || CHUNK_BADGE.presigned
+                                      }`}
+                                    >
+                                      {humanizeToken(chunk.upload_status || 'presigned')}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                                    {fmtShortTime(chunk.started_at)} → {fmtShortTime(chunk.ended_at)}
+                                  </div>
+                                  <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-zinc-400 font-mono">
+                                    <span>{fmtBytes(chunk.size_bytes)} · {fmtDurationMs(chunk.duration_ms)}</span>
+                                    <span>{safeUrl ? 'Playable URL' : 'No URL'}</span>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Missing Audio Gaps */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Missing Segments / Gaps ({audioGaps.length})
+                        </h4>
+                        <GapList gaps={audioGaps} kindLabel="audio" />
+                      </div>
+
+                      {/* Failed Audio Chunks */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Failed Audio Chunks ({Math.max(Number(audioEvidence?.failed_count) || 0, failedAudioChunks.length)})
+                        </h4>
+                        {failedAudioChunks.length === 0 && !Number(audioEvidence?.failed_count) ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">No failed audio chunks recorded.</p>
+                        ) : (
+                          <ul className="space-y-1.5">
+                            {failedAudioChunks.map((c) => (
+                              <li
+                                key={`af-${c.id ?? c.chunk_index}`}
+                                className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-[11px] text-red-800 dark:text-red-200 flex flex-wrap justify-between gap-2"
+                              >
+                                <span className="font-semibold">
+                                  Audio #{c.chunk_index} ({humanizeToken(c.upload_status)}) · Retries: {c.retry_count || 0}
+                                </span>
+                                <span>{c.error_message || 'Upload failed'}</span>
+                              </li>
+                            ))}
+                            {failedAudioChunks.length === 0 && Number(audioEvidence?.failed_count) > 0 && (
+                              <li className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-[11px] text-red-800 dark:text-red-200">
+                                {audioEvidence.failed_count} failed audio upload(s) reported by server.
+                              </li>
+                            )}
+                          </ul>
+                        )}
+                      </div>
+
+                      {/* Audio Permission / Disconnection Events */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Audio Permission &amp; Disconnection Events ({audioEvents.length})
+                        </h4>
+                        {audioEvents.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                            No audio permission or disconnection events recorded.
+                          </p>
+                        ) : (
+                          <ul className="space-y-1.5">
+                            {audioEvents.map((evt, i) => (
+                              <li
+                                key={evt.id || `ae-${i}`}
+                                className="p-2.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 text-[11px] space-y-0.5"
+                              >
+                                <div className="flex justify-between gap-2">
+                                  <span className="font-semibold text-slate-800 dark:text-zinc-200">
+                                    {humanizeToken(evt.event_type)}
+                                  </span>
+                                  <span className="text-slate-400">{fmtDate(evt.occurred_at || evt.timestamp)}</span>
+                                </div>
+                                {evt.details && Object.keys(evt.details).length > 0 && (
+                                  <p className="text-slate-500 dark:text-zinc-400 font-mono text-[10px]">
+                                    {JSON.stringify(evt.details)}
+                                  </p>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* C. Location Review */}
+                  {activePanelTab === 'location' && (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50 px-3.5 py-2.5 text-[11px] text-slate-600 dark:text-zinc-300 flex items-start gap-2">
+                        <Info className="w-4 h-4 shrink-0 mt-0.5 text-slate-400" />
+                        <span>
+                          <strong>Location disclaimer:</strong>{' '}
+                          {locationEvidence?.disclaimer
+                            ? `${locationEvidence.disclaimer} `
+                            : ''}
+                          Browser GPS is not guaranteed uninterrupted or exact (indoors, Wi-Fi triangulation, and VPNs affect accuracy) and is NOT proof of identity or cheating.
+                        </span>
+                      </div>
+
+                      {locationEvidence?.error && (
+                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px]">
+                          {locationEvidence.error}
+                        </div>
+                      )}
+
+                      {/* Summary Cards */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40">
+                          <div className="text-[10px] text-slate-400 uppercase font-bold">Mode</div>
+                          <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                            {humanizeToken(locationEvidence?.location_mode || detailRec.location_mode || '—')}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40">
+                          <div className="text-[10px] text-slate-400 uppercase font-bold">Samples</div>
+                          <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                            {locationSamples.length}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40">
+                          <div className="text-[10px] text-slate-400 uppercase font-bold">Reported Drift</div>
+                          <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                            {fmtMeters(locationEvidence?.location_drift_m ?? detailRec.location_drift_m)}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40">
+                          <div className="text-[10px] text-slate-400 uppercase font-bold">Latest Accuracy</div>
+                          <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                            {latestLoc?.accuracy_m !== undefined ? fmtMeters(latestLoc.accuracy_m) : '—'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Zero-dependency interactive SVG Coordinate Plot */}
+                      <LocationSvgPlot
+                        samples={locationSamples}
+                        selectedIndex={selectedSampleIdx}
+                        onSelect={setSelectedSampleIdx}
+                        initialPoint={initialLoc}
+                      />
+
+                      {/* Selected Sample Detail */}
+                      {selectedSample && (
+                        <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 flex flex-wrap items-center justify-between gap-3 text-[11px]">
+                          <div className="space-y-1">
+                            <div className="font-bold text-slate-900 dark:text-white">
+                              Selected Sample #{selectedSampleIdx + 1} · {fmtDate(selectedSample.captured_at)}
+                            </div>
+                            <div className="font-mono text-slate-700 dark:text-zinc-300">
+                              Lat {Number.isFinite(Number(selectedSample.latitude)) ? Number(selectedSample.latitude).toFixed(6) : '—'}, Lng{' '}
+                              {Number.isFinite(Number(selectedSample.longitude)) ? Number(selectedSample.longitude).toFixed(6) : '—'} · Accuracy{' '}
+                              {fmtMeters(selectedSample.accuracy_m)} · Drift{' '}
+                              {fmtMeters(
+                                selectedSample.drift_m ??
+                                  (initialLoc
+                                    ? haversineMeters(
+                                        initialLoc.latitude,
+                                        initialLoc.longitude,
+                                        selectedSample.latitude,
+                                        selectedSample.longitude
+                                      )
+                                    : null)
+                              )}
+                            </div>
+                          </div>
+                          {buildSafeOsmUrl(selectedSample.latitude, selectedSample.longitude) && (
+                            <a
+                              href={buildSafeOsmUrl(selectedSample.latitude, selectedSample.longitude)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-blue-600 dark:text-blue-400 font-semibold inline-flex items-center gap-1.5 hover:underline"
+                            >
+                              Open in OpenStreetMap <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Full Sample Table */}
+                      <div className="space-y-2">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Location Samples ({locationSamples.length})
+                        </h4>
+                        {locationSamples.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                            No periodic GPS samples recorded for this attempt.
+                          </p>
+                        ) : (
+                          <div className="overflow-x-auto border border-slate-200 dark:border-zinc-800 rounded-xl">
+                            <table className="w-full text-left border-collapse text-[11px]">
+                              <thead className="bg-slate-50 dark:bg-zinc-900/80 text-slate-500 dark:text-zinc-400 uppercase text-[10px]">
+                                <tr>
+                                  <th className="py-2 px-3">#</th>
+                                  <th className="py-2 px-3">Timestamp</th>
+                                  <th className="py-2 px-3">Coordinates</th>
+                                  <th className="py-2 px-3">Accuracy</th>
+                                  <th className="py-2 px-3">Drift from Initial</th>
+                                  <th className="py-2 px-3">Map</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200 dark:divide-zinc-800">
+                                {locationSamples.map((s, idx) => {
+                                  const osmUrl = buildSafeOsmUrl(s.latitude, s.longitude);
+                                  const drift =
+                                    s.drift_m ??
+                                    (initialLoc
+                                      ? haversineMeters(initialLoc.latitude, initialLoc.longitude, s.latitude, s.longitude)
+                                      : null);
+                                  const selected = idx === selectedSampleIdx;
+                                  return (
+                                    <tr
+                                      key={s.id || `loc-${idx}`}
+                                      onClick={() => setSelectedSampleIdx(idx)}
+                                      className={`cursor-pointer ${
+                                        selected
+                                          ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                                          : 'hover:bg-slate-50 dark:hover:bg-zinc-900/40'
+                                      }`}
+                                    >
+                                      <td className="py-2 px-3 font-bold">{idx + 1}</td>
+                                      <td className="py-2 px-3">{fmtDate(s.captured_at)}</td>
+                                      <td className="py-2 px-3 font-mono">
+                                        {Number.isFinite(Number(s.latitude)) ? Number(s.latitude).toFixed(5) : '—'},{' '}
+                                        {Number.isFinite(Number(s.longitude)) ? Number(s.longitude).toFixed(5) : '—'}
+                                      </td>
+                                      <td className="py-2 px-3">{fmtMeters(s.accuracy_m)}</td>
+                                      <td className="py-2 px-3">{fmtMeters(drift)}</td>
+                                      <td className="py-2 px-3">
+                                        {osmUrl ? (
+                                          <a
+                                            href={osmUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                                          >
+                                            OSM <ExternalLink className="w-3 h-3" />
+                                          </a>
+                                        ) : (
+                                          '—'
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Permission / Unavailable Events */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white">
+                          Permission &amp; Unavailable Events ({locationPermissionEvents.length})
+                        </h4>
+                        {locationPermissionEvents.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                            No location permission or unavailable events recorded.
+                          </p>
+                        ) : (
+                          <ul className="space-y-1.5">
+                            {locationPermissionEvents.map((evt, i) => (
+                              <li
+                                key={evt.id || `lpe-${i}`}
+                                className="p-2.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 text-[11px] space-y-0.5"
+                              >
+                                <div className="flex justify-between gap-2">
+                                  <span className="font-semibold text-slate-800 dark:text-zinc-200">
+                                    {humanizeToken(evt.event_type || evt.status || 'location_event')}
+                                  </span>
+                                  <span className="text-slate-400">{fmtDate(evt.occurred_at || evt.timestamp)}</span>
+                                </div>
+                                {evt.details && Object.keys(evt.details).length > 0 && (
+                                  <p className="text-slate-500 dark:text-zinc-400 font-mono text-[10px]">
+                                    {JSON.stringify(evt.details)}
+                                  </p>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* D. Unified Timeline */}
+                  {activePanelTab === 'timeline' && (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          ['all', 'All'],
+                          ['unacked', 'Unreviewed'],
+                          ['camera', 'Camera'],
+                          ['audio', 'Audio'],
+                          ['location', 'Location'],
+                          ['consent', 'Consent'],
+                          ['lifecycle', 'Assessment'],
+                        ].map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => setTimelineFilter(id)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                              timelineFilter === id
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 border-slate-200 dark:border-zinc-800'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {filteredTimeline.length === 0 ? (
+                        <div className="py-10 text-center rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 text-xs text-slate-500 dark:text-zinc-400">
+                          No timeline events match this filter.
+                        </div>
+                      ) : (
+                        <ol className="space-y-2.5 border-l-2 border-slate-200 dark:border-zinc-800 pl-4">
+                          {filteredTimeline.map((evt, idx) => {
+                            const category = classifyEventCategory(evt);
+                            const sev = String(evt.severity || 'info').toLowerCase();
+                            const acked = Boolean(evt.acknowledged_at || evt.acknowledged_by);
+                            const canAck = evt.source === 'proctoring_event' && Boolean(evt.id) && canReview;
+                            const isAckOpen = ackTargetId === evt.id;
+
+                            return (
+                              <li
+                                key={evt.id || `tl-${idx}`}
+                                className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 p-3 space-y-2"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[10px] font-bold uppercase text-slate-600 dark:text-zinc-300">
+                                      {category}
+                                    </span>
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      {evt.summary || humanizeToken(evt.event_type || evt.title || 'Event')}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase ${
+                                        SEVERITY_BADGE[sev] || SEVERITY_BADGE.info
+                                      }`}
+                                    >
+                                      {sev}
+                                    </span>
+                                  </div>
+                                  <span className="text-[11px] text-slate-400 flex items-center gap-1">
+                                    <Clock className="w-3 h-3" />
+                                    {fmtDate(evt.occurred_at || evt.timestamp || evt.created_at)}
+                                    {evt.duration_ms ? ` · ${fmtDurationMs(evt.duration_ms)}` : ''}
+                                  </span>
+                                </div>
+
+                                {evt.details && typeof evt.details === 'object' && Object.keys(evt.details).length > 0 && (
+                                  <div className="text-[11px] text-slate-600 dark:text-zinc-300 bg-slate-50 dark:bg-zinc-950/60 rounded-lg px-2.5 py-1.5 font-mono break-all">
+                                    {JSON.stringify(evt.details)}
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                  {acked ? (
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      <span>
+                                        Reviewed by <strong>{evt.acknowledged_by || 'reviewer'}</strong>
+                                        {evt.acknowledged_at ? ` · ${fmtDate(evt.acknowledged_at)}` : ''}
+                                        {evt.review_note ? ` — "${evt.review_note}"` : ''}
+                                      </span>
+                                    </div>
+                                  ) : canAck ? (
+                                    isAckOpen ? (
+                                      <div className="w-full flex flex-col sm:flex-row gap-2">
+                                        <input
+                                          type="text"
+                                          value={ackNote}
+                                          onChange={(e) => setAckNote(e.target.value)}
+                                          placeholder="Optional internal review note..."
+                                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-[11px]"
+                                        />
+                                        <div className="flex gap-1.5">
+                                          <button
+                                            type="button"
+                                            disabled={ackBusyId === evt.id}
+                                            onClick={() => handleAcknowledgeEvent(evt)}
+                                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] disabled:opacity-40"
+                                          >
+                                            {ackBusyId === evt.id ? 'Saving...' : 'Save'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setAckTargetId(null);
+                                              setAckNote('');
+                                            }}
+                                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-[11px]"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setAckTargetId(evt.id);
+                                          setAckNote('');
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 text-[11px] font-semibold flex items-center gap-1"
+                                      >
+                                        <CheckCircle2 className="w-3.5 h-3.5" /> Mark Reviewed
+                                      </button>
+                                    )
+                                  ) : (
+                                    <span className="text-[10px] text-slate-400">Lifecycle record</span>
+                                  )}
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      )}
+                    </div>
+                  )}
+
+                  {/* E. Human Review Decision */}
+                  {activePanelTab === 'review' && (
+                    <div className="space-y-5">
+                      <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                        <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          <strong>Proctoring review never automatically rejects, disqualifies, or hires a candidate.</strong>{' '}
+                          Recording a review status creates an append-only internal audit record and does not modify pipeline stage or notify the candidate.
+                        </span>
+                      </div>
+
+                      <form
+                        onSubmit={handleSubmitReview}
+                        className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 space-y-4"
+                      >
+                        <h4 className="font-bold text-slate-900 dark:text-white">Record Human Review Decision</h4>
+
+                        {!canReview && (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                            Read-only role: you do not have permission to submit proctoring review decisions.
+                          </p>
+                        )}
+
+                        <div className="space-y-1.5">
+                          <label htmlFor="proctoring-review-status" className="font-semibold text-slate-700 dark:text-zinc-300 block">
+                            Review Status
+                          </label>
+                          <select
+                            id="proctoring-review-status"
+                            disabled={!canReview}
+                            value={reviewStatusDraft}
+                            onChange={(e) => setReviewStatusDraft(e.target.value)}
+                            className="w-full sm:w-72 px-3 py-2 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-xs disabled:opacity-50"
+                          >
+                            {REVIEW_STATUS_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-2">
+                          <div className="font-semibold text-slate-700 dark:text-zinc-300">Evidence Checked</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {EVIDENCE_ITEMS.map((item) => (
+                              <label
+                                key={item.key}
+                                className="flex items-center gap-2 p-2.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 cursor-pointer text-[11px]"
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={!canReview}
+                                  checked={Boolean(evidenceChecked[item.key])}
+                                  onChange={(e) =>
+                                    setEvidenceChecked((prev) => ({
+                                      ...prev,
+                                      [item.key]: e.target.checked,
+                                    }))
+                                  }
+                                />
+                                <span>{item.label}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label htmlFor="proctoring-internal-notes" className="font-semibold text-slate-700 dark:text-zinc-300 block">
+                            Internal Reviewer Notes{' '}
+                            <span className="font-normal text-amber-700 dark:text-amber-300">
+                              (Internal only — never shown to candidates)
+                            </span>
+                          </label>
+                          <textarea
+                            id="proctoring-internal-notes"
+                            rows={4}
+                            disabled={!canReview}
+                            value={reviewNotesDraft}
+                            onChange={(e) => setReviewNotesDraft(e.target.value)}
+                            placeholder="Document factual observations, gaps noted, follow-up context, or rationale..."
+                            className="w-full px-3 py-2 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-xs disabled:opacity-50"
+                          />
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={!canReview || submittingReview}
+                            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-bold text-xs transition"
+                          >
+                            {submittingReview ? 'Submitting...' : 'Submit Review'}
+                          </button>
+                        </div>
+                      </form>
+
+                      {/* Chronological Review History */}
+                      <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
+                        <h4 className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                          <Clock className="w-4 h-4 text-blue-500" />
+                          Review History ({reviewHistory.length})
+                        </h4>
+                        {reviewHistory.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                            No human proctoring reviews submitted yet.
+                          </p>
+                        ) : (
+                          <ol className="space-y-2">
+                            {reviewHistory.map((rev, idx) => (
+                              <li
+                                key={rev.id || `rev-${idx}`}
+                                className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 space-y-1.5 text-[11px]"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      {rev.reviewer_email || 'Reviewer'}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[10px] text-slate-600 dark:text-zinc-300">
+                                      {rev.reviewer_role || 'reviewer'}
+                                    </span>
+                                  </div>
+                                  <span className="text-slate-400">{fmtDate(rev.created_at)}</span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {rev.previous_status && (
+                                    <>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                          REVIEW_BADGE[rev.previous_status] || REVIEW_BADGE.pending_review
+                                        }`}
+                                      >
+                                        {REVIEW_LABEL[rev.previous_status] || humanizeToken(rev.previous_status)}
+                                      </span>
+                                      <span className="text-slate-400">→</span>
+                                    </>
+                                  )}
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                      REVIEW_BADGE[rev.review_status] || REVIEW_BADGE.pending_review
+                                    }`}
+                                  >
+                                    {REVIEW_LABEL[rev.review_status] || humanizeToken(rev.review_status)}
+                                  </span>
+                                </div>
+                                {rev.evidence_checked && typeof rev.evidence_checked === 'object' && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {Object.entries(rev.evidence_checked)
+                                      .filter(([, v]) => Boolean(v))
+                                      .map(([k]) => (
+                                        <span
+                                          key={k}
+                                          className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300 text-[10px]"
+                                        >
+                                          ✓ {humanizeToken(k)}
+                                        </span>
+                                      ))}
+                                  </div>
+                                )}
+                                {rev.internal_notes && (
+                                  <p className="text-slate-700 dark:text-zinc-300 whitespace-pre-wrap pt-1 border-t border-slate-100 dark:border-zinc-800">
+                                    {rev.internal_notes}
+                                  </p>
+                                )}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
