@@ -11,6 +11,21 @@ vi.mock('react-hot-toast', () => ({
 }));
 
 vi.mock('../../../lib/api', () => ({
+  API_HOST: 'http://127.0.0.1:8000',
+  adminSessionsAPI: {
+    getRounds: vi.fn().mockResolvedValue({ rounds: [] }),
+  },
+  adminInvitationsAPI: {
+    issue: vi.fn(),
+    resend: vi.fn(),
+    revoke: vi.fn(),
+  },
+  adminInterviewsAPI: {
+    list: vi.fn().mockResolvedValue({ items: [] }),
+  },
+  adminProctoringAPI: {
+    listSessions: vi.fn().mockResolvedValue({ items: [] }),
+  },
   adminPipelineAPI: {
     getMeta: vi.fn(),
     listCandidates: vi.fn(),
@@ -150,6 +165,9 @@ describe('AdminPipelineTab', () => {
     fireEvent.click(await screen.findByText('Priya Sharma'));
     expect(await screen.findByText(/Registered Seeker/)).toBeInTheDocument();
 
+    // Switch to Stage & History tab
+    fireEvent.click(screen.getByRole('button', { name: 'Stage & History' }));
+
     // Server rejection displays alert without optimistic stage mutation
     adminPipelineAPI.transitionStage.mockRejectedValueOnce(
       Object.assign(new Error('Candidate was modified concurrently.'), { status: 409 })
@@ -170,8 +188,7 @@ describe('AdminPipelineTab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Update Stage' }));
     await waitFor(() => expect(adminPipelineAPI.transitionStage).toHaveBeenCalledTimes(2));
 
-    // Switch to Stage History tab
-    fireEvent.click(screen.getByRole('button', { name: 'Stage History' }));
+    // Immutable stage history is visible right in Stage & History tab
     expect(await screen.findByText(/Candidate added to recruitment pipeline/)).toBeInTheDocument();
   });
 
@@ -198,6 +215,7 @@ describe('AdminPipelineTab', () => {
     expect(screen.queryByRole('button', { name: /Add Candidate/i })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText('Priya Sharma'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Stage & History' }));
     expect(await screen.findByText(/Read-only role/i)).toBeInTheDocument();
   });
 
@@ -243,7 +261,7 @@ describe('AdminPipelineTab', () => {
     fireEvent.click(await screen.findByText('Priya Sharma'));
     expect(await screen.findByText('resume.pdf')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'resume.pdf' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Assessments' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Assessments & Invites' }));
     expect(await screen.findByText(/Human Panel/)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Meeting Link/i })).not.toBeInTheDocument();
   });

@@ -75,12 +75,20 @@ export default function AddCandidateModal({
         },
         adminToken
       );
-      const warnCount = res?.warnings?.phone_soft_matches?.length || 0;
-      toast.success(
-        warnCount > 0
-          ? `Candidate added (${warnCount} phone soft-match warning${warnCount > 1 ? 's' : ''}).`
-          : 'Candidate added to recruitment pipeline.'
-      );
+      const phoneWarnCount = res?.warnings?.phone_soft_matches?.length || 0;
+      const crossSessionWarnCount = res?.warnings?.cross_session_email_matches?.length || 0;
+      const warnParts = [];
+      if (phoneWarnCount > 0) {
+        warnParts.push(`${phoneWarnCount} phone soft-match warning${phoneWarnCount > 1 ? 's' : ''}`);
+      }
+      if (crossSessionWarnCount > 0) {
+        warnParts.push(`${crossSessionWarnCount} cross-session email match${crossSessionWarnCount > 1 ? 'es' : ''}`);
+      }
+      if (warnParts.length > 0) {
+        toast(`Candidate added (${warnParts.join('; ')}).`, { icon: '⚠️', duration: 6000 });
+      } else {
+        toast.success('Candidate added to recruitment pipeline.');
+      }
       onCreated?.(res.candidate, res.warnings);
     } catch (err) {
       setFormError(err.message || 'Failed to add candidate.');

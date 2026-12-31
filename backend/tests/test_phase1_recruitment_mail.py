@@ -321,10 +321,16 @@ class Phase1DatabaseAndAPITests(unittest.TestCase):
         self.assertIn("&lt;b&gt;no raw html&lt;/b&gt;", data["html"])
 
     @patch("api.views.admin_mail_studio.redis_client")
-    @patch("api.services.recruitment_email_service.send_email")
+    @patch("api.services.recruitment_email_service.send_email_with_metadata")
     def test_send_test_email_isolated_and_token_redacted(self, mock_send, mock_redis):
         mock_redis.incr.return_value = 1
-        mock_send.return_value = True
+        mock_send.return_value = {
+            "ok": True,
+            "outcome": "sent",
+            "provider": "brevo",
+            "provider_request_id": "test-req-1",
+            "error": "",
+        }
 
         req = self._auth_request(
             "POST",
@@ -347,16 +353,29 @@ class Phase1DatabaseAndAPITests(unittest.TestCase):
         self.assertNotIn("topSecretToken999", log.rendered_html)
 
     @patch("api.views.admin_mail_studio.redis_client")
-    @patch("api.services.recruitment_email_service.send_email")
+    @patch("api.services.recruitment_email_service.send_email_with_metadata")
     def test_bulk_send_dedup_partial_failure_and_rate_limit(self, mock_send, mock_redis):
         mock_redis.incr.return_value = 1
-        mock_send.side_effect = [True, False, True]
+        mock_send.side_effect = [
+            {"ok": True, "outcome": "sent", "provider": "brevo", "provider_request_id": "r1", "error": ""},
+            {"ok": False, "outcome": "failed", "provider": "brevo", "provider_request_id": "", "error": "rejected"},
+            {"ok": True, "outcome": "sent", "provider": "brevo", "provider_request_id": "r3", "error": ""},
+        ]
+
+        # Phase 3L: missing confirmed=True must be rejected with 400
+        unconfirmed_req = self._auth_request(
+            "POST",
+            "/api/v1/admin/recruitment/mail/send",
+            {"template_slug": "aptitude", "recipients": ["one@example.com"]},
+        )
+        self.assertEqual(admin_mail_studio.recruitment_mail_send(unconfirmed_req).status_code, 400)
 
         req = self._auth_request(
             "POST",
             "/api/v1/admin/recruitment/mail/send",
             {
                 "template_slug": "aptitude",
+                "confirmed": True,
                 "recipients": [
                     "One <one@example.com>",
                     "one@example.com",
@@ -396,7 +415,7 @@ class Phase1DatabaseAndAPITests(unittest.TestCase):
         rl_req = self._auth_request(
             "POST",
             "/api/v1/admin/recruitment/mail/send",
-            {"recipients": ["x@example.com"]},
+            {"confirmed": True, "recipients": ["x@example.com"]},
         )
         self.assertEqual(admin_mail_studio.recruitment_mail_send(rl_req).status_code, 429)
 
@@ -407,7 +426,7 @@ class Phase1DatabaseAndAPITests(unittest.TestCase):
         req = self._auth_request(
             "POST",
             "/api/v1/admin/recruitment/mail/send",
-            {"recipients": ["a@example.com", "b@example.com", "c@example.com"]},
+            {"confirmed": True, "recipients": ["a@example.com", "b@example.com", "c@example.com"]},
         )
         self.assertEqual(admin_mail_studio.recruitment_mail_send(req).status_code, 400)
 

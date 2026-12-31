@@ -61,7 +61,20 @@ function roundIcon(type) {
   return <ClipboardCheck className="w-4 h-4 text-blue-500" />;
 }
 
-export default function AdminReviewsTab({ adminToken }) {
+function safeHttpUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export default function AdminReviewsTab({ adminToken, initialCandidateId = '' }) {
   const [items, setItems] = useState([]);
   const [bucketCounts, setBucketCounts] = useState({});
   const [sessions, setSessions] = useState([]);
@@ -71,8 +84,9 @@ export default function AdminReviewsTab({ adminToken }) {
   const [error, setError] = useState('');
   const [permissionDenied, setPermissionDenied] = useState(false);
 
-  const [bucket, setBucket] = useState('pending_evaluation');
+  const [bucket, setBucket] = useState(initialCandidateId ? '' : 'pending_evaluation');
   const [sessionId, setSessionId] = useState('');
+  const [candidateId, setCandidateId] = useState(initialCandidateId || '');
   const [roundType, setRoundType] = useState('');
   const [search, setSearch] = useState('');
 
@@ -81,7 +95,17 @@ export default function AdminReviewsTab({ adminToken }) {
   const [detail, setDetail] = useState(null);
   const [history, setHistory] = useState([]);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
+  const [actionSuccess, setActionSuccess] = useState('');
+
+  // Manual coding verification state
+  const [codingScoreInput, setCodingScoreInput] = useState('');
+  const [codingNoteInput, setCodingNoteInput] = useState('');
+  const [codingVerifyConfirmed, setCodingVerifyConfirmed] = useState(false);
+  const [codingVerifyBusy, setCodingVerifyBusy] = useState(false);
+  const [codingVerifyError, setCodingVerifyError] = useState('');
+  const [codingVerifySuccess, setCodingVerifySuccess] = useState('');
 
   // Action forms & explicit confirmation dialog
   const [evalNote, setEvalNote] = useState('');
@@ -95,13 +119,21 @@ export default function AdminReviewsTab({ adminToken }) {
   const [reconcileReason, setReconcileReason] = useState('');
   const [confirmAction, setConfirmAction] = useState(null); // 'evaluate' | 'approve' | 'reject' | 'email' | 'reconcile' | null
 
+  useEffect(() => {
+    const nextCandidateId = (initialCandidateId || '').trim();
+    if (nextCandidateId) {
+      setCandidateId(nextCandidateId);
+      setBucket('');
+    }
+  }, [initialCandidateId]);
+
   const loadQueue = useCallback(async () => {
     setLoading(true);
     setError('');
     setPermissionDenied(false);
     try {
       const data = await adminReviewsAPI.list(
-        { bucket, session_id: sessionId, round_type: roundType, q: search.trim() },
+        { bucket, session_id: sessionId, candidate_id: candidateId, round_type: roundType, q: search.trim() },
         adminToken
       );
       setItems(data.items || []);
@@ -118,7 +150,7 @@ export default function AdminReviewsTab({ adminToken }) {
     } finally {
       setLoading(false);
     }
-  }, [bucket, sessionId, roundType, search, adminToken]);
+  }, [bucket, sessionId, candidateId, roundType, search, adminToken]);
 
   useEffect(() => {
     loadQueue();
@@ -127,6 +159,13 @@ export default function AdminReviewsTab({ adminToken }) {
   const openDetail = async (attemptId) => {
     setSelectedId(attemptId);
     setDetailLoading(true);
+    setDetailError('');
+    setActionSuccess('');
+    setCodingVerifyError('');
+    setCodingVerifySuccess('');
+    setCodingScoreInput('');
+    setCodingNoteInput('');
+    setCodingVerifyConfirmed(false);
     setConfirmAction(null);
     try {
       const [det, hist] = await Promise.all([
@@ -145,7 +184,9 @@ export default function AdminReviewsTab({ adminToken }) {
       setReconcileRequestId(det.release?.email_provider_request_id || '');
       setReconcileReason('');
     } catch (err) {
-      toast.error(err.message || 'Failed to load review details');
+      const msg = err.message || 'Failed to load review details';
+      setDetailError(msg);
+      toast.error(msg);
       setSelectedId(null);
     } finally {
       setDetailLoading(false);
@@ -162,13 +203,66 @@ export default function AdminReviewsTab({ adminToken }) {
     loadQueue();
   };
 
+  const handleVerifyCoding = async (e) => {
+    e.preventDefault();
+    if (!detail) return;
+    setCodingVerifyError('');
+    setCodingVerifySuccess('');
+
+    const rawScore = codingScoreInput.trim();
+    const numericScore = rawScore === '' ? NaN : Number(rawScore);
+    if (!Number.isFinite(numericScore) || numericScore < 0 || numericScore > 100) {
+      setCodingVerifyError('Enter a valid verified score between 0 and 100.');
+      return;
+    }
+    const trimmedNote = codingNoteInput.trim();
+    if (!trimmedNote) {
+      setCodingVerifyError('A verification note is required for the audit log.');
+      return;
+    }
+    if (!codingVerifyConfirmed) {
+      setCodingVerifyError('Please confirm that you manually reviewed the coding submission.');
+      return;
+    }
+
+    setCodingVerifyBusy(true);
+    try {
+      await adminReviewsAPI.verifyCoding(
+        detail.attempt_id,
+        {
+          score: numericScore,
+          note: trimmedNote,
+          notes: trimmedNote,
+          confirmed: true,
+          session_id: detail.session_id,
+        },
+        adminToken
+      );
+      setCodingVerifySuccess(`Coding score verified at ${numericScore}%. Attempt can now be marked evaluated.`);
+      setCodingScoreInput('');
+      setCodingNoteInput('');
+      setCodingVerifyConfirmed(false);
+      toast.success('Coding submission manually verified.');
+      await refreshSelected(detail.attempt_id);
+    } catch (err) {
+      const msg = err.message || 'Failed to verify coding submission.';
+      setCodingVerifyError(msg);
+      toast.error(msg);
+    } finally {
+      setCodingVerifyBusy(false);
+    }
+  };
+
   const executeConfirmedAction = async () => {
     if (!detail || !confirmAction) return;
     setActionBusy(true);
+    setDetailError('');
+    setActionSuccess('');
     try {
+      let successMsg = '';
       if (confirmAction === 'evaluate') {
         await adminReviewsAPI.markEvaluated(detail.attempt_id, { note: evalNote.trim(), session_id: detail.session_id }, adminToken);
-        toast.success('Attempt marked evaluated (still unreleased).');
+        successMsg = 'Attempt marked evaluated (still unreleased).';
       } else if (confirmAction === 'approve') {
         await adminReviewsAPI.approveRelease(
           detail.attempt_id,
@@ -182,14 +276,14 @@ export default function AdminReviewsTab({ adminToken }) {
           },
           adminToken
         );
-        toast.success('Result approved & released (no email sent automatically).');
+        successMsg = 'Result approved & released (no email sent automatically).';
       } else if (confirmAction === 'reject') {
         await adminReviewsAPI.rejectRelease(
           detail.attempt_id,
           { reason: rejectReason.trim(), session_id: detail.session_id },
           adminToken
         );
-        toast.success('Release rejected; result remains hidden from candidate.');
+        successMsg = 'Release rejected; result remains hidden from candidate.';
       } else if (confirmAction === 'email') {
         await adminReviewsAPI.sendEmail(
           detail.attempt_id,
@@ -200,7 +294,7 @@ export default function AdminReviewsTab({ adminToken }) {
           },
           adminToken
         );
-        toast.success('Approved result email sent.');
+        successMsg = 'Approved result email sent.';
       } else if (confirmAction === 'reconcile') {
         await adminReviewsAPI.reconcileEmail(
           detail.attempt_id,
@@ -212,19 +306,24 @@ export default function AdminReviewsTab({ adminToken }) {
           },
           adminToken
         );
-        toast.success(
+        successMsg =
           reconcileResolution === 'mark_sent'
             ? 'Email delivery reconciled as sent.'
-            : 'Email delivery reconciled as not sent; retry is now unlocked.'
-        );
+            : 'Email delivery reconciled as not sent; retry is now unlocked.';
         setReconcileReason('');
         setReconcileRequestId('');
         setReconcileResolution('mark_sent');
       }
+      if (successMsg) {
+        setActionSuccess(successMsg);
+        toast.success(successMsg);
+      }
       setConfirmAction(null);
       await refreshSelected(detail.attempt_id);
     } catch (err) {
-      toast.error(err.message || 'Action failed');
+      const msg = err.message || 'Action failed';
+      setDetailError(msg);
+      toast.error(msg);
       setConfirmAction(null);
       try {
         await refreshSelected(detail.attempt_id);
@@ -320,6 +419,23 @@ export default function AdminReviewsTab({ adminToken }) {
           );
         })}
       </div>
+
+      {/* Active Candidate Filter Pill */}
+      {candidateId && (
+        <div className="flex items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800">
+            Filtered by candidate: <span className="font-mono text-[11px]">{candidateId}</span>
+            <button
+              type="button"
+              onClick={() => setCandidateId('')}
+              className="ml-1 rounded-full hover:bg-blue-100 dark:hover:bg-blue-900/60 p-0.5 transition"
+              aria-label="Clear candidate filter"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </span>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -485,6 +601,16 @@ export default function AdminReviewsTab({ adminToken }) {
               <div className="flex-1 flex items-center justify-center text-xs text-slate-500">Loading details...</div>
             ) : (
               <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
+                {detailError && (
+                  <div className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300">
+                    {detailError}
+                  </div>
+                )}
+                {actionSuccess && (
+                  <div className="p-3 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300">
+                    {actionSuccess}
+                  </div>
+                )}
                 {/* Status summary */}
                 <div className="flex flex-wrap items-center gap-2">
                   <span
@@ -523,7 +649,7 @@ export default function AdminReviewsTab({ adminToken }) {
                 )}
 
                 {detail.coding && (
-                  <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 space-y-2">
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 space-y-3">
                     <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                       <Code2 className="w-4 h-4 text-indigo-500" /> Coding Verification Status
                     </div>
@@ -538,6 +664,125 @@ export default function AdminReviewsTab({ adminToken }) {
                     <p className="text-slate-500 dark:text-zinc-400">
                       Submissions: {detail.coding.submission_count} · Client-reported passed: {detail.coding.client_reported_passed_count} (untrusted)
                     </p>
+
+                    {codingVerifySuccess && (
+                      <div className="p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px]">
+                        {codingVerifySuccess}
+                      </div>
+                    )}
+
+                    {/* Manual Coding Verification Panel */}
+                    {(!detail.coding.verified || detail.coding.verification_status === 'pending_verification') &&
+                      permissions.can_evaluate && (
+                        <div className="pt-3 border-t border-slate-200 dark:border-zinc-700 space-y-2.5">
+                          <div className="font-semibold text-slate-900 dark:text-white text-[11px]">
+                            Manual Coding Verification (Human Review)
+                          </div>
+                          {detail.release_state === 'pending_release' ||
+                          detail.release_state === 'released' ||
+                          detail.release_state === 'release_failed' ? (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                              Manual coding verification is locked because this result is already pending release or released.
+                            </p>
+                          ) : detail.coding.submission_count === 0 ? (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                              No coding submissions were recorded for this attempt, so manual verification is unavailable.
+                            </p>
+                          ) : (
+                            <form onSubmit={handleVerifyCoding} className="space-y-2.5">
+                              {codingVerifyError && (
+                                <div className="p-2.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px]">
+                                  {codingVerifyError}
+                                </div>
+                              )}
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <div>
+                                  <label className="block text-[10px] font-semibold text-slate-500 dark:text-zinc-400 mb-1">
+                                    Verified Score (0–100)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max="100"
+                                    step="0.5"
+                                    value={codingScoreInput}
+                                    onChange={(e) => setCodingScoreInput(e.target.value)}
+                                    placeholder="e.g. 75"
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-xs"
+                                    required
+                                  />
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[10px] font-semibold text-slate-500 dark:text-zinc-400 mb-1">
+                                    Verification Note (required for audit log)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={codingNoteInput}
+                                    onChange={(e) => setCodingNoteInput(e.target.value)}
+                                    placeholder="Summarize manual code review and test verification..."
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-xs"
+                                    required
+                                  />
+                                </div>
+                              </div>
+                              <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-zinc-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={codingVerifyConfirmed}
+                                  onChange={(e) => setCodingVerifyConfirmed(e.target.checked)}
+                                  className="mt-0.5"
+                                />
+                                <span>
+                                  I have manually reviewed the coding submission and confirm this verified score (does not auto-release or email).
+                                </span>
+                              </label>
+                              <button
+                                type="submit"
+                                disabled={codingVerifyBusy || !codingVerifyConfirmed || codingScoreInput.trim() === '' || !codingNoteInput.trim()}
+                                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold text-xs transition"
+                              >
+                                {codingVerifyBusy ? 'Verifying...' : 'Confirm Verified Score'}
+                              </button>
+                            </form>
+                          )}
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                {detail.human_interview && (
+                  <div className="p-4 rounded-xl border border-cyan-200 dark:border-cyan-900/60 bg-cyan-50/40 dark:bg-cyan-950/20 space-y-2">
+                    <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-cyan-500" /> Human Interview Evidence (Internal)
+                    </div>
+                    <p>
+                      Score:{' '}
+                      <strong>
+                        {detail.human_interview.score !== null && detail.human_interview.score !== undefined
+                          ? `${detail.human_interview.score}%`
+                          : 'Not scored'}
+                      </strong>
+                    </p>
+                    <p>
+                      Scheduled At: <strong>{fmtDate(detail.human_interview.scheduled_at)}</strong>
+                    </p>
+                    <p className="whitespace-pre-wrap text-slate-700 dark:text-zinc-300">
+                      {detail.human_interview.notes || 'No interview notes recorded.'}
+                    </p>
+                    {safeHttpUrl(detail.human_interview.meeting_url) && (
+                      <p>
+                        Meeting Link:{' '}
+                        <a
+                          href={safeHttpUrl(detail.human_interview.meeting_url)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-cyan-700 dark:text-cyan-300 underline break-all"
+                        >
+                          {safeHttpUrl(detail.human_interview.meeting_url)}
+                        </a>
+                      </p>
+                    )}
                   </div>
                 )}
 

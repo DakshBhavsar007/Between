@@ -57,6 +57,34 @@ OUTCOME_STAGES: List[str] = [
 
 ALL_STAGES: List[str] = CORE_STAGES + OUTCOME_STAGES
 
+FINAL_DECISION_STAGES = frozenset({
+    CandidateStage.FINAL_SELECTION.value,
+    CandidateStage.OFFER.value,
+    CandidateStage.HIRED.value,
+    CandidateStage.REJECTED.value,
+})
+
+VALID_DECISION_STAGES = frozenset({
+    CandidateStage.FINAL_SELECTION.value,
+    CandidateStage.OFFER.value,
+    CandidateStage.HIRED.value,
+    CandidateStage.REJECTED.value,
+    CandidateStage.ON_HOLD.value,
+})
+
+JOB_APPLICATION_STATUS_FOR_STAGE: Dict[str, str] = {
+    CandidateStage.APPLIED.value: "applied",
+    CandidateStage.APTITUDE.value: "shortlisted",
+    CandidateStage.CODING.value: "shortlisted",
+    CandidateStage.AI_INTERVIEW.value: "shortlisted",
+    CandidateStage.HUMAN_INTERVIEW.value: "shortlisted",
+    CandidateStage.FINAL_SELECTION.value: "shortlisted",
+    CandidateStage.OFFER.value: "shortlisted",
+    CandidateStage.ON_HOLD.value: "shortlisted",
+    CandidateStage.HIRED.value: "hired",
+    CandidateStage.REJECTED.value: "rejected",
+}
+
 STAGE_LABELS: Dict[str, str] = {choice[0]: choice[1] for choice in CandidateStage.choices}
 
 STAGE_TO_EMAIL_TEMPLATE: Dict[str, str] = {
@@ -389,10 +417,29 @@ def _safe_resume_reference(candidate: Candidate) -> Optional[dict]:
     if raw.startswith("http://") or raw.startswith("https://"):
         return {"filename": os.path.basename(raw) or "resume", "url": raw, "available": True}
     filename = os.path.basename(raw.replace("\\", "/")) or "resume"
-    return {"filename": filename, "url": None, "available": True}
+    signed_url = None
+    try:
+        from api.services.private_documents import build_signed_document_url, resolve_contained_path
+        upload_root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "uploads")
+        resolved = resolve_contained_path(upload_root, raw)
+        if resolved is None:
+            resolved = raw if os.path.isabs(raw) and os.path.isfile(raw) else None
+        if resolved is not None and os.path.isfile(resolved):
+            signed_url = build_signed_document_url("candidate_resume", str(candidate.id))
+    except Exception:
+        signed_url = None
+    return {"filename": filename, "url": signed_url, "available": bool(signed_url)}
 
 
 def _summarize_assessments(attempts: List[ApplicantRoundAttempt]) -> dict:
+    from api.services.assessment_invitation_service import get_invitation_status
+    from api.services.assessment_result_release_service import (
+        _is_coding_verified,
+        compute_release_state,
+        get_release_meta,
+        is_attempt_released_to_candidate,
+    )
+
     groups = {
         "aptitude": [],
         "coding": [],
@@ -406,6 +453,7 @@ def _summarize_assessments(attempts: List[ApplicantRoundAttempt]) -> dict:
         "human_interview": "human_interview",
     }
     # Intentionally excludes ProctoringRecording coordinates & raw access_token / token_hash.
+    now = timezone.now()
     for att in sorted(attempts, key=lambda a: (a.round.round_number if a.round else 99, str(a.id))):
         rt = att.round.round_type if att.round else ""
         bucket = type_map.get(rt, "aptitude")
@@ -419,10 +467,14 @@ def _summarize_assessments(attempts: List[ApplicantRoundAttempt]) -> dict:
         elif rt == "human_interview":
             score = att.human_interview_score if att.human_interview_score is not None else att.overall_score
 
-        invitation_status = "revoked" if att.token_revoked_at else (
-            "expired" if att.token_expires_at and att.token_expires_at <= timezone.now() and att.status == "pending"
-            else ("completed" if att.status in ("completed", "submitted", "evaluated") else "invited")
-        )
+        invitation_status = get_invitation_status(att, now=now)
+        release_meta = get_release_meta(att)
+        release_state = compute_release_state(att)
+        result_released = is_attempt_released_to_candidate(att)
+        released_at = release_meta.get("approved_at") if result_released else None
+
+        coding_verified = bool(_is_coding_verified(att)) if rt == "coding" else None
+
         groups[bucket].append({
             "attempt_id": str(att.id),
             "round_id": str(att.round_id),
@@ -431,6 +483,10 @@ def _summarize_assessments(attempts: List[ApplicantRoundAttempt]) -> dict:
             "round_type": rt,
             "status": att.status,
             "invitation_status": invitation_status,
+            "result_released": result_released,
+            "release_state": release_state,
+            "released_at": released_at,
+            "coding_verified": coding_verified,
             "token_prefix": att.token_prefix or "",
             "token_expires_at": att.token_expires_at.isoformat() if att.token_expires_at else None,
             "started_at": att.started_at.isoformat() if att.started_at else None,
@@ -577,6 +633,76 @@ def serialize_candidate_detail(c: Candidate, include_internal_notes: bool = True
         exclude_candidate_id=str(c.id),
     )
 
+    decisions = [
+        serialize_stage_event(e)
+        for e in events
+        if (isinstance(e.metadata, dict) and e.metadata.get("is_final_decision") is True)
+        or e.to_stage in FINAL_DECISION_STAGES
+    ]
+
+    interviews_data = []
+    try:
+        from api.models import Interview
+        interviews_qs = (
+            Interview.objects.filter(candidate=c)
+            .select_related("session_round", "interviewer")
+            .prefetch_related("feedback_entries")
+            .order_by("-scheduled_at")[:50]
+        )
+        for intv in interviews_qs:
+            feedback_list = (
+                [
+                    {
+                        "id": str(fb.id),
+                        "author_email": fb.author_email,
+                        "author_name": fb.author_name or fb.author_email,
+                        "author_role": fb.author_role,
+                        "score": fb.score,
+                        "recommendation": fb.recommendation,
+                        "strengths": fb.strengths or "",
+                        "concerns": fb.concerns or "",
+                        "notes": fb.notes or "",
+                        "is_internal": bool(fb.is_internal),
+                        "created_at": fb.created_at.isoformat() if fb.created_at else None,
+                        "updated_at": fb.updated_at.isoformat() if fb.updated_at else None,
+                    }
+                    for fb in intv.feedback_entries.all()
+                ]
+                if include_internal_notes
+                else []
+            )
+            interviews_data.append({
+                "id": str(intv.id),
+                "candidate_id": str(intv.candidate_id),
+                "session_id": str(intv.session_id),
+                "session_round_id": str(intv.session_round_id) if intv.session_round_id else None,
+                "round_label": intv.round_label,
+                "scheduled_at": intv.scheduled_at.isoformat() if intv.scheduled_at else None,
+                "duration_minutes": intv.duration_minutes,
+                "timezone_name": intv.timezone_name,
+                "mode": intv.mode,
+                "meeting_url": (
+                    intv.meeting_url
+                    if intv.meeting_url and str(intv.meeting_url).startswith("https://")
+                    else ""
+                ),
+                "location": intv.location or "",
+                "instructions": intv.instructions or "",
+                "interviewer_id": str(intv.interviewer_id) if intv.interviewer_id else None,
+                "interviewer_email": intv.interviewer_email or "",
+                "interviewer_name": intv.interviewer_name or "",
+                "status": intv.status,
+                "cancel_reason": intv.cancel_reason or "",
+                "rescheduled_from_id": str(intv.rescheduled_from_id) if intv.rescheduled_from_id else None,
+                "scheduled_by": intv.scheduled_by or "",
+                "version": intv.version,
+                "feedback_entries": feedback_list,
+                "created_at": intv.created_at.isoformat() if intv.created_at else None,
+                "updated_at": intv.updated_at.isoformat() if intv.updated_at else None,
+            })
+    except Exception:
+        interviews_data = []
+
     card.update({
         "session_work_location": c.session.work_location if c.session else "",
         "session_stipend_display": c.session.stipend_display if c.session else "",
@@ -584,10 +710,13 @@ def serialize_candidate_detail(c: Candidate, include_internal_notes: bool = True
         "application": app_info,
         "accommodations": c.accommodations or {},
         "recommendation": c.recommendation or "",
+        "match_details": c.match_details if isinstance(c.match_details, dict) else {},
         "normalized_skills": c.normalized_skills or [],
         "recommended_email_template": STAGE_TO_EMAIL_TEMPLATE.get(c.pipeline_stage, "custom"),
         "allowed_next_stages": sorted(ALLOWED_TRANSITIONS.get(c.pipeline_stage, set())),
         "stage_history": [serialize_stage_event(e) for e in events],
+        "decisions": decisions,
+        "interviews": interviews_data,
         "assessments": _summarize_assessments(attempts),
         "email_history": email_history,
         "notes": [serialize_candidate_note(n) for n in notes] if include_internal_notes else [],
@@ -898,6 +1027,7 @@ def transition_candidate_stage(
     idempotency_key: Optional[str] = None,
     session_id: Optional[str] = None,
     ip_address: str = "",
+    metadata: Optional[dict] = None,
 ) -> Tuple[Candidate, CandidateStageEvent, bool]:
     """
     Centralized, transactional, concurrency-safe stage transition.
@@ -951,6 +1081,13 @@ def transition_candidate_stage(
             candidate = qs.first()
             if not candidate:
                 raise PipelineError("Candidate not found.", 404, "candidate_not_found")
+
+            # Re-check idempotency AFTER acquiring row lock so concurrent retries with the
+            # same key & expected_version replay cleanly instead of failing with version_conflict.
+            if clean_idem:
+                replayed = _replay_existing(clean_idem)
+                if replayed is not None:
+                    return replayed
 
             if expected_version is not None:
                 try:
@@ -1013,6 +1150,28 @@ def transition_candidate_stage(
             candidate.version = new_version
             candidate.save(update_fields=["pipeline_stage", "status", "version", "updated_at"])
 
+            target_app_status = JOB_APPLICATION_STATUS_FOR_STAGE.get(target_stage)
+            if target_app_status:
+                for app in JobApplication.objects.select_for_update().filter(candidate=candidate):
+                    # Never silently overwrite withdrawn applications (or hired without override).
+                    if app.status == "withdrawn":
+                        continue
+                    if app.status == "hired" and target_app_status != "hired" and not manual_override:
+                        continue
+                    if app.status != target_app_status:
+                        app.status = target_app_status
+                        app.save(update_fields=["status", "updated_at"])
+
+            event_metadata = {}
+            if isinstance(metadata, dict):
+                event_metadata.update(metadata)
+            event_metadata.update({
+                "manual_override": bool(manual_override and not is_standard),
+                "previous_version": prev_version,
+                "new_version": new_version,
+                "session_id": str(candidate.session_id),
+            })
+
             event = CandidateStageEvent.objects.create(
                 candidate=candidate,
                 from_stage=from_stage,
@@ -1022,12 +1181,7 @@ def transition_candidate_stage(
                 reason=clean_reason or f"Moved to {STAGE_LABELS.get(target_stage, target_stage)}",
                 notes=clean_notes,
                 idempotency_key=clean_idem,
-                metadata={
-                    "manual_override": bool(manual_override and not is_standard),
-                    "previous_version": prev_version,
-                    "new_version": new_version,
-                    "session_id": str(candidate.session_id),
-                },
+                metadata=event_metadata,
             )
     except IntegrityError:
         if clean_idem:
@@ -1063,6 +1217,66 @@ def transition_candidate_stage(
         ip_address,
     )
     return candidate, event, False
+
+
+def record_hiring_decision(
+    candidate_id: str,
+    *,
+    decision_stage: str,
+    reason: str,
+    notes: str = "",
+    expected_version: Optional[int] = None,
+    idempotency_key: Optional[str] = None,
+    manual_override: bool = False,
+    offer_details: Optional[dict] = None,
+    session_id: Optional[str] = None,
+    actor_email: str,
+    actor_role: str,
+    ip_address: str = "",
+) -> Tuple[Candidate, CandidateStageEvent, bool]:
+    """
+    Record an explicit final hiring decision by delegating strictly to
+    transition_candidate_stage (preserves locking, idempotency, immutable events,
+    audit log, and super_admin RBAC for leaving 'hired').
+    """
+    stage = str(decision_stage or "").strip().lower()
+    if stage not in VALID_DECISION_STAGES:
+        allowed = ", ".join(sorted(VALID_DECISION_STAGES))
+        raise PipelineError(
+            f"Invalid decision_stage '{stage}'. Must be one of: {allowed}.",
+            400,
+            "invalid_decision_stage",
+        )
+
+    clean_reason = str(reason or "").strip()
+    if len(clean_reason) < 5:
+        raise PipelineError(
+            "A clear decision reason (at least 5 characters) is required.",
+            400,
+            "decision_reason_required",
+        )
+
+    if offer_details is not None and not isinstance(offer_details, dict):
+        raise PipelineError("offer_details must be a JSON object.", 400, "invalid_offer_details")
+
+    decision_meta: dict = {"is_final_decision": True}
+    if offer_details:
+        decision_meta["offer_details"] = offer_details
+
+    return transition_candidate_stage(
+        candidate_id=candidate_id,
+        to_stage=stage,
+        actor_email=actor_email,
+        actor_role=actor_role,
+        reason=clean_reason,
+        notes=notes,
+        manual_override=manual_override,
+        expected_version=expected_version,
+        idempotency_key=idempotency_key,
+        session_id=session_id,
+        ip_address=ip_address,
+        metadata=decision_meta,
+    )
 
 
 def assign_candidate_recruiter(
@@ -1236,6 +1450,10 @@ def merge_candidates(
         moved_consents = ProctoringConsent.objects.filter(candidate=source).update(candidate=target)
         moved_dsars = DataDeletionRequest.objects.filter(candidate=source).update(candidate=target)
         moved_apps = JobApplication.objects.filter(candidate=source).update(candidate=target)
+        from api.models import Interview
+        moved_interviews = Interview.objects.filter(candidate=source).update(
+            candidate=target, session=target.session
+        )
 
         source_had_accommodations = bool(source.accommodations)
 
@@ -1288,6 +1506,7 @@ def merge_candidates(
         "moved_consents": moved_consents,
         "moved_deletion_requests": moved_dsars,
         "moved_applications": moved_apps,
+        "moved_interviews": moved_interviews,
         "source_had_accommodations": source_had_accommodations,
     }
     _write_audit(

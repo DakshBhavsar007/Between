@@ -42,6 +42,7 @@ from api.services.candidate_pipeline_service import (
     merge_candidates,
     normalize_email,
     normalize_phone,
+    record_hiring_decision,
     serialize_candidate_card,
     serialize_candidate_detail,
     serialize_candidate_note,
@@ -160,6 +161,12 @@ def pipeline_meta(request):
     ):
         assignable.insert(0, {"id": None, "email": bootstrap_admin, "full_name": bootstrap_admin, "role": role})
 
+    from api.models import Company
+    companies = [
+        {"id": str(c.id), "name": c.name, "email": c.email}
+        for c in Company.objects.all().order_by("name")[:200]
+    ]
+
     return JsonResponse(
         success_response({
             "admin_email": email,
@@ -176,6 +183,7 @@ def pipeline_meta(request):
             "outcome_stages": [{"id": s, "label": STAGE_LABELS[s], "email_template": STAGE_TO_EMAIL_TEMPLATE[s]} for s in OUTCOME_STAGES],
             "allowed_transitions": {k: sorted(v) for k, v in ALLOWED_TRANSITIONS.items()},
             "sessions": sessions,
+            "companies": companies,
             "assignable_recruiters": assignable,
         })
     )
@@ -457,6 +465,45 @@ def pipeline_candidate_transition(request, cand_id):
             expected_version=data.get("expected_version"),
             idempotency_key=data.get("idempotency_key"),
             session_id=str(data.get("session_id") or "").strip() or None,
+            ip_address=_client_ip(request),
+        )
+        hydrated = base_candidate_queryset().prefetch_related(
+            "round_attempts__round",
+            "stage_events",
+            "pipeline_notes",
+            "seeker_application",
+        ).get(id=candidate.id)
+        return JsonResponse(
+            success_response({
+                "candidate": serialize_candidate_detail(hydrated),
+                "event": serialize_stage_event(event),
+                "idempotent_replay": replayed,
+            })
+        )
+    except PipelineError as exc:
+        return _pipeline_error_response(exc)
+
+
+@csrf_exempt
+@require_admin_role("super_admin", "hiring_manager")
+def pipeline_candidate_decision(request, cand_id):
+    """POST /api/v1/admin/recruitment/pipeline/candidates/<cand_id>/decision"""
+    if request.method != "POST":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+    try:
+        data = _parse_json(request)
+        candidate, event, replayed = record_hiring_decision(
+            cand_id,
+            decision_stage=data.get("decision_stage") or data.get("to_stage") or "",
+            reason=data.get("reason", ""),
+            notes=data.get("notes", ""),
+            expected_version=data.get("expected_version"),
+            idempotency_key=data.get("idempotency_key"),
+            manual_override=bool(data.get("manual_override", False)),
+            offer_details=data.get("offer_details"),
+            session_id=str(data.get("session_id") or "").strip() or None,
+            actor_email=getattr(request, "admin_email", "admin@between.com"),
+            actor_role=getattr(request, "admin_role", "hiring_manager"),
             ip_address=_client_ip(request),
         )
         hydrated = base_candidate_queryset().prefetch_related(

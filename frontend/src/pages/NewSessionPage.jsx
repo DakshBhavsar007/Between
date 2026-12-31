@@ -424,12 +424,17 @@ export default function NewSessionPage() {
           name: formData.name || "Draft Session",
           job_title: formData.job_title || "Draft",
           job_description: jdText,
-          rounds: formData.rounds
+          rounds: formData.rounds,
+          employment_type: formData.employment_type,
+          workplace_type: formData.workplace_type,
+          status: "draft"
         });
         currentSessionId = session.id;
       } else {
         await sessionsAPI.update(currentSessionId, {
-          job_description: jdText
+          job_description: jdText,
+          employment_type: formData.employment_type,
+          workplace_type: formData.workplace_type
         });
       }
       
@@ -555,28 +560,37 @@ export default function NewSessionPage() {
     return () => clearTimeout(timer);
   }, [formData.job_description, lastAnalyzedJD]);
 
-  const handleCreate = async () => {
-    // Validate that all rounds have a name
-    for (let i = 0; i < formData.rounds.length; i++) {
-      const r = formData.rounds[i];
-      if (!r.name.trim()) {
-        toast.error(`Please provide a name for Round ${i + 1}`);
-        return;
-      }
-    }
+  const handleCreate = async (targetStatus = "active") => {
+    const isDraft = targetStatus === "draft";
 
-    // Validate result declaration dates are compulsory and not in the past
-    const now = new Date();
-    for (let i = 0; i < formData.rounds.length; i++) {
-      const r = formData.rounds[i];
-      if (!r.result_announcement_date) {
-        toast.error(`Result declaration time is compulsory for Round ${i + 1} ("${r.name || `Round ${i + 1}`}")`);
+    if (isDraft) {
+      if (!formData.name?.trim() || !formData.job_title?.trim() || !formData.job_description?.trim()) {
+        toast.error("Please fill required fields (Name, Title, Description) to save a draft");
         return;
       }
-      const declaredDate = new Date(r.result_announcement_date);
-      if (declaredDate < now) {
-        toast.error(`Result declaration time for Round ${i + 1} ("${r.name || `Round ${i + 1}`}") cannot be in the past`);
-        return;
+    } else {
+      // Validate that all rounds have a name
+      for (let i = 0; i < formData.rounds.length; i++) {
+        const r = formData.rounds[i];
+        if (!r.name.trim()) {
+          toast.error(`Please provide a name for Round ${i + 1}`);
+          return;
+        }
+      }
+
+      // Validate result declaration dates are compulsory and not in the past
+      const now = new Date();
+      for (let i = 0; i < formData.rounds.length; i++) {
+        const r = formData.rounds[i];
+        if (!r.result_announcement_date) {
+          toast.error(`Result declaration time is compulsory for Round ${i + 1} ("${r.name || `Round ${i + 1}`}")`);
+          return;
+        }
+        const declaredDate = new Date(r.result_announcement_date);
+        if (declaredDate < now) {
+          toast.error(`Result declaration time for Round ${i + 1} ("${r.name || `Round ${i + 1}`}") cannot be in the past`);
+          return;
+        }
       }
     }
 
@@ -592,6 +606,9 @@ export default function NewSessionPage() {
         job_title: formData.job_title,
         job_description: formData.job_description,
         rounds: formData.rounds,
+        status: targetStatus,
+        employment_type: formData.employment_type,
+        workplace_type: formData.workplace_type,
         min_salary: finalMinSal,
         max_salary: finalMaxSal,
         salary_currency: formData.salary_currency
@@ -619,7 +636,8 @@ export default function NewSessionPage() {
       });
 
       // Save assessment rounds config dynamically from formData.rounds
-      const assessmentRounds = formData.rounds.map((round) => {
+      const shouldSaveRounds = !isDraft || (formData.rounds.length > 0 && formData.rounds.every(r => (r.name || "").trim()));
+      const assessmentRounds = shouldSaveRounds ? formData.rounds.map((round) => {
         let type = round.round_type;
         const nameLower = (round.name || "").toLowerCase();
         if (!type) {
@@ -660,13 +678,13 @@ export default function NewSessionPage() {
         }
         
         return rPayload;
-      });
+      }) : [];
 
       if (assessmentRounds.length > 0) {
         await roundsAPI.createSessionRounds(currentSessionId, assessmentRounds);
       }
       
-      toast.success("Session created! Upload resumes to start.");
+      toast.success(isDraft ? "Session saved as draft!" : "Session created! Upload resumes to start.");
       navigate(`/dashboard/sessions/${currentSessionId}`);
     } catch (err) {
       toast.error(err.message || "Failed to create session");
@@ -905,7 +923,16 @@ export default function NewSessionPage() {
               )}
             </div>
 
-            <div className="flex justify-end mt-8">
+            <div className="flex justify-between items-center mt-8 gap-3">
+              <button
+                type="button"
+                onClick={() => handleCreate("draft")}
+                disabled={creating}
+                className="px-4 py-2.5 border-[1.5px] border-gray-200 hover:bg-gray-50 text-charcoal rounded-lg text-sm font-semibold transition-colors flex items-center gap-2 disabled:opacity-60"
+              >
+                {creating ? <Loader2 className="animate-spin" size={16} /> : <Save size={16} />}
+                Save as Draft
+              </button>
               <button
                 onClick={() => {
                   if(!formData.name || !formData.job_title || !formData.job_description) {
@@ -970,8 +997,8 @@ export default function NewSessionPage() {
               </div>
 
               <div className="pt-4 border-t border-gray-100">
-                <label className="block text-sm font-bold text-charcoal mb-1">Auto-reject below:</label>
-                <p className="text-xs text-gray-500 mb-4">Candidates scoring below this will be automatically rejected after parsing.</p>
+                <label className="block text-sm font-bold text-charcoal mb-1">Advisory threshold (manual review):</label>
+                <p className="text-xs text-gray-500 mb-4">Used to flag candidates for manual review. Candidates are never automatically rejected based on score.</p>
                 <div className="flex items-center gap-6">
                   <input
                     type="range" min="0" max="100" step="5"
@@ -1344,7 +1371,7 @@ export default function NewSessionPage() {
                   )}
 
                   <button
-                    onClick={handleCreate}
+                    onClick={() => handleCreate("active")}
                     disabled={!allDatesProvided || creating}
                     className={`w-full h-12 rounded-lg font-semibold transition-all flex items-center justify-center text-lg shadow-sm ${
                       !allDatesProvided || creating
@@ -1353,6 +1380,15 @@ export default function NewSessionPage() {
                     }`}
                   >
                     {creating ? <><Loader2 className="animate-spin mr-2" size={20} /> Creating session...</> : <><Save size={20} className="mr-2" /> Create Session</>}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleCreate("draft")}
+                    disabled={creating}
+                    className="w-full h-11 rounded-lg font-semibold transition-all flex items-center justify-center text-sm border-[1.5px] border-gray-300 bg-white hover:bg-gray-50 text-charcoal disabled:opacity-60"
+                  >
+                    {creating ? <><Loader2 className="animate-spin mr-2" size={16} /> Saving draft...</> : <><Save size={16} className="mr-2" /> Save as Draft</>}
                   </button>
                   
                   <button 

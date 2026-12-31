@@ -8,10 +8,10 @@ export const useAdminAuthStore = create((set) => ({
     if (data) {
       const token = data.jwt_token || "";
       const user = {
-        id: "admin",
-        email: data.email,
+        id: data.id || data.admin_user_id || data.company_id || "admin",
+        email: data.email || "",
         name: data.name || "Between Admin",
-        role: "admin"
+        role: data.role || "super_admin",
       };
       localStorage.setItem("admin_jwt", token);
       localStorage.setItem("admin_user", JSON.stringify(user));

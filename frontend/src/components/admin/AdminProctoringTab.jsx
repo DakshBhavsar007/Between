@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'react-hot-toast';
 import {
   Video,
@@ -23,6 +23,8 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { API_HOST, adminProctoringAPI } from '../../lib/api';
+
+const DEFAULT_PAGE_SIZE = 25;
 
 const REVIEW_STATUS_OPTIONS = [
   { value: 'pending_review', label: 'Pending Review' },
@@ -177,14 +179,24 @@ function getChunkRawUrl(chunk) {
   return chunk.playback_url || chunk.signed_url || chunk.url || '';
 }
 
+function fmtCoord(val) {
+  if (val === null || val === undefined || val === '') return '—';
+  const n = Number(val);
+  if (!Number.isFinite(n)) return '—';
+  return n.toFixed(3);
+}
+
 function buildSafeOsmUrl(lat, lng) {
+  if (lat === null || lat === undefined || lat === '' || lng === null || lng === undefined || lng === '') {
+    return '';
+  }
   const la = Number(lat);
   const ln = Number(lng);
   if (!Number.isFinite(la) || !Number.isFinite(ln) || la < -90 || la > 90 || ln < -180 || ln > 180) {
     return '';
   }
-  const fLat = la.toFixed(6);
-  const fLng = ln.toFixed(6);
+  const fLat = la.toFixed(3);
+  const fLng = ln.toFixed(3);
   return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(fLat)}&mlon=${encodeURIComponent(fLng)}#map=15/${encodeURIComponent(fLat)}/${encodeURIComponent(fLng)}`;
 }
 
@@ -259,6 +271,105 @@ function StorageBanner({ storageStatus, compact = false }) {
             'Object storage is either unconfigured or not yet live-verified in this environment. Session metadata, timelines, and location logs remain viewable, while video/audio playback may be unavailable.'}
           {storageStatus?.backend ? ` (backend: ${storageStatus.backend})` : ''}
         </p>
+      </div>
+    </div>
+  );
+}
+
+function ConsentStatusPill({ label, granted }) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold ${
+        granted
+          ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+          : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700'
+      }`}
+    >
+      {granted ? <CheckCircle2 className="w-3 h-3" /> : <X className="w-3 h-3" />}
+      {label}: {granted ? 'Granted' : 'Not granted'}
+    </span>
+  );
+}
+
+function ConsentSnapshotCard({ consentSnapshot }) {
+  const latest = consentSnapshot?.latest || null;
+  const historyCount = Array.isArray(consentSnapshot?.history) ? consentSnapshot.history.length : 0;
+
+  return (
+    <div
+      aria-label="Consent Snapshot"
+      className="px-4 py-2.5 border-b border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-[#101016]"
+    >
+      <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 px-3.5 py-2.5 space-y-2 text-[11px]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <FileCheck2 className="w-3.5 h-3.5 text-blue-500" />
+              Consent Snapshot
+            </span>
+            {historyCount > 1 && (
+              <span className="text-[10px] text-slate-500 dark:text-zinc-400">
+                ({historyCount} records, showing latest)
+              </span>
+            )}
+            {latest?.withdrawn_at && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-800">
+                <AlertTriangle className="w-3 h-3" />
+                Consent Withdrawn
+              </span>
+            )}
+            {latest?.alternative_requested && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900">
+                Alternative Requested
+              </span>
+            )}
+          </div>
+          {latest?.accepted_at && (
+            <span className="text-[10px] text-slate-500 dark:text-zinc-400">
+              Accepted: {fmtDate(latest.accepted_at)}
+            </span>
+          )}
+        </div>
+
+        {!latest ? (
+          <p className="text-slate-500 dark:text-zinc-400">No consent record recorded yet</p>
+        ) : (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 text-[10px] font-medium">
+                Policy: <span className="font-mono font-semibold">{latest.policy_version || '—'}</span>
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 text-[10px] font-medium">
+                Location Mode: <span className="font-semibold">{humanizeToken(latest.location_mode)}</span>
+              </span>
+              <ConsentStatusPill label="Camera" granted={Boolean(latest.consent_camera)} />
+              <ConsentStatusPill label="Microphone" granted={Boolean(latest.consent_microphone)} />
+              <ConsentStatusPill label="Location" granted={Boolean(latest.consent_location)} />
+              {typeof latest.consent_recording === 'boolean' && (
+                <ConsentStatusPill label="Recording" granted={latest.consent_recording} />
+              )}
+              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 text-[10px] font-medium">
+                Alternative requested: <span className="font-semibold">{latest.alternative_requested ? 'Yes' : 'No'}</span>
+              </span>
+            </div>
+
+            {(latest.withdrawn_at || latest.accommodation_note) && (
+              <div className="flex flex-col gap-1 text-[10px] text-slate-600 dark:text-zinc-300 pt-0.5">
+                {latest.withdrawn_at && (
+                  <span className="text-amber-800 dark:text-amber-200 font-semibold">
+                    Withdrawn: {fmtDate(latest.withdrawn_at)}
+                  </span>
+                )}
+                {latest.accommodation_note && (
+                  <div className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950/50 text-slate-700 dark:text-zinc-200 max-h-20 overflow-y-auto whitespace-pre-wrap">
+                    <strong className="text-slate-500 dark:text-zinc-400">Accommodation note:</strong>{' '}
+                    {latest.accommodation_note}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -435,13 +546,13 @@ function LocationSvgPlot({ samples, selectedIndex, onSelect, initialPoint }) {
 
         {/* Axis bounds labels */}
         <text x={padX} y={18} className="fill-slate-400 dark:fill-zinc-500 text-[9px] font-mono">
-          N {maxLat.toFixed(4)}°
+          N {maxLat.toFixed(3)}°
         </text>
         <text x={padX} y={height - 10} className="fill-slate-400 dark:fill-zinc-500 text-[9px] font-mono">
-          S {minLat.toFixed(4)}° · W {minLng.toFixed(4)}°
+          S {minLat.toFixed(3)}° · W {minLng.toFixed(3)}°
         </text>
         <text x={width - padX} y={height - 10} textAnchor="end" className="fill-slate-400 dark:fill-zinc-500 text-[9px] font-mono">
-          E {maxLng.toFixed(4)}°
+          E {maxLng.toFixed(3)}°
         </text>
 
         {/* Path connecting chronological samples */}
@@ -506,7 +617,7 @@ function LocationSvgPlot({ samples, selectedIndex, onSelect, initialPoint }) {
               key={`pin-${p._idx}`}
               role="button"
               tabIndex={0}
-              aria-label={`Select location sample ${p.seq + 1}, latitude ${p._lat.toFixed(5)}, longitude ${p._lng.toFixed(5)}`}
+              aria-label={`Select location sample ${p.seq + 1}, latitude ${p._lat.toFixed(3)}, longitude ${p._lng.toFixed(3)} (rounded to ~111m)`}
               onClick={() => onSelect(p._idx)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
@@ -561,9 +672,12 @@ function LocationSvgPlot({ samples, selectedIndex, onSelect, initialPoint }) {
         <span className="flex items-center gap-1.5">
           <span className="w-2.5 h-2.5 rounded-full border border-dashed border-slate-500 inline-block" /> Reported accuracy radius (clamped)
         </span>
-        {initialPoint && Number.isFinite(Number(initialPoint.latitude)) && Number.isFinite(Number(initialPoint.longitude)) && (
-          <span className="ml-auto font-mono">
-            Anchor: {Number(initialPoint.latitude).toFixed(4)}, {Number(initialPoint.longitude).toFixed(4)}
+        {initialPoint && fmtCoord(initialPoint.latitude) !== '—' && fmtCoord(initialPoint.longitude) !== '—' && (
+          <span
+            className="ml-auto font-mono"
+            title="Coordinates are rounded to 3 decimal places (~111m precision) by the server."
+          >
+            Anchor: {fmtCoord(initialPoint.latitude)}, {fmtCoord(initialPoint.longitude)} (rounded to ~111m)
           </span>
         )}
       </div>
@@ -579,7 +693,7 @@ export default function AdminProctoringTab({
   const [sessions, setSessions] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [storageStatus, setStorageStatus] = useState(null);
   const [adminRole, setAdminRole] = useState('');
   const [permissions, setPermissions] = useState({});
@@ -634,93 +748,99 @@ export default function AdminProctoringTab({
   });
   const [submittingReview, setSubmittingReview] = useState(false);
 
-  const [refreshTick, setRefreshTick] = useState(0);
+  const listReqIdRef = useRef(0);
   const [prevInitialAttemptId, setPrevInitialAttemptId] = useState('');
 
   const clearSensitiveState = useCallback(() => {
     setSessions([]);
     setTotal(0);
+    setStorageStatus(null);
+    setAdminRole('');
+    setPermissions({});
     setSelectedAttemptId(null);
     setDetail(null);
+    setDetailError('');
     setVideoEvidence(null);
     setAudioEvidence(null);
     setLocationEvidence(null);
     setTimelineEvents([]);
+    setVideoPlaybackError('');
+    setAudioPlaybackError('');
+    setAckTargetId(null);
+    setAckNote('');
   }, []);
 
-  const loadSessions = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    setPermissionDenied(false);
-    try {
-      const data = await adminProctoringAPI.listSessions(
+  const querySessions = useCallback(
+    () =>
+      adminProctoringAPI.listSessions(
         {
           q: search.trim(),
           review_status: reviewStatusFilter,
           recording_status: recordingStatusFilter,
           page,
-          page_size: pageSize,
+          page_size: DEFAULT_PAGE_SIZE,
         },
         adminToken
-      );
-      setSessions(data?.items || []);
-      setTotal(Number(data?.total) || 0);
-      if (data?.page_size) setPageSize(Number(data.page_size));
-      setStorageStatus(data?.storage_status || null);
-      setAdminRole(data?.admin_role || '');
-      setPermissions(data?.permissions || {});
-    } catch (err) {
+      ),
+    [search, reviewStatusFilter, recordingStatusFilter, page, adminToken]
+  );
+
+  const applySessionsResponse = useCallback((data) => {
+    setError('');
+    setPermissionDenied(false);
+    setSessions(data?.items || []);
+    setTotal(Number(data?.total) || 0);
+    if (data?.page_size) setPageSize(Number(data.page_size));
+    setStorageStatus(data?.storage_status || null);
+    setAdminRole(data?.admin_role || '');
+    setPermissions(data?.permissions || {});
+  }, []);
+
+  const handleSessionsFailure = useCallback(
+    (err) => {
       if (err.status === 401 || err.status === 403) {
         setPermissionDenied(true);
         clearSensitiveState();
       } else {
         setError(err.message || 'Failed to load proctoring sessions.');
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [search, reviewStatusFilter, recordingStatusFilter, page, pageSize, adminToken, clearSensitiveState]);
+    },
+    [clearSensitiveState]
+  );
 
-  useEffect(() => {
-    let cancelled = false;
-    adminProctoringAPI
-      .listSessions(
-        {
-          q: search.trim(),
-          review_status: reviewStatusFilter,
-          recording_status: recordingStatusFilter,
-          page,
-          page_size: pageSize,
-        },
-        adminToken
-      )
+  const loadSessions = useCallback(() => {
+    const reqId = ++listReqIdRef.current;
+    setLoading(true);
+    setError('');
+    setPermissionDenied(false);
+    return querySessions()
       .then((data) => {
-        if (cancelled) return;
-        setError('');
-        setPermissionDenied(false);
-        setSessions(data?.items || []);
-        setTotal(Number(data?.total) || 0);
-        if (data?.page_size) setPageSize(Number(data.page_size));
-        setStorageStatus(data?.storage_status || null);
-        setAdminRole(data?.admin_role || '');
-        setPermissions(data?.permissions || {});
+        if (reqId === listReqIdRef.current) applySessionsResponse(data);
       })
       .catch((err) => {
-        if (cancelled) return;
-        if (err.status === 401 || err.status === 403) {
-          setPermissionDenied(true);
-          clearSensitiveState();
-        } else {
-          setError(err.message || 'Failed to load proctoring sessions.');
-        }
+        if (reqId === listReqIdRef.current) handleSessionsFailure(err);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (reqId === listReqIdRef.current) setLoading(false);
+      });
+  }, [querySessions, applySessionsResponse, handleSessionsFailure]);
+
+  useEffect(() => {
+    const reqId = ++listReqIdRef.current;
+    querySessions()
+      .then((data) => {
+        if (reqId === listReqIdRef.current) applySessionsResponse(data);
+      })
+      .catch((err) => {
+        if (reqId === listReqIdRef.current) handleSessionsFailure(err);
+      })
+      .finally(() => {
+        if (reqId === listReqIdRef.current) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      listReqIdRef.current += 1;
     };
-  }, [search, reviewStatusFilter, recordingStatusFilter, page, pageSize, adminToken, refreshTick, clearSensitiveState]);
+  }, [querySessions, applySessionsResponse, handleSessionsFailure]);
 
   const applySessionBundle = useCallback(
     (results, keepTab) => {
@@ -908,6 +1028,10 @@ export default function AdminProctoringTab({
     () => audioChunks.filter((c) => c.upload_status === 'failed' || c.upload_status === 'missing'),
     [audioChunks]
   );
+  const videoFailedCount =
+    Number(videoEvidence?.gap_summary?.failed_count ?? videoEvidence?.failed_count ?? 0) || 0;
+  const audioFailedCount =
+    Number(audioEvidence?.gap_summary?.failed_count ?? audioEvidence?.failed_count ?? 0) || 0;
 
   const sortedTimeline = useMemo(() => {
     return [...timelineEvents].sort((a, b) => {
@@ -1040,7 +1164,7 @@ export default function AdminProctoringTab({
   const detailRoundName = detail?.round_name || detail?.round?.name || 'Assessment Round';
   const detailJobTitle = detail?.job_title || detail?.session?.job_title || '';
   const reviewHistory = detail?.reviews || detail?.review_history || [];
-  const canReview = permissions?.can_review !== false;
+  const canReview = permissions?.can_review === true;
 
   return (
     <div className="space-y-5">
@@ -1058,10 +1182,7 @@ export default function AdminProctoringTab({
         </div>
         <button
           type="button"
-          onClick={() => {
-            setRefreshTick((t) => t + 1);
-            loadSessions();
-          }}
+          onClick={() => loadSessions()}
           className="self-start sm:self-auto px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 border border-slate-200 dark:border-zinc-700 flex items-center gap-1.5 transition"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1322,9 +1443,14 @@ export default function AdminProctoringTab({
             <div className="px-4 py-2 border-b border-slate-200 dark:border-zinc-800 bg-blue-50/50 dark:bg-blue-950/20 text-[11px] text-blue-800 dark:text-blue-200 flex items-center gap-2">
               <Info className="w-3.5 h-3.5 shrink-0" />
               <span>
-                Proctoring review never automatically rejects, disqualifies, or hires a candidate. All decisions require human judgment.
+                Proctoring review is strictly separate from assessment score review and never automatically rejects, disqualifies, or hires a candidate. All decisions require human judgment.
               </span>
             </div>
+
+            {/* Consent Snapshot Overview */}
+            {(detail || !detailLoading) && (
+              <ConsentSnapshotCard consentSnapshot={detail?.consent_snapshot} />
+            )}
 
             {/* 5 Sub-Tabs */}
             <div className="px-4 py-2 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap gap-1.5 bg-white dark:bg-[#121217]">
@@ -1510,9 +1636,9 @@ export default function AdminProctoringTab({
                       {/* Upload Failures */}
                       <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
                         <h4 className="font-bold text-slate-900 dark:text-white">
-                          Upload Failures ({Math.max(Number(videoEvidence?.failed_count) || 0, failedVideoChunks.length)})
+                          Upload Failures ({Math.max(videoFailedCount, failedVideoChunks.length)})
                         </h4>
-                        {failedVideoChunks.length === 0 && !Number(videoEvidence?.failed_count) ? (
+                        {failedVideoChunks.length === 0 && videoFailedCount === 0 ? (
                           <p className="text-[11px] text-slate-500 dark:text-zinc-400">No failed camera uploads recorded.</p>
                         ) : (
                           <ul className="space-y-1.5">
@@ -1527,9 +1653,9 @@ export default function AdminProctoringTab({
                                 <span>{c.error_message || 'Upload failed'}</span>
                               </li>
                             ))}
-                            {failedVideoChunks.length === 0 && Number(videoEvidence?.failed_count) > 0 && (
+                            {failedVideoChunks.length === 0 && videoFailedCount > 0 && (
                               <li className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-[11px] text-red-800 dark:text-red-200">
-                                {videoEvidence.failed_count} failed upload(s) reported by server.
+                                {videoFailedCount} failed upload(s) reported by server.
                               </li>
                             )}
                           </ul>
@@ -1665,9 +1791,9 @@ export default function AdminProctoringTab({
                       {/* Failed Audio Chunks */}
                       <div className="space-y-2 border-t border-slate-200 dark:border-zinc-800 pt-4">
                         <h4 className="font-bold text-slate-900 dark:text-white">
-                          Failed Audio Chunks ({Math.max(Number(audioEvidence?.failed_count) || 0, failedAudioChunks.length)})
+                          Failed Audio Chunks ({Math.max(audioFailedCount, failedAudioChunks.length)})
                         </h4>
-                        {failedAudioChunks.length === 0 && !Number(audioEvidence?.failed_count) ? (
+                        {failedAudioChunks.length === 0 && audioFailedCount === 0 ? (
                           <p className="text-[11px] text-slate-500 dark:text-zinc-400">No failed audio chunks recorded.</p>
                         ) : (
                           <ul className="space-y-1.5">
@@ -1682,9 +1808,9 @@ export default function AdminProctoringTab({
                                 <span>{c.error_message || 'Upload failed'}</span>
                               </li>
                             ))}
-                            {failedAudioChunks.length === 0 && Number(audioEvidence?.failed_count) > 0 && (
+                            {failedAudioChunks.length === 0 && audioFailedCount > 0 && (
                               <li className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-[11px] text-red-800 dark:text-red-200">
-                                {audioEvidence.failed_count} failed audio upload(s) reported by server.
+                                {audioFailedCount} failed audio upload(s) reported by server.
                               </li>
                             )}
                           </ul>
@@ -1789,10 +1915,15 @@ export default function AdminProctoringTab({
                             <div className="font-bold text-slate-900 dark:text-white">
                               Selected Sample #{selectedSampleIdx + 1} · {fmtDate(selectedSample.captured_at)}
                             </div>
-                            <div className="font-mono text-slate-700 dark:text-zinc-300">
-                              Lat {Number.isFinite(Number(selectedSample.latitude)) ? Number(selectedSample.latitude).toFixed(6) : '—'}, Lng{' '}
-                              {Number.isFinite(Number(selectedSample.longitude)) ? Number(selectedSample.longitude).toFixed(6) : '—'} · Accuracy{' '}
-                              {fmtMeters(selectedSample.accuracy_m)} · Drift{' '}
+                            <div
+                              className="font-mono text-slate-700 dark:text-zinc-300"
+                              title="Coordinates are rounded to 3 decimal places (~111m precision) by the server."
+                            >
+                              Lat {fmtCoord(selectedSample.latitude)}, Lng {fmtCoord(selectedSample.longitude)}{' '}
+                              <span className="font-sans text-[10px] text-slate-500 dark:text-zinc-400">
+                                (rounded to ~111m)
+                              </span>{' '}
+                              · Accuracy {fmtMeters(selectedSample.accuracy_m)} · Drift{' '}
                               {fmtMeters(
                                 selectedSample.drift_m ??
                                   (initialLoc
@@ -1835,7 +1966,12 @@ export default function AdminProctoringTab({
                                 <tr>
                                   <th className="py-2 px-3">#</th>
                                   <th className="py-2 px-3">Timestamp</th>
-                                  <th className="py-2 px-3">Coordinates</th>
+                                  <th
+                                    className="py-2 px-3"
+                                    title="Coordinates are rounded to 3 decimal places (~111m precision) by the server."
+                                  >
+                                    Coordinates <span className="normal-case font-normal opacity-80">(rounded to ~111m)</span>
+                                  </th>
                                   <th className="py-2 px-3">Accuracy</th>
                                   <th className="py-2 px-3">Drift from Initial</th>
                                   <th className="py-2 px-3">Map</th>
@@ -1862,9 +1998,11 @@ export default function AdminProctoringTab({
                                     >
                                       <td className="py-2 px-3 font-bold">{idx + 1}</td>
                                       <td className="py-2 px-3">{fmtDate(s.captured_at)}</td>
-                                      <td className="py-2 px-3 font-mono">
-                                        {Number.isFinite(Number(s.latitude)) ? Number(s.latitude).toFixed(5) : '—'},{' '}
-                                        {Number.isFinite(Number(s.longitude)) ? Number(s.longitude).toFixed(5) : '—'}
+                                      <td
+                                        className="py-2 px-3 font-mono"
+                                        title="Coordinates are rounded to 3 decimal places (~111m precision) by the server."
+                                      >
+                                        {fmtCoord(s.latitude)}, {fmtCoord(s.longitude)}
                                       </td>
                                       <td className="py-2 px-3">{fmtMeters(s.accuracy_m)}</td>
                                       <td className="py-2 px-3">{fmtMeters(drift)}</td>

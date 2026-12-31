@@ -6,10 +6,11 @@ import re
 import uuid
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
+from django.db import transaction
 from django.db.models import Q, F
 from django.utils import timezone
 
-from api.models import Company, Session, SessionRound, Candidate, JobApplication, Notification
+from api.models import Company, Session, SessionRound, Candidate, CandidateStageEvent, JobApplication, Notification
 from api.decorators import require_api_key
 from models.schemas import success_response, error_response
 from api.services.email_service import (
@@ -63,6 +64,49 @@ def clean_candidate_name(raw_name):
     name = name.replace("_", " ").replace("-", " ")
     # Capitalize words
     return " ".join([word.capitalize() for word in name.split() if word])
+
+
+ALLOWED_CANDIDATE_SORT_FIELDS = {
+    "match_score",
+    "name",
+    "created_at",
+    "updated_at",
+    "total_experience_years",
+    "current_round_index",
+    "status",
+    "pipeline_stage",
+}
+
+
+def _infer_pipeline_stage_for_round(rounds, round_order):
+    """Map a numeric session round to the closest CandidateStage enum value."""
+    target = None
+    for r in (rounds or []):
+        if not isinstance(r, dict):
+            continue
+        try:
+            if int(r.get("order")) == int(round_order):
+                target = r
+                break
+        except (ValueError, TypeError):
+            continue
+    if not target:
+        return "final_selection"
+    rtype = str(target.get("round_type") or "").strip().lower()
+    name_lower = str(target.get("name") or "").strip().lower()
+    if rtype == "mcq" or "aptitude" in name_lower or "mcq" in name_lower:
+        return "aptitude"
+    if rtype == "coding" or "coding" in name_lower or "programming" in name_lower:
+        return "coding"
+    if rtype == "interview" or "interview" in name_lower:
+        if "ai" not in name_lower and any(k in name_lower for k in ("human", "panel", "hiring manager", "onsite")):
+            return "human_interview"
+        return "ai_interview"
+    if "offer" in name_lower:
+        return "offer"
+    if "final" in name_lower or "selection" in name_lower:
+        return "final_selection"
+    return "final_selection"
 
 
 def _serialize_candidate_summary(c, session_min_score=None):
@@ -120,6 +164,8 @@ def _serialize_candidate_summary(c, session_min_score=None):
         "round_index": c.current_round_index,
         "raw_resume_data": parsed,
         "status": c.status,
+        "pipeline_stage": c.pipeline_stage,
+        "version": c.version,
         "source": c.source,
         "created_at": c.created_at.isoformat() if c.created_at else None
     }
@@ -151,12 +197,13 @@ def list_candidates(request, session_id):
         
         location = request.GET.get("location")
         search = request.GET.get("search")
+        skill = (request.GET.get("skill") or "").strip().lower()
         
         sort_by = request.GET.get("sort_by", "match_score")
         sort_order = request.GET.get("sort_order", "desc")
         
-        page = int(request.GET.get("page", 1))
-        per_page = int(request.GET.get("per_page", 50))
+        page = max(1, int(request.GET.get("page", 1)))
+        per_page = max(1, min(int(request.GET.get("per_page", 50)), 200))
 
         # Fetch session's min_match_score from criteria
         session_obj = Session.objects.filter(id=session_id).first()
@@ -188,7 +235,7 @@ def list_candidates(request, session_id):
             query = query.filter(Q(name__icontains=search) | Q(email__icontains=search))
 
         # Check sorting field
-        if not hasattr(Candidate, sort_by):
+        if sort_by not in ALLOWED_CANDIDATE_SORT_FIELDS:
             sort_by = "match_score"
             
         if sort_order == "asc":
@@ -196,11 +243,17 @@ def list_candidates(request, session_id):
         else:
             query = query.order_by(F(sort_by).desc(nulls_last=True))
 
-        total = query.count()
-        
-        # Pagination
         offset = (page - 1) * per_page
-        candidates = query[offset:offset+per_page]
+        if skill:
+            matched_candidates = [
+                c for c in query
+                if any(skill in _get_skill_name(s).lower() for s in (c.normalized_skills or []) if s)
+            ]
+            total = len(matched_candidates)
+            candidates = matched_candidates[offset:offset + per_page]
+        else:
+            total = query.count()
+            candidates = query[offset:offset + per_page]
 
         total_hired = Candidate.objects.filter(session_id=session_id, deleted_at__isnull=True, status="hired").count()
         total_rejected = Candidate.objects.filter(session_id=session_id, deleted_at__isnull=True, status="rejected").count()
@@ -261,6 +314,8 @@ def get_candidate(request, session_id, cand_id):
                 "resume_file_path": resume_url,
                 "current_round_index": candidate.current_round_index,
                 "status": candidate.status,
+                "pipeline_stage": candidate.pipeline_stage,
+                "version": candidate.version,
                 "source": candidate.source,
                 "created_at": candidate.created_at.isoformat() if candidate.created_at else None
             }))
@@ -347,6 +402,7 @@ def candidate_action(request, session_id, cand_id):
                 return JsonResponse(error_response("Already at last round"), status=400)
             new_round_index = candidate.current_round_index + 1
             new_candidate_status = "forwarded"
+            new_pipeline_stage = _infer_pipeline_stage_for_round(rounds, new_round_index)
 
             # Phase 3A.1: Do NOT silently create a hashed attempt and discard its raw token here.
             # Issue single-round invitations explicitly via generate_test_links(round_id=...)
@@ -355,12 +411,14 @@ def candidate_action(request, session_id, cand_id):
         elif action == "reject":
             new_round_index = candidate.current_round_index
             new_candidate_status = "rejected"
+            new_pipeline_stage = "rejected"
 
         elif action == "hire":
             if rounds and candidate.current_round_index < max_round:
                 return JsonResponse(error_response("Can only hire from last round"), status=400)
             new_round_index = candidate.current_round_index
             new_candidate_status = "hired"
+            new_pipeline_stage = "hired"
 
             # Validate uploaded offer letter BEFORE mutating candidate/session or writing to disk
             offer_file = request.FILES.get("offer_letter") or request.FILES.get("file")
@@ -453,15 +511,41 @@ def candidate_action(request, session_id, cand_id):
                     f.write(chunk)
             offer_letter_path = candidate_offer_path
 
-        candidate.current_round_index = new_round_index
-        candidate.status = new_candidate_status
-        candidate.save(update_fields=['current_round_index', 'status'])
+        changed_by = str(getattr(request.company, "email", None) or getattr(request.company, "id", "recruiter"))[:255]
+        now = timezone.now()
+        with transaction.atomic():
+            locked = Candidate.objects.select_for_update().get(id=candidate.id)
+            prior_pipeline_stage = locked.pipeline_stage or "applied"
+            is_duplicate_candidate_terminal = (
+                action in ("reject", "hire")
+                and locked.status == new_candidate_status
+                and prior_pipeline_stage == new_pipeline_stage
+            )
+            if not is_duplicate_candidate_terminal:
+                Candidate.objects.filter(id=candidate.id).update(
+                    current_round_index=new_round_index,
+                    status=new_candidate_status,
+                    pipeline_stage=new_pipeline_stage,
+                    version=F("version") + 1,
+                    updated_at=now,
+                )
+                CandidateStageEvent.objects.create(
+                    candidate=locked,
+                    from_stage=prior_pipeline_stage,
+                    to_stage=new_pipeline_stage,
+                    changed_by=changed_by,
+                    actor_type="recruiter",
+                    reason=f"Recruiter action: {action}",
+                    metadata={
+                        "action": action,
+                        "from_round_index": prior_round_order,
+                        "to_round_index": new_round_index,
+                    },
+                    created_at=now,
+                )
+            candidate.refresh_from_db(fields=["current_round_index", "status", "pipeline_stage", "version"])
 
-        if action == "hire":
-            session = candidate.session
-            session.status = "completed"
-            session.save(update_fields=['status'])
-
+        # A single hire must NEVER globally set session.status = "completed".
 
         # ── Notify job seeker if this candidate came from platform apply ──────
         try:
@@ -478,6 +562,7 @@ def candidate_action(request, session_id, cand_id):
                     'hire': 'hired',
                     'reject': 'rejected',
                     'forward': 'shortlisted',
+                    'offer': 'shortlisted',
                 }
                 notify_status = status_map.get(action)
                 if notify_status:
@@ -487,7 +572,7 @@ def candidate_action(request, session_id, cand_id):
                         and prior_candidate_status == candidate.status
                         and prior_app_status == notify_status
                     )
-                    if prior_app_status != notify_status:
+                    if prior_app_status != notify_status and prior_app_status != "withdrawn":
                         app.status = notify_status
                         app.save(update_fields=['status'])
 
@@ -611,6 +696,8 @@ def candidate_action(request, session_id, cand_id):
             "id": str(candidate.id),
             "name": candidate.name,
             "status": candidate.status,
+            "pipeline_stage": candidate.pipeline_stage,
+            "version": candidate.version,
             "current_round_index": candidate.current_round_index
         }))
     except Exception as e:
@@ -635,12 +722,47 @@ def bulk_reject(request, session_id):
         if not candidate_ids:
             return JsonResponse(error_response("candidate_ids list is required"), status=400)
 
-        # Bulk reject active (non-deleted) candidates
-        updated = Candidate.objects.filter(
-            id__in=candidate_ids, 
-            session_id=session_id,
-            deleted_at__isnull=True,
-        ).update(status="rejected")
+        valid_ids = []
+        for cid in candidate_ids:
+            try:
+                valid_ids.append(uuid.UUID(str(cid)))
+            except (ValueError, TypeError, AttributeError):
+                return JsonResponse(error_response("Invalid candidate ID in candidate_ids"), status=400)
+
+        changed_by = str(getattr(request.company, "email", None) or getattr(request.company, "id", "recruiter"))[:255]
+        now = timezone.now()
+        with transaction.atomic():
+            targets = list(
+                Candidate.objects.select_for_update().filter(
+                    id__in=valid_ids,
+                    session_id=session_id,
+                    deleted_at__isnull=True,
+                )
+            )
+            to_update = [c for c in targets if c.status != "rejected" or c.pipeline_stage != "rejected"]
+            updated_ids = [c.id for c in to_update]
+            if updated_ids:
+                Candidate.objects.filter(id__in=updated_ids).update(
+                    status="rejected",
+                    pipeline_stage="rejected",
+                    version=F("version") + 1,
+                    updated_at=now,
+                )
+                JobApplication.objects.filter(
+                    candidate_id__in=updated_ids
+                ).exclude(status__in=("rejected", "withdrawn", "hired")).update(status="rejected", updated_at=now)
+                for c in to_update:
+                    CandidateStageEvent.objects.create(
+                        candidate=c,
+                        from_stage=c.pipeline_stage or "applied",
+                        to_stage="rejected",
+                        changed_by=changed_by,
+                        actor_type="recruiter",
+                        reason="Recruiter bulk reject",
+                        metadata={"action": "bulk_reject"},
+                        created_at=now,
+                    )
+            updated = len(updated_ids)
 
         return JsonResponse(success_response({"rejected_count": updated}))
     except Exception as e:
@@ -692,7 +814,7 @@ def list_candidates_no_session(request):
         if search:
             query = query.filter(Q(name__icontains=search) | Q(email__icontains=search))
 
-        if not hasattr(Candidate, sort_by):
+        if sort_by not in ALLOWED_CANDIDATE_SORT_FIELDS:
             sort_by = "match_score"
             
         if sort_order == "asc":
@@ -706,48 +828,6 @@ def list_candidates_no_session(request):
 
         total_hired = Candidate.objects.filter(session_id__in=session_ids, deleted_at__isnull=True, status="hired").count()
         total_rejected = Candidate.objects.filter(session_id__in=session_ids, deleted_at__isnull=True, status="rejected").count()
-
-        # Fallback to mock candidate if none exists in developer account, ensuring working try it buttons
-        if not candidates:
-            return JsonResponse(success_response({
-                "candidates": [{
-                    "id": "cnd_mock_12345",
-                    "name": "Jane Doe",
-                    "email": "jane.doe@example.com",
-                    "phone": "+1-555-0199",
-                    "location": "San Francisco, CA",
-                    "photo_url": None,
-                    "resume_url": None,
-                    "match_score": 92.4,
-                    "skill_score": 95,
-                    "experience_score": 90,
-                    "location_score": 90,
-                    "matched_skills": ["Python", "Django", "React"],
-                    "missing_skills": [],
-                    "other_skills": ["SQL", "Docker"],
-                    "recommendation": "Strong Match",
-                    "total_experience_years": 4.5,
-                    "experience_years": 4.5,
-                    "current_role": "Software Engineer",
-                    "linkedin_url": "linkedin.com/in/janedoe",
-                    "github_url": "github.com/janedoe",
-                    "experience": [],
-                    "education": [],
-                    "normalized_skills": ["Python", "Django", "React"],
-                    "current_round_index": 1,
-                    "round_index": 1,
-                    "raw_resume_data": {},
-                    "status": "new",
-                    "source": "api_upload",
-                    "created_at": timezone.now().isoformat()
-                }],
-                "total": 1,
-                "total_hired": 0,
-                "total_rejected": 0,
-                "page": 1,
-                "per_page": 50,
-                "pages": 1
-            }))
 
         return JsonResponse(success_response({
             "candidates": [_serialize_candidate_summary(c) for c in candidates],
@@ -766,31 +846,13 @@ def list_candidates_no_session(request):
 @require_api_key
 def get_candidate_no_session(request, cand_id):
     try:
-        session_ids = Session.objects.filter(company_id=request.company.id).values_list('id', flat=True)
-        
-        # If candidate ID is a mock one, return the mock details directly
-        if cand_id == "cnd_mock_12345":
-            return JsonResponse(success_response({
-                "id": "cnd_mock_12345",
-                "name": "Jane Doe",
-                "email": "jane.doe@example.com",
-                "phone": "+1-555-0199",
-                "location": "San Francisco, CA",
-                "photo_url": None,
-                "match_score": 92.4,
-                "match_details": {"skill_score": 95, "experience_score": 90, "location_score": 90, "matched_skills": ["Python", "Django", "React"], "missing_skills": [], "recommendation": "Strong Match"},
-                "recommendation": "Strong Match",
-                "total_experience_years": 4.5,
-                "normalized_skills": ["Python", "Django", "React"],
-                "raw_resume_data": {},
-                "resume_file_path": None,
-                "current_round_index": 1,
-                "status": "new",
-                "source": "api_upload",
-                "created_at": timezone.now().isoformat()
-            }))
+        try:
+            cand_uuid = uuid.UUID(str(cand_id))
+        except (ValueError, TypeError, AttributeError):
+            return JsonResponse(error_response("Candidate not found"), status=404)
 
-        candidate = Candidate.objects.filter(id=cand_id, session_id__in=session_ids, deleted_at__isnull=True).first()
+        session_ids = Session.objects.filter(company_id=request.company.id).values_list('id', flat=True)
+        candidate = Candidate.objects.filter(id=cand_uuid, session_id__in=session_ids, deleted_at__isnull=True).first()
         if not candidate:
             return JsonResponse(error_response("Candidate not found"), status=404)
 
@@ -824,6 +886,8 @@ def get_candidate_no_session(request, cand_id):
                 "resume_file_path": resume_url,
                 "current_round_index": candidate.current_round_index,
                 "status": candidate.status,
+                "pipeline_stage": candidate.pipeline_stage,
+                "version": candidate.version,
                 "source": candidate.source,
                 "created_at": candidate.created_at.isoformat() if candidate.created_at else None
             }))

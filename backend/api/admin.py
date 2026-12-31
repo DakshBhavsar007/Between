@@ -14,6 +14,7 @@ from api.models import (
     ProctoringLocationSample, ProctoringEvent, ProctoringReview,
     VerificationReview, CandidatePortalSession,
     DataDeletionRequest,
+    Interview, InterviewFeedback,
 )
 
 # ─── Recruiter & Platform Core Models ──────────────────────────────────────────
@@ -575,3 +576,17 @@ class DataDeletionRequestAdmin(admin.ModelAdmin):
     list_display = ('normalized_email', 'request_type', 'status', 'requested_at', 'processed_by', 'processed_at')
     list_filter = ('request_type', 'status')
     search_fields = ('normalized_email',)
+
+
+@admin.register(Interview)
+class InterviewAdmin(admin.ModelAdmin):
+    list_display = ('round_label', 'candidate', 'session', 'scheduled_at', 'mode', 'status', 'interviewer_email')
+    list_filter = ('status', 'mode')
+    search_fields = ('round_label', 'interviewer_email', 'interviewer_name')
+
+
+@admin.register(InterviewFeedback)
+class InterviewFeedbackAdmin(admin.ModelAdmin):
+    list_display = ('interview', 'author_email', 'recommendation', 'score', 'is_internal', 'updated_at')
+    list_filter = ('recommendation', 'is_internal')
+    search_fields = ('author_email', 'author_name')

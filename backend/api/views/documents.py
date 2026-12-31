@@ -94,7 +94,10 @@ def _resolve_actor(request):
         return None, JsonResponse(error_response("Token cannot access private documents"), status=403)
 
     if payload.get("is_admin"):
-        return {"kind": "admin", "id": payload.get("email")}, None
+        admin_role = str(payload.get("role") or "").strip().lower()
+        if admin_role not in ("super_admin", "admin", "hiring_manager", "reviewer"):
+            return None, JsonResponse(error_response("Insufficient admin privileges for private documents"), status=403)
+        return {"kind": "admin", "id": payload.get("email"), "role": admin_role}, None
 
     company_id = payload.get("company_id")
     if company_id:

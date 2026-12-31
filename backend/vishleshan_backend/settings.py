@@ -264,10 +264,17 @@ if EMAIL_PROVIDER == "zeptomail":
     EMAIL_BACKEND = "api.services.zeptomail_backend.ZohoCPaaSEmailBackend"
 elif EMAIL_PROVIDER == "brevo":
     EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
+elif EMAIL_PROVIDER in ("console", "locmem", "mock") and DEBUG:
+    # Local development / test-only safe backends (never send real outbound emails).
+    EMAIL_BACKEND = (
+        "django.core.mail.backends.console.EmailBackend"
+        if EMAIL_PROVIDER == "console"
+        else "django.core.mail.backends.locmem.EmailBackend"
+    )
 else:
     raise ValueError(
         f"Critical Error: Unsupported EMAIL_PROVIDER '{EMAIL_PROVIDER}'. "
-        "Expected 'brevo' or 'zeptomail'."
+        "Expected 'brevo' or 'zeptomail' (or 'console'/'locmem'/'mock' when DEBUG=True)."
     )
 
 DEFAULT_FROM_EMAIL = (os.getenv("MAIL_FROM") or "Between AI <support@between.indevs.in>").strip()

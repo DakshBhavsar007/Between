@@ -15,6 +15,106 @@ from workers.celery_worker import match_all_candidates
 
 logger = logging.getLogger(__name__)
 
+ALLOWED_SESSION_STATUSES = {"draft", "active", "closed", "completed", "archived", "analysis"}
+PUBLIC_JOBS_CACHE_VERSION_KEY = "public_jobs_cache_version"
+
+
+def get_public_jobs_cache_version() -> int:
+    """Return the current public jobs cache version for versioned cache keys."""
+    from django.core.cache import cache
+    try:
+        version = cache.get(PUBLIC_JOBS_CACHE_VERSION_KEY)
+        if version is None:
+            cache.add(PUBLIC_JOBS_CACHE_VERSION_KEY, 1, timeout=None)
+            version = cache.get(PUBLIC_JOBS_CACHE_VERSION_KEY, 1)
+        return int(version)
+    except Exception:
+        return 1
+
+
+def invalidate_public_jobs_cache() -> int:
+    """Bump the public jobs cache version so LocMemCache and Redis entries invalidate cleanly."""
+    from django.core.cache import cache
+    try:
+        cache.add(PUBLIC_JOBS_CACHE_VERSION_KEY, 1, timeout=None)
+        return int(cache.incr(PUBLIC_JOBS_CACHE_VERSION_KEY))
+    except (ValueError, TypeError):
+        try:
+            cache.set(PUBLIC_JOBS_CACHE_VERSION_KEY, 2, timeout=None)
+            return 2
+        except Exception as inner_err:
+            logger.warning("Failed to reset public jobs cache version (%s)", type(inner_err).__name__)
+            return 1
+    except Exception as cache_err:
+        logger.warning("Failed to invalidate public jobs cache (%s)", type(cache_err).__name__)
+        return 1
+
+
+def serialize_session_summary(session, status_counts=None):
+    """Serialize a Session summary payload for list endpoints."""
+    counts = status_counts if isinstance(status_counts, dict) else {}
+    return {
+        "id": str(session.id),
+        "name": session.name,
+        "job_title": session.job_title,
+        "status": session.status,
+        "rounds": session.rounds,
+        "candidate_counts": counts,
+        "total_candidates": sum(counts.values()),
+        "hired": counts.get("hired", 0),
+        "rejected": counts.get("rejected", 0),
+        "created_at": session.created_at.isoformat() if session.created_at else None,
+        "updated_at": session.updated_at.isoformat() if session.updated_at else None,
+    }
+
+
+def apply_session_update_fields(session, data):
+    """Apply validated scalar and criteria metadata updates to a Session instance.
+    Returns (changed_fields, error_message_or_none). Does not save or enforce tier limits.
+    """
+    changed = []
+    if "name" in data and data["name"] is not None:
+        session.name = data["name"]
+        changed.append("name")
+    if "job_title" in data and data["job_title"] is not None:
+        session.job_title = data["job_title"]
+        changed.append("job_title")
+    if "job_description" in data and data["job_description"] is not None:
+        session.job_description = data["job_description"]
+        changed.append("job_description")
+    if "min_salary" in data or "salary_min" in data:
+        session.min_salary = data.get("min_salary") if "min_salary" in data else data.get("salary_min")
+        changed.append("min_salary")
+    if "max_salary" in data or "salary_max" in data:
+        session.max_salary = data.get("max_salary") if "max_salary" in data else data.get("salary_max")
+        changed.append("max_salary")
+    if "salary_currency" in data and data["salary_currency"] is not None:
+        session.salary_currency = data["salary_currency"]
+        changed.append("salary_currency")
+    if "employment_type" in data or "workplace_type" in data:
+        criteria = dict(session.criteria) if isinstance(session.criteria, dict) else {}
+        criteria_changed = False
+        if "employment_type" in data and data["employment_type"] is not None:
+            emp_val = str(data["employment_type"]).strip()
+            if emp_val:
+                criteria["employment_type"] = emp_val
+                criteria_changed = True
+        if "workplace_type" in data and data["workplace_type"] is not None:
+            wp_val = str(data["workplace_type"]).strip()
+            if wp_val:
+                criteria["workplace_type"] = wp_val
+                criteria_changed = True
+        if criteria_changed:
+            session.criteria = criteria
+            changed.append("criteria")
+    if "status" in data and data["status"] is not None:
+        requested_status = str(data["status"]).strip().lower() if isinstance(data["status"], str) else ""
+        if requested_status not in ALLOWED_SESSION_STATUSES:
+            return changed, f"Invalid status. Allowed values: {', '.join(sorted(ALLOWED_SESSION_STATUSES))}"
+        session.status = requested_status
+        changed.append("status")
+    return changed, None
+
 
 def _is_valid_uuid(val):
     try:
@@ -95,8 +195,31 @@ def session_root(request):
                     "passing_score": r.get("passing_score", 50)
                 })
 
-            requested_status = data.get("status", "active")
-            status_val = "analysis" if job_title == "Smart Analyzer Session" else (requested_status if requested_status in ["active", "draft"] else "active")
+            if job_title == "Smart Analyzer Session":
+                status_val = "analysis"
+            else:
+                raw_status = data.get("status")
+                if raw_status is None or raw_status == "":
+                    requested_status = "active"
+                elif isinstance(raw_status, str):
+                    requested_status = raw_status.strip().lower()
+                else:
+                    return JsonResponse(
+                        error_response(f"Invalid status. Allowed values: {', '.join(sorted(ALLOWED_SESSION_STATUSES))}"),
+                        status=400,
+                    )
+                if requested_status not in ALLOWED_SESSION_STATUSES:
+                    return JsonResponse(
+                        error_response(f"Invalid status. Allowed values: {', '.join(sorted(ALLOWED_SESSION_STATUSES))}"),
+                        status=400,
+                    )
+                if requested_status not in ("active", "draft"):
+                    return JsonResponse(
+                        error_response("New sessions can only be created with status 'active' or 'draft'"),
+                        status=400,
+                    )
+                status_val = requested_status
+
             if status_val == "active":
                 active_count = Session.objects.filter(company=request.company, status="active").count()
                 company_tier = _get_effective_company_tier(request.company)
@@ -105,17 +228,29 @@ def session_root(request):
                 elif company_tier == "business" and active_count >= 5:
                     return JsonResponse(error_response("Business plan is limited to 5 active sessions. Please upgrade to Enterprise plan for unlimited sessions."), status=403)
 
+            initial_criteria = dict(data["criteria"]) if isinstance(data.get("criteria"), dict) else {}
+            if data.get("employment_type") is not None:
+                emp_val = str(data["employment_type"]).strip()
+                if emp_val:
+                    initial_criteria["employment_type"] = emp_val
+            if data.get("workplace_type") is not None:
+                wp_val = str(data["workplace_type"]).strip()
+                if wp_val:
+                    initial_criteria["workplace_type"] = wp_val
+
             new_session = Session.objects.create(
                 company=request.company,
                 name=name,
                 job_title=job_title,
                 job_description=job_description,
                 rounds=rounds_data,
+                criteria=initial_criteria,
                 status=status_val,
                 min_salary=data.get("min_salary") if data.get("min_salary") is not None else data.get("salary_min"),
                 max_salary=data.get("max_salary") if data.get("max_salary") is not None else data.get("salary_max"),
                 salary_currency=data.get("salary_currency", "INR")
             )
+            invalidate_public_jobs_cache()
 
             # Trigger in-app & email notifications for company followers
             if status_val == "active" and job_title != "Smart Analyzer Session":
@@ -131,6 +266,7 @@ def session_root(request):
                 "job_title": new_session.job_title,
                 "job_description": new_session.job_description,
                 "rounds": new_session.rounds,
+                "criteria": new_session.criteria,
                 "status": new_session.status,
                 "created_at": new_session.created_at.isoformat() if new_session.created_at else None
             }))
@@ -173,24 +309,10 @@ def session_root(request):
                 c_count = item['count']
                 counts_by_session.setdefault(sid, {})[c_status] = c_count
 
-            result = []
-            for s in sessions:
-                sid_str = str(s.id)
-                status_counts = counts_by_session.get(sid_str, {})
-
-                result.append({
-                    "id": sid_str,
-                    "name": s.name,
-                    "job_title": s.job_title,
-                    "status": s.status,
-                    "rounds": s.rounds,
-                    "candidate_counts": status_counts,
-                    "total_candidates": sum(status_counts.values()),
-                    "hired": status_counts.get("hired", 0),
-                    "rejected": status_counts.get("rejected", 0),
-                    "created_at": s.created_at.isoformat() if s.created_at else None,
-                    "updated_at": s.updated_at.isoformat() if s.updated_at else None
-                })
+            result = [
+                serialize_session_summary(s, counts_by_session.get(str(s.id), {}))
+                for s in sessions
+            ]
 
             return JsonResponse(success_response(result))
         except Exception as e:
@@ -257,18 +379,29 @@ def session_detail(request, session_id):
             data, err_resp = _parse_json_object(request)
             if err_resp is not None:
                 return err_resp
-            if "name" in data and data["name"] is not None:
-                session.name = data["name"]
-            if "job_title" in data and data["job_title"] is not None:
-                session.job_title = data["job_title"]
-            if "job_description" in data and data["job_description"] is not None:
-                session.job_description = data["job_description"]
-            if "min_salary" in data or "salary_min" in data:
-                session.min_salary = data.get("min_salary") if "min_salary" in data else data.get("salary_min")
-            if "max_salary" in data or "salary_max" in data:
-                session.max_salary = data.get("max_salary") if "max_salary" in data else data.get("salary_max")
-            if "salary_currency" in data:
-                session.salary_currency = data["salary_currency"]
+
+            # Validate status transition and tier limits BEFORE mutating rounds or fields
+            became_active = False
+            if "status" in data and data["status"] is not None:
+                requested_status = str(data["status"]).strip().lower() if isinstance(data["status"], str) else ""
+                if requested_status not in ALLOWED_SESSION_STATUSES:
+                    return JsonResponse(
+                        error_response(f"Invalid status. Allowed values: {', '.join(sorted(ALLOWED_SESSION_STATUSES))}"),
+                        status=400,
+                    )
+                if requested_status == "active" and session.status != "active":
+                    active_count = Session.objects.filter(company=request.company, status="active").count()
+                    company_tier = _get_effective_company_tier(request.company)
+                    if company_tier == "free" and active_count >= 1:
+                        return JsonResponse(error_response("Starter (Free) plan is limited to 1 active session. Please upgrade your plan to activate more sessions."), status=403)
+                    elif company_tier == "business" and active_count >= 5:
+                        return JsonResponse(error_response("Business plan is limited to 5 active sessions. Please upgrade to Enterprise plan to activate more sessions."), status=403)
+                    became_active = True
+
+            _, update_err = apply_session_update_fields(session, data)
+            if update_err:
+                return JsonResponse(error_response(update_err), status=400)
+
             if "rounds" in data and data["rounds"] is not None:
                 rounds_data = []
                 for r in data["rounds"]:
@@ -369,20 +502,10 @@ def session_detail(request, session_id):
                     session.rounds = rounds_data
 
                 # Phase 3A.1: Do NOT eagerly create hashed ApplicantRoundAttempt rows here.
-            became_active = False
-            if "status" in data and data["status"] is not None:
-                if data["status"] == "active" and session.status != "active":
-                    active_count = Session.objects.filter(company=request.company, status="active").count()
-                    company_tier = _get_effective_company_tier(request.company)
-                    if company_tier == "free" and active_count >= 1:
-                        return JsonResponse(error_response("Starter (Free) plan is limited to 1 active session. Please upgrade your plan to activate more sessions."), status=403)
-                    elif company_tier == "business" and active_count >= 5:
-                        return JsonResponse(error_response("Business plan is limited to 5 active sessions. Please upgrade to Enterprise plan to activate more sessions."), status=403)
-                    became_active = True
-                session.status = data["status"]
 
             session.updated_at = timezone.now()
             session.save()
+            invalidate_public_jobs_cache()
 
             if became_active and session.job_title != "Smart Analyzer Session":
                 try:
@@ -395,6 +518,7 @@ def session_detail(request, session_id):
                 "message": "Session updated",
                 "id": str(session.id),
                 "name": session.name,
+                "status": session.status,
                 "updated_at": session.updated_at.isoformat()
             }))
 
@@ -412,6 +536,7 @@ def session_detail(request, session_id):
 
             if hard_delete:
                 session.delete()
+                invalidate_public_jobs_cache()
                 return JsonResponse(success_response({"message": "Session deleted"}))
 
             if delete_candidates:
@@ -419,6 +544,7 @@ def session_detail(request, session_id):
 
             session.status = "archived"
             session.save(update_fields=['status'])
+            invalidate_public_jobs_cache()
 
             return JsonResponse(success_response({"message": "Session archived"}))
 
@@ -454,26 +580,36 @@ def set_criteria(request, session_id):
             if not 0.98 <= total <= 1.02:
                 return JsonResponse(error_response(f"Weights must sum to 1.0, got {total:.2f}"), status=400)
 
-        criteria = {
-            "required_skills": data.get("required_skills", []),
-            "nice_to_have": data.get("nice_to_have", []),
-            "preferred_locations": data.get("preferred_locations", []),
-            "min_experience": data.get("min_experience", 0),
-            "min_match_score": data.get("min_match_score", 0),
+        criteria = dict(session.criteria) if isinstance(session.criteria, dict) else {}
+        criteria.update({
+            "required_skills": data.get("required_skills", criteria.get("required_skills", [])),
+            "nice_to_have": data.get("nice_to_have", criteria.get("nice_to_have", [])),
+            "preferred_locations": data.get("preferred_locations", criteria.get("preferred_locations", [])),
+            "min_experience": data.get("min_experience", criteria.get("min_experience", 0)),
+            "min_match_score": data.get("min_match_score", criteria.get("min_match_score", 0)),
             "weights": weights,
-            "salary_min": data.get("salary_min"),
-            "salary_max": data.get("salary_max"),
-            "salary_currency": data.get("salary_currency", "INR"),
-        }
+            "salary_min": data["salary_min"] if "salary_min" in data else criteria.get("salary_min"),
+            "salary_max": data["salary_max"] if "salary_max" in data else criteria.get("salary_max"),
+            "salary_currency": data.get("salary_currency") or criteria.get("salary_currency") or "INR",
+        })
+        if "employment_type" in data and data["employment_type"] is not None:
+            emp_val = str(data["employment_type"]).strip()
+            if emp_val:
+                criteria["employment_type"] = emp_val
+        if "workplace_type" in data and data["workplace_type"] is not None:
+            wp_val = str(data["workplace_type"]).strip()
+            if wp_val:
+                criteria["workplace_type"] = wp_val
         session.criteria = criteria
         if "salary_min" in data or "min_salary" in data:
-            session.min_salary = data.get("salary_min") if data.get("salary_min") is not None else data.get("min_salary")
+            session.min_salary = data["salary_min"] if "salary_min" in data else data["min_salary"]
         if "salary_max" in data or "max_salary" in data:
-            session.max_salary = data.get("salary_max") if data.get("salary_max") is not None else data.get("max_salary")
+            session.max_salary = data["salary_max"] if "salary_max" in data else data["max_salary"]
         if "salary_currency" in data and data["salary_currency"]:
             session.salary_currency = data["salary_currency"]
         session.updated_at = timezone.now()
         session.save()
+        invalidate_public_jobs_cache()
 
         candidate_count = Candidate.objects.filter(session_id=session.id).count()
         if candidate_count > 0:

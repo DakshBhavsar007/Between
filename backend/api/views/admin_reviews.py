@@ -110,6 +110,14 @@ def reviews_list(request):
             return _err_resp(exc)
         qs = qs.filter(round__session_id=session_id)
 
+    candidate_id = (request.GET.get("candidate_id") or "").strip()
+    if candidate_id:
+        try:
+            candidate_id = validate_attempt_uuid(candidate_id, "candidate_id")
+        except ResultReleaseError as exc:
+            return _err_resp(exc)
+        qs = qs.filter(candidate_id=candidate_id)
+
     round_type = (request.GET.get("round_type") or "").strip().lower()
     if round_type:
         if round_type not in {"mcq", "coding", "interview", "human_interview"}:
@@ -215,7 +223,7 @@ def review_verify_coding(request, attempt_id):
             actor_email=getattr(request, "admin_email", "unknown"),
             actor_role=getattr(request, "admin_role", "reviewer"),
             score=data.get("score"),
-            note=data.get("note") or data.get("reason") or "",
+            note=data.get("note") or data.get("notes") or data.get("reason") or "",
             confirmed=data.get("confirmed") is True,
             session_id=data.get("session_id") or None,
             ip_address=_client_ip(request),

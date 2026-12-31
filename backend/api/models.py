@@ -1090,6 +1090,7 @@ class RecruitmentEmailLog(models.Model):
         ("queued", "Queued"),
         ("sent", "Sent"),
         ("failed", "Failed"),
+        ("unknown", "Unknown Delivery"),
         ("test", "Test Sent"),
     ]
 
@@ -1468,3 +1469,130 @@ class DataDeletionRequest(models.Model):
     class Meta:
         db_table = "data_deletion_requests"
         ordering = ["-requested_at"]
+
+
+# ─── Human Interview Scheduling & Structured Feedback (Phase 3L) ─────────────
+
+class InterviewMode(models.TextChoices):
+    VIDEO = "video", "Video Call"
+    PHONE = "phone", "Phone Call"
+    IN_PERSON = "in_person", "In Person"
+
+
+class InterviewStatus(models.TextChoices):
+    SCHEDULED = "scheduled", "Scheduled"
+    RESCHEDULED = "rescheduled", "Rescheduled"
+    COMPLETED = "completed", "Completed"
+    CANCELLED = "cancelled", "Cancelled"
+    NO_SHOW = "no_show", "No Show"
+
+
+class InterviewRecommendation(models.TextChoices):
+    STRONG_YES = "strong_yes", "Strong Yes"
+    YES = "yes", "Yes"
+    NEUTRAL = "neutral", "Neutral"
+    NO = "no", "No"
+    STRONG_NO = "strong_no", "Strong No"
+
+
+class Interview(models.Model):
+    """Per-candidate scheduled human interview with optimistic locking & history."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate = models.ForeignKey(
+        Candidate, on_delete=models.CASCADE, related_name="interviews", db_column="candidate_id"
+    )
+    session = models.ForeignKey(
+        Session, on_delete=models.CASCADE, related_name="interviews", db_column="session_id"
+    )
+    session_round = models.ForeignKey(
+        SessionRound,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="scheduled_interviews",
+        db_column="session_round_id",
+    )
+    round_label = models.CharField(max_length=120, default="Human Interview")
+    scheduled_at = models.DateTimeField(db_index=True)
+    duration_minutes = models.PositiveIntegerField(default=45)
+    timezone_name = models.CharField(max_length=64, default="Asia/Kolkata")
+    mode = models.CharField(max_length=20, choices=InterviewMode.choices, default=InterviewMode.VIDEO)
+    meeting_url = models.URLField(max_length=500, blank=True, default="")
+    location = models.CharField(max_length=255, blank=True, default="")
+    instructions = models.TextField(blank=True, default="")
+    interviewer = models.ForeignKey(
+        AdminUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="assigned_interviews",
+        db_column="interviewer_id",
+    )
+    interviewer_email = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    interviewer_name = models.CharField(max_length=255, blank=True, default="")
+    status = models.CharField(
+        max_length=20,
+        choices=InterviewStatus.choices,
+        default=InterviewStatus.SCHEDULED,
+        db_index=True,
+    )
+    cancel_reason = models.TextField(blank=True, default="")
+    rescheduled_from = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="rescheduled_to",
+        db_column="rescheduled_from_id",
+    )
+    scheduled_by = models.CharField(max_length=255, blank=True, default="")
+    version = models.PositiveIntegerField(default=1)
+    idempotency_key = models.CharField(max_length=128, null=True, blank=True, unique=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "recruitment_interviews"
+        ordering = ["-scheduled_at"]
+        indexes = [
+            models.Index(fields=["candidate", "status", "scheduled_at"], name="idx_intv_cand_stat_at"),
+            models.Index(fields=["interviewer_email", "scheduled_at"], name="idx_intv_intwr_at"),
+        ]
+
+    def __str__(self):
+        return f"{self.round_label} ({self.status}) for {self.candidate_id}"
+
+
+class InterviewFeedback(models.Model):
+    """Structured internal interviewer feedback (never exposed to candidates)."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    interview = models.ForeignKey(
+        Interview, on_delete=models.CASCADE, related_name="feedback_entries", db_column="interview_id"
+    )
+    author = models.ForeignKey(
+        AdminUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="interview_feedback",
+        db_column="author_id",
+    )
+    author_email = models.CharField(max_length=255)
+    author_name = models.CharField(max_length=255, blank=True, default="")
+    author_role = models.CharField(max_length=50, default="reviewer")
+    score = models.FloatField(null=True, blank=True)
+    recommendation = models.CharField(max_length=24, choices=InterviewRecommendation.choices)
+    strengths = models.TextField(blank=True, default="")
+    concerns = models.TextField(blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    is_internal = models.BooleanField(default=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "recruitment_interview_feedback"
+        ordering = ["-updated_at"]
+        unique_together = [("interview", "author_email")]
+
+    def __str__(self):
+        return f"Feedback by {self.author_email} ({self.recommendation}) on {self.interview_id}"

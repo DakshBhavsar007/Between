@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   AlertTriangle,
+  GitMerge,
   X,
 } from 'lucide-react';
 import { adminPipelineAPI } from '../../lib/api';
@@ -41,7 +42,12 @@ function shortDate(iso) {
   }
 }
 
-export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
+export default function AdminPipelineTab({
+  adminToken,
+  onPrepareEmail,
+  onOpenProctoring,
+  onOpenReviews,
+}) {
   const [meta, setMeta] = useState(null);
   const [items, setItems] = useState([]);
   const [stageCounts, setStageCounts] = useState({});
@@ -75,6 +81,18 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
   const [dropOverride, setDropOverride] = useState(false);
   const [dropError, setDropError] = useState('');
   const [dropSubmitting, setDropSubmitting] = useState(false);
+
+  // Manual duplicate merge modal state
+  const [showMergeModal, setShowMergeModal] = useState(false);
+  const [mergeSessionId, setMergeSessionId] = useState('');
+  const [mergeCandidates, setMergeCandidates] = useState([]);
+  const [mergeLoadingCandidates, setMergeLoadingCandidates] = useState(false);
+  const [mergeTargetId, setMergeTargetId] = useState('');
+  const [mergeSourceId, setMergeSourceId] = useState('');
+  const [mergeReason, setMergeReason] = useState('');
+  const [mergeConfirmed, setMergeConfirmed] = useState(false);
+  const [mergeError, setMergeError] = useState('');
+  const [mergeSubmitting, setMergeSubmitting] = useState(false);
 
   const coreStages = meta?.core_stages || [];
   const outcomeStages = meta?.outcome_stages || [];
@@ -207,6 +225,91 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
     setPage(1);
   };
 
+  const loadMergeCandidates = useCallback(async (sid) => {
+    if (!sid) {
+      setMergeCandidates([]);
+      return;
+    }
+    setMergeLoadingCandidates(true);
+    setMergeError('');
+    try {
+      const res = await adminPipelineAPI.listCandidates(
+        { session_id: sid, page: 1, page_size: 100 },
+        adminToken
+      );
+      setMergeCandidates(res.items || []);
+    } catch (err) {
+      setMergeError(err.message || 'Failed to load candidates for this session.');
+      setMergeCandidates([]);
+    } finally {
+      setMergeLoadingCandidates(false);
+    }
+  }, [adminToken]);
+
+  const openMergeModal = () => {
+    const initialSid = sessionId || meta?.sessions?.[0]?.id || '';
+    setMergeSessionId(initialSid);
+    setMergeTargetId('');
+    setMergeSourceId('');
+    setMergeReason('');
+    setMergeConfirmed(false);
+    setMergeError('');
+    setShowMergeModal(true);
+    if (initialSid) loadMergeCandidates(initialSid);
+  };
+
+  const handleMergeSessionChange = (sid) => {
+    setMergeSessionId(sid);
+    setMergeTargetId('');
+    setMergeSourceId('');
+    setMergeConfirmed(false);
+    setMergeError('');
+    loadMergeCandidates(sid);
+  };
+
+  const handleMergeSubmit = async (e) => {
+    e.preventDefault();
+    setMergeError('');
+    if (!mergeSessionId || !mergeTargetId || !mergeSourceId) {
+      setMergeError('Select a session, target candidate, and source candidate.');
+      return;
+    }
+    if (mergeTargetId === mergeSourceId) {
+      setMergeError('Target and source must be two distinct candidates.');
+      return;
+    }
+    if (mergeReason.trim().length < 5) {
+      setMergeError('Please enter a merge reason (at least 5 characters).');
+      return;
+    }
+    if (!mergeConfirmed) {
+      setMergeError('Please confirm the merge before proceeding.');
+      return;
+    }
+    setMergeSubmitting(true);
+    try {
+      const res = await adminPipelineAPI.mergeCandidates(
+        {
+          session_id: mergeSessionId,
+          target_candidate_id: mergeTargetId,
+          source_candidate_id: mergeSourceId,
+          reason: mergeReason.trim(),
+        },
+        adminToken
+      );
+      const summary = res?.merge_summary || {};
+      toast.success(
+        `Merged duplicate into target (${summary.moved_attempts || 0} attempt(s), ${summary.moved_interviews || 0} interview(s), ${summary.moved_applications || 0} application(s) preserved).`
+      );
+      setShowMergeModal(false);
+      await loadCandidates();
+    } catch (err) {
+      setMergeError(err.message || 'Merge failed.');
+    } finally {
+      setMergeSubmitting(false);
+    }
+  };
+
   if (permissionDenied) {
     return (
       <div role="alert" className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-10 text-center space-y-2">
@@ -272,19 +375,28 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
           </button>
 
           {permissions.can_manage && (
-            <button
-              type="button"
-              onClick={() => setShowAddModal(true)}
-              className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow flex items-center gap-1.5"
-            >
-              <Plus className="w-4 h-4" /> Add Candidate
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={openMergeModal}
+                className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+              >
+                <GitMerge className="w-3.5 h-3.5" /> Merge Duplicate
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(true)}
+                className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" /> Add Candidate
+              </button>
+            </>
           )}
         </div>
       </div>
 
       {/* Filters */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 p-3.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 text-xs">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5 p-3.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 text-xs">
         <div className="relative lg:col-span-2">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
@@ -318,6 +430,20 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
           <option value="">All Stages</option>
           {allStages.map((s) => (
             <option key={s.id} value={s.id}>{s.label}</option>
+          ))}
+        </select>
+
+        <select
+          aria-label="Filter by assigned recruiter"
+          value={assignedFilter}
+          onChange={(e) => { setAssignedFilter(e.target.value); setPage(1); }}
+          className="rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-slate-900 dark:text-zinc-100"
+        >
+          <option value="">All Recruiters</option>
+          {(meta?.assignable_recruiters || []).map((r) => (
+            <option key={r.email} value={r.email}>
+              {r.full_name || r.email}
+            </option>
           ))}
         </select>
 
@@ -393,7 +519,23 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
           </p>
         </div>
       ) : viewMode === 'kanban' ? (
-        <div className="overflow-x-auto pb-3">
+        <div className="space-y-2.5">
+          {total > items.length && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                Showing {items.length} of {total} — switch to Table view to paginate all
+              </span>
+              <button
+                type="button"
+                onClick={() => { setViewMode('table'); setPage(1); }}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+              >
+                Switch to Table
+              </button>
+            </div>
+          )}
+          <div className="overflow-x-auto pb-3">
           <div className="grid grid-flow-col auto-cols-[minmax(250px,1fr)] gap-3 min-w-max">
             {coreStages.map((stage) => {
               const colCards = groupedByStage[stage.id] || [];
@@ -463,6 +605,7 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
               );
             })}
           </div>
+        </div>
         </div>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-zinc-800">
@@ -588,6 +731,142 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
         </div>
       )}
 
+      {showMergeModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleMergeSubmit}
+            className="w-full max-w-lg bg-white dark:bg-[#121217] border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <GitMerge className="w-4 h-4 text-blue-500" /> Merge Duplicate Candidates
+                </h4>
+                <p className="text-slate-500 dark:text-zinc-400 mt-0.5">
+                  Same-session manual merge only. Source is archived while attempts, interviews, notes, and applications move to target.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMergeModal(false)}
+                aria-label="Close merge modal"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {mergeError && (
+              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 dark:bg-red-950/40 dark:border-red-900/60 px-3 py-2 text-red-700 dark:text-red-300">
+                {mergeError}
+              </div>
+            )}
+
+            <label className="block space-y-1">
+              <span className="font-semibold text-slate-600 dark:text-zinc-300">Recruitment Session *</span>
+              <select
+                required
+                value={mergeSessionId}
+                onChange={(e) => handleMergeSessionChange(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-slate-900 dark:text-zinc-100"
+              >
+                <option value="">Select session...</option>
+                {(meta?.sessions || []).map((s) => (
+                  <option key={s.id} value={s.id}>{s.job_title} ({s.name})</option>
+                ))}
+              </select>
+            </label>
+
+            {mergeLoadingCandidates ? (
+              <p className="text-slate-500 dark:text-zinc-400 py-2">Loading session candidates...</p>
+            ) : (
+              <>
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-600 dark:text-zinc-300">Target Candidate (Keep) *</span>
+                  <select
+                    required
+                    value={mergeTargetId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMergeTargetId(val);
+                      if (val && val === mergeSourceId) setMergeSourceId('');
+                    }}
+                    className="w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-slate-900 dark:text-zinc-100"
+                  >
+                    <option value="">Select target candidate to keep...</option>
+                    {mergeCandidates.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.normalized_email || c.email}) — {c.pipeline_stage_label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-600 dark:text-zinc-300">Source Candidate (Merge & Archive) *</span>
+                  <select
+                    required
+                    value={mergeSourceId}
+                    onChange={(e) => setMergeSourceId(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-slate-900 dark:text-zinc-100"
+                  >
+                    <option value="">Select duplicate candidate to merge...</option>
+                    {mergeCandidates
+                      .filter((c) => c.id !== mergeTargetId)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.normalized_email || c.email}) — {c.pipeline_stage_label}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              </>
+            )}
+
+            <label className="block space-y-1">
+              <span className="font-semibold text-slate-600 dark:text-zinc-300">Reason (min 5 characters) *</span>
+              <textarea
+                rows={2}
+                required
+                value={mergeReason}
+                onChange={(e) => setMergeReason(e.target.value)}
+                placeholder="e.g. Same applicant submitted with alternate email, verified by phone and interview."
+                className="w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-slate-900 dark:text-zinc-100"
+              />
+            </label>
+
+            <label className="flex items-start gap-2 cursor-pointer text-slate-600 dark:text-zinc-300">
+              <input
+                type="checkbox"
+                checked={mergeConfirmed}
+                onChange={(e) => setMergeConfirmed(e.target.checked)}
+                className="h-4 w-4 rounded mt-0.5"
+              />
+              <span>
+                I confirm these records represent the same candidate. The source record will be archived and cannot be merged again.
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setShowMergeModal(false)}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={mergeSubmitting || mergeLoadingCandidates || !mergeConfirmed}
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold disabled:opacity-40"
+              >
+                {mergeSubmitting ? 'Merging...' : 'Confirm Merge'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {showAddModal && (
         <AddCandidateModal
           adminToken={adminToken}
@@ -614,6 +893,8 @@ export default function AdminPipelineTab({ adminToken, onPrepareEmail }) {
           onClose={() => setSelectedCandidateId(null)}
           onUpdated={() => loadCandidates()}
           onPrepareEmail={onPrepareEmail}
+          onOpenProctoring={onOpenProctoring}
+          onOpenReviews={onOpenReviews}
         />
       )}
     </div>

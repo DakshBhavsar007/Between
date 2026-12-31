@@ -326,8 +326,8 @@ def list_jobs(request):
         location = request.GET.get("location", "").strip().lower()
         job_type = request.GET.get("job_type", "").strip().lower()
         try:
-            page = int(request.GET.get("page", 1))
-            per_page = int(request.GET.get("per_page", 10))
+            page = max(1, int(request.GET.get("page", 1)))
+            per_page = max(1, min(int(request.GET.get("per_page", 10)), 100))
         except ValueError:
             page = 1
             per_page = 10
@@ -340,8 +340,49 @@ def list_jobs(request):
             q_filter = get_category_q_filter(search_target)
             sessions = sessions.filter(q_filter)
 
-        if location:
-            sessions = sessions.filter(Q(job_description__icontains=location) | Q(job_title__icontains=location))
+        if location or job_type:
+            norm_jt = job_type.replace("_", "-").replace(" ", "-") if job_type else ""
+            filtered_sessions = []
+            for s in sessions:
+                criteria = s.criteria if isinstance(s.criteria, dict) else {}
+                desc_lower = (s.job_description or "").lower()
+                title_lower = (s.job_title or "").lower()
+
+                if location:
+                    pref_locs = criteria.get("preferred_locations") or []
+                    if isinstance(pref_locs, str):
+                        pref_locs = [pref_locs]
+                    loc_match = any(location in str(loc).lower() for loc in pref_locs if loc)
+                    if not loc_match:
+                        crit_loc = str(criteria.get("location") or criteria.get("job_location") or "").lower()
+                        wp_type = str(criteria.get("workplace_type") or "").lower()
+                        work_loc = str(getattr(s, "work_location", None) or "").lower()
+                        loc_match = (
+                            location in crit_loc
+                            or location in wp_type
+                            or location in work_loc
+                            or location in desc_lower
+                            or location in title_lower
+                        )
+                    if not loc_match:
+                        continue
+
+                if norm_jt:
+                    crit_emp = str(criteria.get("employment_type") or "").strip().lower()
+                    if crit_emp:
+                        if norm_jt not in crit_emp.replace("_", "-").replace(" ", "-"):
+                            continue
+                    else:
+                        meta_emp = str(_parse_job_description_meta(s.job_description or "").get("employment_type") or "").strip().lower()
+                        if norm_jt not in meta_emp.replace("_", "-").replace(" ", "-") and job_type not in desc_lower:
+                            continue
+
+                filtered_sessions.append(s)
+                if len(filtered_sessions) >= 200:
+                    break
+            sessions_to_score = filtered_sessions
+        else:
+            sessions_to_score = list(sessions[:200])
 
         # Get seeker's applied session IDs
         applied_ids = set(
@@ -358,7 +399,7 @@ def list_jobs(request):
         jobs = []
         seeker_skills = seeker.skills if (seeker and hasattr(seeker, "skills") and seeker.skills) else []
 
-        for s in sessions[:200]:
+        for s in sessions_to_score:
             score = _compute_match_score(seeker_skills, s.inferred_skills, session_id=str(s.id), seeker=seeker, session=s) if seeker else None
             is_applied = str(s.id) in applied_ids
             is_saved = str(s.id) in saved_ids
@@ -1044,7 +1085,9 @@ def get_saved_jobs(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         seeker = request.seeker
-        saved_jobs_qs = SavedJob.objects.filter(seeker=seeker).select_related("session", "session__company")
+        saved_jobs_qs = SavedJob.objects.filter(
+            seeker=seeker, session__status="active"
+        ).select_related("session", "session__company")
         
         # Get seeker's applied session IDs
         applied_ids = set(

@@ -25,6 +25,7 @@ import json
 import os
 import secrets
 from typing import Dict, Optional, Tuple
+from urllib.parse import quote, urlparse
 import uuid
 
 from django.conf import settings
@@ -37,14 +38,79 @@ from api.models import (
     Candidate,
     ProctoringConsent,
     ProctoringRecording,
+    RoundType,
     SessionRound,
 )
 
 HASHED_SENTINEL_PREFIX = "hashed:"
 DEFAULT_INVITATION_EXPIRY_DAYS = 7
+MAX_INVITATION_EXPIRY_DAYS = 30
+DEFAULT_FRONTEND_URL = "https://between.indevs.in"
 LEGACY_PLAINTEXT_TOKENS_SETTING = "ALLOW_LEGACY_PLAINTEXT_TEST_TOKENS"
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes", "on"})
 SUBMITTED_STATUSES = frozenset({"submitted", "completed", "evaluated"})
+
+
+class InvitationServiceError(Exception):
+    """Structured domain error for assessment invitation lifecycle operations."""
+
+    def __init__(self, message: str, status_code: int = 400, code: str = "invitation_error"):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.code = code
+
+
+def validate_expiry_days(
+    raw_value,
+    default: int = DEFAULT_INVITATION_EXPIRY_DAYS,
+    min_days: int = 1,
+    max_days: int = MAX_INVITATION_EXPIRY_DAYS,
+) -> int:
+    if raw_value is None or raw_value == "":
+        return default
+    if isinstance(raw_value, bool):
+        raise InvitationServiceError(
+            f"expires_in_days must be an integer between {min_days} and {max_days}.",
+            400,
+            "invalid_expires_in_days",
+        )
+    try:
+        days = int(raw_value)
+    except (TypeError, ValueError):
+        raise InvitationServiceError(
+            f"expires_in_days must be an integer between {min_days} and {max_days}.",
+            400,
+            "invalid_expires_in_days",
+        )
+    if days < min_days or days > max_days:
+        raise InvitationServiceError(
+            f"expires_in_days must be between {min_days} and {max_days}.",
+            400,
+            "invalid_expires_in_days",
+        )
+    return days
+
+
+def build_assessment_url(raw_token: str) -> str:
+    """Build the candidate test-entry URL from FRONTEND_URL without logging raw_token."""
+    base = (
+        getattr(settings, "FRONTEND_URL", None)
+        or os.getenv("FRONTEND_URL")
+        or DEFAULT_FRONTEND_URL
+    )
+    base = str(base).strip().rstrip("/")
+    parsed = urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        base = DEFAULT_FRONTEND_URL
+    return f"{base}/test/entry?token={quote(raw_token, safe='')}"
+
+
+def _parse_attempt_uuid(attempt_id) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(attempt_id or "").strip())
+    except (ValueError, TypeError, AttributeError):
+        raise InvitationServiceError("Invalid attempt_id.", 400, "invalid_uuid")
 
 
 def _parse_bool_flag(value) -> bool:
@@ -188,6 +254,150 @@ def revoke_invitation(attempt: ApplicantRoundAttempt, reason: str = "") -> Appli
     attempt.token_revoked_reason = (reason or "Revoked by administrator")[:255]
     attempt.save(update_fields=["token_revoked_at", "token_revoked_reason"])
     return attempt
+
+
+def build_invitation_payload(
+    attempt: ApplicantRoundAttempt,
+    include_raw_token: Optional[str] = None,
+) -> Dict[str, object]:
+    """
+    Canonical invitation representation for admin APIs.
+    NEVER returns `access_token` or `token_hash`.
+    Includes one-time `raw_token` / `assessment_url` only when explicitly passed.
+    """
+    candidate = getattr(attempt, "candidate", None)
+    session_round = getattr(attempt, "round", None)
+    payload: Dict[str, object] = {
+        "attempt_id": str(attempt.id),
+        "candidate_id": str(attempt.candidate_id),
+        "candidate_name": (candidate.name or "") if candidate is not None else "",
+        "session_id": str(session_round.session_id) if session_round is not None else "",
+        "round_id": str(attempt.round_id),
+        "round_name": session_round.name if session_round is not None else "",
+        "round_type": session_round.round_type if session_round is not None else "",
+        "invitation_status": get_invitation_status(attempt),
+        "token_prefix": attempt.token_prefix or "",
+        "token_expires_at": attempt.token_expires_at.isoformat() if attempt.token_expires_at else None,
+        "token_revoked_at": attempt.token_revoked_at.isoformat() if attempt.token_revoked_at else None,
+        "token_revoked_reason": attempt.token_revoked_reason or "",
+        "submitted_at": attempt.submitted_at.isoformat() if attempt.submitted_at else None,
+        "locked_at": attempt.locked_at.isoformat() if attempt.locked_at else None,
+        "status": attempt.status,
+    }
+    if include_raw_token:
+        payload["raw_token"] = include_raw_token
+        payload["assessment_url"] = build_assessment_url(include_raw_token)
+    return payload
+
+
+def resend_round_invitation(
+    attempt_id,
+    *,
+    expires_in_days: int = DEFAULT_INVITATION_EXPIRY_DAYS,
+    reason: str = "",
+    actor_email: str = "",
+) -> Tuple[ApplicantRoundAttempt, str, str]:
+    """
+    Rotate an existing round invitation's token cleanly under row lock.
+    - Immediately invalidates the previous token (new SHA-256 hash + opaque sentinel).
+    - Clears revocation metadata and resets `token_expires_at`.
+    - Rejects deleted candidates (404), human_interview rounds (400), and
+      submitted/completed/evaluated/locked attempts (409).
+    - Returns `(attempt, raw_token, link)` ONCE ONLY. Never logs raw_token.
+    """
+    aid = _parse_attempt_uuid(attempt_id)
+    days = validate_expiry_days(expires_in_days, default=DEFAULT_INVITATION_EXPIRY_DAYS)
+    _ = (reason or "").strip()[:255]
+    _ = (actor_email or "").strip()[:255]
+
+    with transaction.atomic():
+        attempt = (
+            ApplicantRoundAttempt.objects.select_for_update()
+            .select_related("candidate", "round", "round__session")
+            .filter(id=aid)
+            .first()
+        )
+        if attempt is None:
+            raise InvitationServiceError("Invitation attempt not found.", 404, "attempt_not_found")
+        if attempt.candidate.deleted_at is not None:
+            raise InvitationServiceError("Candidate has been deleted.", 404, "candidate_deleted")
+        if str(attempt.candidate.session_id) != str(attempt.round.session_id):
+            raise InvitationServiceError("Candidate and round session mismatch.", 403, "session_mismatch")
+        if attempt.round.round_type == RoundType.HUMAN_INTERVIEW:
+            raise InvitationServiceError(
+                "Human interview rounds use Interview scheduling rather than assessment invitation links.",
+                400,
+                "unsupported_round_type",
+            )
+        if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
+            raise InvitationServiceError(
+                "Cannot resend invitation for a submitted, evaluated, or locked attempt.",
+                409,
+                "attempt_locked",
+            )
+
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hash_invitation_token(raw_token)
+        token_prefix = derive_token_prefix(raw_token)
+        opaque_placeholder = make_opaque_access_token(token_prefix)
+        new_expiry = timezone.now() + timedelta(days=days)
+
+        attempt.access_token = opaque_placeholder
+        attempt.token_hash = token_hash
+        attempt.token_prefix = token_prefix
+        attempt.token_revoked_at = None
+        attempt.token_revoked_reason = ""
+        attempt.token_expires_at = new_expiry
+        attempt.save(
+            update_fields=[
+                "access_token",
+                "token_hash",
+                "token_prefix",
+                "token_revoked_at",
+                "token_revoked_reason",
+                "token_expires_at",
+            ]
+        )
+
+    return attempt, raw_token, build_assessment_url(raw_token)
+
+
+def revoke_round_invitation(
+    attempt_id,
+    *,
+    reason: str = "",
+    actor_email: str = "",
+) -> ApplicantRoundAttempt:
+    """
+    Revoke an invitation inside `transaction.atomic()` + `select_for_update()`.
+    - Rejects deleted candidates (404) and already-submitted/locked attempts (409).
+    - Idempotent when already revoked (preserves original revocation timestamp/reason).
+    """
+    aid = _parse_attempt_uuid(attempt_id)
+    _ = (actor_email or "").strip()[:255]
+
+    with transaction.atomic():
+        attempt = (
+            ApplicantRoundAttempt.objects.select_for_update()
+            .select_related("candidate", "round", "round__session")
+            .filter(id=aid)
+            .first()
+        )
+        if attempt is None:
+            raise InvitationServiceError("Invitation attempt not found.", 404, "attempt_not_found")
+        if attempt.candidate.deleted_at is not None:
+            raise InvitationServiceError("Candidate has been deleted.", 404, "candidate_deleted")
+        if str(attempt.candidate.session_id) != str(attempt.round.session_id):
+            raise InvitationServiceError("Candidate and round session mismatch.", 403, "session_mismatch")
+        if attempt.locked_at is not None or attempt.status in SUBMITTED_STATUSES:
+            raise InvitationServiceError(
+                "Cannot revoke invitation for a submitted, evaluated, or locked attempt.",
+                409,
+                "attempt_locked",
+            )
+        if attempt.token_revoked_at is not None:
+            return attempt
+        return revoke_invitation(attempt, reason=reason)
 
 
 def resolve_attempt_by_token(

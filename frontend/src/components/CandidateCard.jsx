@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Mail, Phone, MapPin, Link2, Eye, X, CheckCircle, XCircle, Briefcase, GraduationCap, Award, Clock, ChevronDown, ChevronUp, ExternalLink, Sparkles, FileText } from 'lucide-react';
+import { Mail, Phone, MapPin, Link2, Eye, X, CheckCircle, XCircle, Briefcase, GraduationCap, Award, Clock, ChevronDown, ChevronUp, ExternalLink, Sparkles, FileText, AlertCircle } from 'lucide-react';
 
 // Inline SVG icons for Github and Linkedin (not available in this lucide-react version)
 const Github = ({ size = 16, className = '' }) => (
@@ -106,12 +106,28 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
   const score = candidate?.match_score || 0;
   const dashoffset = circumference - (score / 100 * circumference);
 
+  const PIPELINE_STAGE_LABELS = {
+    applied: "Applied",
+    aptitude: "Aptitude",
+    coding: "Coding",
+    ai_interview: "AI Interview",
+    human_interview: "Human Interview",
+    final_selection: "Final Selection",
+    offer: "Offer Extended",
+    hired: "Hired",
+    rejected: "Rejected",
+    withdrawn: "Withdrawn",
+    on_hold: "On Hold",
+  };
+  const pipelineStage = activeCandidate?.pipeline_stage || candidate?.pipeline_stage;
+  const pipelineStageLabel = pipelineStage ? (PIPELINE_STAGE_LABELS[pipelineStage] || pipelineStage.replace(/_/g, " ")) : null;
+
   const maxRound = rounds.length > 0 ? Math.max(...rounds.map(r => r.order || 1)) : 1;
   const currentRoundIndex = candidate?.round_index ?? candidate?.current_round_index ?? 0;
   const isLastRound = currentRoundIndex >= maxRound;
   const minScoreThreshold = candidate?.min_match_score ?? candidate?.session_min_score ?? 0;
   const isBelowMinScore = minScoreThreshold > 0 && score > 0 && score < minScoreThreshold;
-  const isHiredOrRejected = candidate?.status === "hired" || candidate?.status === "rejected" || isBelowMinScore;
+  const isHiredOrRejected = candidate?.status === "hired" || candidate?.status === "rejected";
 
   const [showOfferModal, setShowOfferModal] = useState(false);
 
@@ -184,7 +200,8 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
   const apiBase = API_HOST;
   const rawPhoto = activeCandidate?.photo_url || activeCandidate?.avatar_path || activeCandidate?.avatar_url || candidate?.photo_url || candidate?.avatar_path || candidate?.avatar_url;
   const photoUrl = rawPhoto ? (rawPhoto.startsWith('http') || rawPhoto.startsWith('data:') ? rawPhoto : `${apiBase}${rawPhoto.startsWith('/') ? '' : '/'}${rawPhoto}`) : null;
-  const resumeUrl = activeCandidate?.resume_url ? (activeCandidate.resume_url.startsWith('http') ? activeCandidate.resume_url : `${apiBase}${activeCandidate.resume_url}`) : null;
+  const rawResume = activeCandidate?.resume_url || candidate?.resume_url;
+  const resumeUrl = rawResume ? (rawResume.startsWith('http') ? rawResume : `${apiBase}${rawResume.startsWith('/') ? '' : '/'}${rawResume}`) : null;
 
   // Key Highlights logic
   const topMatched = activeCandidate?.matched_skills?.slice(0, 3) || [];
@@ -341,20 +358,37 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
           </div>
         )}
 
-        {/* BADGE + STATUS */}
-        <div className="mt-3 flex items-center justify-between">
+        {/* BADGE + PIPELINE STAGE + STATUS */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           {getBadge(score)}
-          {candidate?.status && candidate.status !== "new" && candidate.status !== "active" && (
-            <span className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded border ${
-              candidate.status === 'hired' ? 'bg-green-100 text-green-700 border-green-200' :
-              candidate.status === 'rejected' ? 'bg-red-100 text-red-700 border-red-200' :
-              candidate.status === 'forwarded' ? 'bg-blue-100 text-blue-700 border-blue-200' :
-              'bg-gray-100 text-gray-600 border-gray-200'
-            }`}>
-              {candidate.status}
-            </span>
-          )}
+          <div className="flex items-center gap-1.5">
+            {pipelineStageLabel && (
+              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded border bg-indigo-50 text-indigo-700 border-indigo-200">
+                {pipelineStageLabel}
+              </span>
+            )}
+            {candidate?.status && candidate.status !== "new" && candidate.status !== "active" && (
+              <span className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded border ${
+                candidate.status === 'hired' ? 'bg-green-100 text-green-700 border-green-200' :
+                candidate.status === 'rejected' ? 'bg-red-100 text-red-700 border-red-200' :
+                candidate.status === 'forwarded' ? 'bg-blue-100 text-blue-700 border-blue-200' :
+                candidate.status === 'on_hold' ? 'bg-amber-50 text-amber-700 border-amber-200' :
+                candidate.status === 'withdrawn' ? 'bg-slate-100 text-slate-600 border-slate-200' :
+                'bg-gray-100 text-gray-600 border-gray-200'
+              }`}>
+                {candidate.status.replace(/_/g, " ")}
+              </span>
+            )}
+          </div>
         </div>
+
+        {/* ADVISORY THRESHOLD BADGE (Human Review Only — Never Auto-Rejects) */}
+        {isBelowMinScore && !isHiredOrRejected && (
+          <div className="mt-2.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold flex items-center gap-1.5">
+            <AlertCircle size={13} className="text-amber-600 shrink-0" />
+            <span>Advisory: below {minScoreThreshold}% threshold — manual review recommended</span>
+          </div>
+        )}
 
         {/* ACTION BUTTONS */}
         <div className="mt-4 flex gap-2">
@@ -397,13 +431,6 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
               </motion.button>
             </>
           )}
-
-          {isBelowMinScore && (
-            <div className="flex-1 bg-red-50 border border-red-200 text-red-700 text-xs font-bold py-2 rounded-lg text-center flex items-center justify-center gap-1.5">
-              <XCircle size={14} className="text-red-500 shrink-0" />
-              Below Min Threshold ({minScoreThreshold}%) — Auto Rejected
-            </div>
-          )}
         </div>
       </motion.div>
 
@@ -438,47 +465,40 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
 
               <div className="flex-1 overflow-y-auto p-6 space-y-8 custom-scrollbar">
                 
-                {/* AI Insights Section */}
-                <section className="bg-white border border-gray-100 rounded-2xl p-5 shadow-[0_2px_8px_rgba(0,0,0,0.04)] space-y-4">
-                  <h3 className="text-sm font-bold text-[#2A2A2A] flex items-center gap-1.5 border-b border-gray-150 pb-2">
-                    <Sparkles size={16} className="text-accent" /> AI Insights
-                  </h3>
-                  
-                  {loadingDetails ? (
-                    <div className="space-y-3">
-                      <div className="h-16 bg-gray-50 animate-pulse rounded-xl" />
-                      <div className="h-12 bg-gray-50 animate-pulse rounded-xl" />
-                      <div className="h-16 bg-gray-50 animate-pulse rounded-xl" />
-                    </div>
-                  ) : (
-                    <>
-                      {/* Why Hire */}
+                {/* AI Insights Section (only rendered when real backend data is present) */}
+                {activeCandidate?.ai_insights && (
+                  activeCandidate.ai_insights.why_hire ||
+                  activeCandidate.ai_insights.risk_factors ||
+                  (Array.isArray(activeCandidate.ai_insights.skill_match_breakdown) && activeCandidate.ai_insights.skill_match_breakdown.length > 0)
+                ) && (
+                  <section className="bg-white border border-gray-100 rounded-2xl p-5 shadow-[0_2px_8px_rgba(0,0,0,0.04)] space-y-4">
+                    <h3 className="text-sm font-bold text-[#2A2A2A] flex items-center gap-1.5 border-b border-gray-150 pb-2">
+                      <Sparkles size={16} className="text-accent" /> AI Insights
+                    </h3>
+
+                    {activeCandidate.ai_insights.why_hire && (
                       <div className="bg-[#f4fbf7] border border-[#e2f5ec] rounded-xl p-3.5">
                         <h4 className="text-xs font-black text-[#15803d] uppercase tracking-wider mb-1.5">Why Hire?</h4>
                         <p className="text-xs text-gray-700 font-medium leading-relaxed">
-                          {activeCandidate?.ai_insights?.why_hire || 
-                           `Exhibits strong alignment in required technical skills with ${expYears} years of experience in the industry.`}
+                          {activeCandidate.ai_insights.why_hire}
                         </p>
                       </div>
+                    )}
 
-                      {/* Risk Factors */}
+                    {activeCandidate.ai_insights.risk_factors && (
                       <div className="bg-[#fff5f5] border border-[#ffe3e3] rounded-xl p-3.5">
                         <h4 className="text-xs font-black text-[#b91c1c] uppercase tracking-wider mb-1.5">Risk Factors</h4>
                         <p className="text-xs text-gray-700 font-medium leading-relaxed">
-                          {activeCandidate?.ai_insights?.risk_factors || 
-                           `May require onboarding support for specific team workflows. No major security or compatibility risks detected.`}
+                          {activeCandidate.ai_insights.risk_factors}
                         </p>
                       </div>
+                    )}
 
-                      {/* Skill Match Breakdown */}
+                    {Array.isArray(activeCandidate.ai_insights.skill_match_breakdown) && activeCandidate.ai_insights.skill_match_breakdown.length > 0 && (
                       <div className="bg-[#f8fafc] border border-[#f1f5f9] rounded-xl p-3.5 space-y-3">
                         <h4 className="text-xs font-black text-[#475569] uppercase tracking-wider">Skill Match Breakdown</h4>
                         <div className="space-y-2">
-                          {(activeCandidate?.ai_insights?.skill_match_breakdown || [
-                            { skill: matchedSkills[0] ? getSkillName(matchedSkills[0]) : "React / Frontend", percentage: activeCandidate?.skill_score || 96 },
-                            { skill: "Leadership", percentage: activeCandidate?.experience_score || 82 },
-                            { skill: "Cloud / DevOps", percentage: activeCandidate?.location_score || 61 }
-                          ]).map((item, idx) => {
+                          {activeCandidate.ai_insights.skill_match_breakdown.map((item, idx) => {
                             const barColors = ["bg-[#10b981]", "bg-[#3b82f6]", "bg-[#f59e0b]"];
                             const textColors = ["text-[#10b981]", "text-[#3b82f6]", "text-[#f59e0b]"];
                             const colorIdx = idx % barColors.length;
@@ -496,9 +516,32 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
                           })}
                         </div>
                       </div>
-                    </>
-                  )}
-                </section>
+                    )}
+                  </section>
+                )}
+
+                {loadingDetails && (
+                  <div className="space-y-3">
+                    <div className="h-14 bg-gray-50 animate-pulse rounded-xl" />
+                  </div>
+                )}
+
+                {resumeUrl && (
+                  <div className="flex items-center justify-between gap-3 bg-blue-50/60 border border-blue-100 rounded-xl p-3.5">
+                    <div className="flex items-center gap-2 text-xs font-bold text-blue-900">
+                      <FileText size={16} className="text-[#2563EB] shrink-0" />
+                      <span>Candidate Resume</span>
+                    </div>
+                    <a
+                      href={resumeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold transition-colors"
+                    >
+                      Open Resume <ExternalLink size={12} />
+                    </a>
+                  </div>
+                )}
 
                 {/* Summary */}
                 {summary && (
@@ -834,12 +877,16 @@ export default function CandidateCard({ candidate, sessionId, rounds = [], onAct
                       <span className="font-semibold text-[#2A2A2A] capitalize">{activeCandidate?.source || 'upload'}</span>
                     </div>
                     <div>
+                      <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider block mb-0.5">Pipeline Stage</span>
+                      <span className="font-semibold text-indigo-700">{pipelineStageLabel || 'Applied'}</span>
+                    </div>
+                    <div>
                       <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider block mb-0.5">Status</span>
                       <span className={`font-semibold capitalize ${
                         activeCandidate?.status === 'hired' ? 'text-green-600' :
                         activeCandidate?.status === 'rejected' ? 'text-red-600' :
                         'text-[#2A2A2A]'
-                      }`}>{activeCandidate?.status || 'new'}</span>
+                      }`}>{activeCandidate?.status ? activeCandidate.status.replace(/_/g, " ") : 'new'}</span>
                     </div>
                     <div>
                       <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider block mb-0.5">Current Round</span>

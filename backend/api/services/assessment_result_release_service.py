@@ -506,6 +506,7 @@ def serialize_review_detail(attempt: ApplicantRoundAttempt) -> dict:
             "score": attempt.human_interview_score,
             "notes": attempt.human_interview_notes or "",
             "scheduled_at": attempt.human_interview_scheduled_at.isoformat() if attempt.human_interview_scheduled_at else None,
+            "meeting_url": attempt.human_interview_meeting_url or "",
         } if rt == "human_interview" else None,
         "release": {
             "release_state": compute_release_state(attempt),

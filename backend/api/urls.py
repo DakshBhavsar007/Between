@@ -33,6 +33,8 @@ from api.views import (
     admin_pipeline,
     admin_reviews,
     admin_proctoring,
+    admin_invitations,
+    admin_interviews,
     documents,
     reviews,
 )
@@ -376,7 +378,9 @@ urlpatterns = [
     path('api/v1/admin/tickets/reply', admin_views.admin_ticket_reply, name='admin-ticket-reply'),
     path('api/v1/admin/tickets/unban', admin_views.admin_unban_from_ticket, name='admin-ticket-unban'),
     path('api/v1/admin/llm-status', admin_views.admin_llm_status, name='admin-llm-status'),
-    path('api/v1/admin/sessions', admin_views.admin_sessions_list, name='admin-sessions-list'),
+    path('api/v1/admin/sessions', admin_views.admin_session_root, name='admin-sessions-list'),
+    path('api/v1/admin/sessions/<str:session_id>', admin_views.admin_session_detail, name='admin-session-detail'),
+    path('api/v1/admin/sessions/<str:session_id>/rounds', admin_views.admin_session_rounds, name='admin-session-rounds'),
     path('api/v1/admin/audit-logs', admin_views.admin_audit_logs, name='admin-audit-logs'),
     path('api/v1/admin/groq-keys', admin_views.admin_groq_keys, name='admin-groq-keys'),
     path('api/v1/admin/gemini-projects', admin_views.admin_toggle_gemini_project, name='admin-gemini-projects'),
@@ -390,6 +394,7 @@ urlpatterns = [
     path('api/v1/admin/recruitment/mail/send-test', admin_mail_studio.recruitment_mail_send_test, name='admin-recruitment-mail-send-test'),
     path('api/v1/admin/recruitment/mail/send', admin_mail_studio.recruitment_mail_send, name='admin-recruitment-mail-send'),
     path('api/v1/admin/recruitment/mail/history', admin_mail_studio.recruitment_mail_history, name='admin-recruitment-mail-history'),
+    path('api/v1/admin/recruitment/mail/history/<str:log_id>/reconcile', admin_mail_studio.recruitment_mail_reconcile, name='admin-recruitment-mail-reconcile'),
     path('api/v1/admin/recruitment/storage-status', admin_mail_studio.recruitment_storage_status, name='admin-recruitment-storage-status'),
 
     # ── Admin Recruitment Pipeline (Phase 2) ──────────────────────────────────
@@ -399,9 +404,22 @@ urlpatterns = [
     path('api/v1/admin/recruitment/pipeline/candidates/merge', admin_pipeline.pipeline_merge_candidates, name='admin-pipeline-merge-candidates'),
     path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>', admin_pipeline.pipeline_candidate_detail, name='admin-pipeline-candidate-detail'),
     path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/transition', admin_pipeline.pipeline_candidate_transition, name='admin-pipeline-candidate-transition'),
+    path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/decision', admin_pipeline.pipeline_candidate_decision, name='admin-pipeline-candidate-decision'),
     path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/history', admin_pipeline.pipeline_candidate_history, name='admin-pipeline-candidate-history'),
     path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/assign', admin_pipeline.pipeline_candidate_assign, name='admin-pipeline-candidate-assign'),
     path('api/v1/admin/recruitment/pipeline/candidates/<str:cand_id>/notes', admin_pipeline.pipeline_candidate_notes, name='admin-pipeline-candidate-notes'),
+
+    # ── Admin Assessment Invitations (Phase 3L) ───────────────────────────────
+    path('api/v1/admin/recruitment/invitations', admin_invitations.admin_invitations_root, name='admin-invitations-root'),
+    path('api/v1/admin/recruitment/invitations/<str:attempt_id>/resend', admin_invitations.admin_invitation_resend, name='admin-invitation-resend'),
+    path('api/v1/admin/recruitment/invitations/<str:attempt_id>/revoke', admin_invitations.admin_invitation_revoke, name='admin-invitation-revoke'),
+
+    # ── Admin Human Interview Scheduling & Feedback (Phase 3L) ────────────────
+    path('api/v1/admin/recruitment/interviews', admin_interviews.admin_interviews_root, name='admin-interviews-root'),
+    path('api/v1/admin/recruitment/interviews/<str:interview_id>', admin_interviews.admin_interview_detail, name='admin-interview-detail'),
+    path('api/v1/admin/recruitment/interviews/<str:interview_id>/reschedule', admin_interviews.admin_interview_reschedule, name='admin-interview-reschedule'),
+    path('api/v1/admin/recruitment/interviews/<str:interview_id>/cancel', admin_interviews.admin_interview_cancel, name='admin-interview-cancel'),
+    path('api/v1/admin/recruitment/interviews/<str:interview_id>/feedback', admin_interviews.admin_interview_feedback, name='admin-interview-feedback'),
 
     # ── Admin Assessment Reviews & Result Release (Phase 3B) ──────────────────
     path('api/v1/admin/recruitment/reviews', admin_reviews.reviews_list, name='admin-reviews-list'),

@@ -644,17 +644,13 @@ export const publicAPI = {
   },
 
   // Reviews & Testimonials
-  listReviews: (params = {}) => {
-    const qs = new URLSearchParams(params).toString();
-    return publicReq('GET', `/api/v1/public/reviews${qs ? '?' + qs : ''}`);
-  },
-  getCompanyReviews: (id) => publicReq('GET', `/api/v1/public/companies/${id}/reviews`),
   getSeekerProfile: (id) => publicReq('GET', `/api/v1/public/seekers/${id}`),
   getDeveloperProfile: (id) => publicReq('GET', `/api/v1/public/developers/${id}`),
+  getCompanyReviews: (id) => publicReq('GET', `/api/v1/public/companies/${id}/reviews`),
 };
 
 export const roundsAPI = {
-  recommendRounds: (sessionId) => req("POST", `/sessions/${sessionId}/recommend-rounds`),
+  recommendRounds: (sessionId, body = null) => req("POST", `/sessions/${sessionId}/recommend-rounds`, body),
   createSessionRounds: (sessionId, rounds) => req("POST", `/sessions/${sessionId}/rounds`, { rounds }),
   getSessionRounds: (sessionId) => req("GET", `/sessions/${sessionId}/get-rounds`),
   getApplicantResults: (sessionId) => req("GET", `/sessions/${sessionId}/applicant-results`),
@@ -829,10 +825,66 @@ export const adminRecruitmentAPI = {
   sendTestMail: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/mail/send-test', payload, token),
   sendMail: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/mail/send', payload, token),
   getHistory: (params = {}, token) => {
-    const qs = new URLSearchParams(params).toString();
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
     return adminReq('GET', `/api/v1/admin/recruitment/mail/history${qs ? '?' + qs : ''}`, null, token);
   },
+  reconcileLog: (logId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/mail/history/${encodeURIComponent(logId)}/reconcile`, payload, token),
   getStorageStatus: (token) => adminReq('GET', '/api/v1/admin/recruitment/storage-status', null, token),
+};
+
+export const adminSessionsAPI = {
+  list: (params = {}, token) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
+    return adminReq('GET', `/api/v1/admin/sessions${qs ? '?' + qs : ''}`, null, token);
+  },
+  create: (payload, token) => adminReq('POST', '/api/v1/admin/sessions', payload, token),
+  get: (sessionId, token) => adminReq('GET', `/api/v1/admin/sessions/${encodeURIComponent(sessionId)}`, null, token),
+  update: (sessionId, payload, token) => adminReq('PATCH', `/api/v1/admin/sessions/${encodeURIComponent(sessionId)}`, payload, token),
+  remove: (sessionId, token) => adminReq('DELETE', `/api/v1/admin/sessions/${encodeURIComponent(sessionId)}`, null, token),
+  getRounds: (sessionId, token) => adminReq('GET', `/api/v1/admin/sessions/${encodeURIComponent(sessionId)}/rounds`, null, token),
+  saveRounds: (sessionId, rounds, token) => adminReq('POST', `/api/v1/admin/sessions/${encodeURIComponent(sessionId)}/rounds`, { rounds }, token),
+};
+
+export const adminInvitationsAPI = {
+  list: (params = {}, token) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/invitations${qs ? '?' + qs : ''}`, null, token);
+  },
+  issue: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/invitations', payload, token),
+  resend: (attemptId, payload = {}, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/invitations/${encodeURIComponent(attemptId)}/resend`, payload, token),
+  revoke: (attemptId, payload = {}, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/invitations/${encodeURIComponent(attemptId)}/revoke`, payload, token),
+};
+
+export const adminInterviewsAPI = {
+  list: (params = {}, token) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    }
+    const qs = new URLSearchParams(clean).toString();
+    return adminReq('GET', `/api/v1/admin/recruitment/interviews${qs ? '?' + qs : ''}`, null, token);
+  },
+  get: (interviewId, token) => adminReq('GET', `/api/v1/admin/recruitment/interviews/${encodeURIComponent(interviewId)}`, null, token),
+  schedule: (payload, token) => adminReq('POST', '/api/v1/admin/recruitment/interviews', payload, token),
+  update: (interviewId, payload, token) => adminReq('PATCH', `/api/v1/admin/recruitment/interviews/${encodeURIComponent(interviewId)}`, payload, token),
+  reschedule: (interviewId, payload, token) => adminReq('POST', `/api/v1/admin/recruitment/interviews/${encodeURIComponent(interviewId)}/reschedule`, payload, token),
+  cancel: (interviewId, payload, token) => adminReq('POST', `/api/v1/admin/recruitment/interviews/${encodeURIComponent(interviewId)}/cancel`, payload, token),
+  addFeedback: (interviewId, payload, token) => adminReq('POST', `/api/v1/admin/recruitment/interviews/${encodeURIComponent(interviewId)}/feedback`, payload, token),
 };
 
 export const adminPipelineAPI = {
@@ -859,6 +911,8 @@ export const adminPipelineAPI = {
     adminReq('POST', '/api/v1/admin/recruitment/pipeline/candidates/merge', payload, token),
   transitionStage: (candId, payload, token) =>
     adminReq('POST', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/transition`, payload, token),
+  recordDecision: (candId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/decision`, payload, token),
   getHistory: (candId, params = {}, token) => {
     const qs = new URLSearchParams(params).toString();
     return adminReq('GET', `/api/v1/admin/recruitment/pipeline/candidates/${encodeURIComponent(candId)}/history${qs ? '?' + qs : ''}`, null, token);
@@ -886,6 +940,8 @@ export const adminReviewsAPI = {
     const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return adminReq('GET', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}${qs}`, null, token);
   },
+  verifyCoding: (attemptId, payload, token) =>
+    adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/verify-coding`, payload, token),
   markEvaluated: (attemptId, payload, token) =>
     adminReq('POST', `/api/v1/admin/recruitment/reviews/${encodeURIComponent(attemptId)}/mark-evaluated`, payload, token),
   approveRelease: (attemptId, payload, token) =>

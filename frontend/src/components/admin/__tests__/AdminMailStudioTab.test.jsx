@@ -131,10 +131,14 @@ describe('AdminMailStudioTab', () => {
     expect(screen.getByText('Duplicates skipped: 1')).toBeInTheDocument();
     expect(screen.getByText('Invalid: 1')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText('Send to 2 Recipient(s)'));
+    fireEvent.click(screen.getByRole('button', { name: 'Review & Send (2)' }));
+    // Must require explicit confirmation modal before dispatching
+    expect(adminRecruitmentAPI.sendMail).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm & Send (2)' }));
     await waitFor(() => {
       expect(adminRecruitmentAPI.sendMail).toHaveBeenCalledTimes(1);
     });
+    expect(adminRecruitmentAPI.sendMail.mock.calls[0][0].confirmed).toBe(true);
     expect(await screen.findByText(/Dispatch Report \(zeptomail\)/)).toBeInTheDocument();
   });
 

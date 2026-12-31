@@ -1,9 +1,10 @@
 """
-Admin Mail Studio APIs (Phase 1)
-────────────────────────────────
+Admin Mail Studio APIs (Phase 1 / Phase 3L)
+───────────────────────────────────────────
 Editable recruitment email templates (8 types), HTML preview, test-send,
-bulk send with deduplication/validation/rate-limiting/partial-failure reporting,
-email send history, and honest Cloudflare R2 storage readiness status.
+confirmed bulk send with deduplication/validation/rate-limiting/FK checks/
+idempotency/unknown-delivery blocking, reconciliation endpoint, email send
+history, and honest Cloudflare R2 storage readiness status.
 """
 
 import json
@@ -26,12 +27,16 @@ from api.models import (
 from api.services.recruitment_email_service import (
     ALLOWED_TEMPLATE_VARIABLES,
     DEFAULT_TEMPLATE_MAP,
+    RecruitmentEmailError,
     dispatch_recruitment_emails,
     ensure_default_templates,
+    get_delivery_mode,
     is_safe_url,
     parse_and_validate_recipients,
+    reconcile_recruitment_email_log,
     render_recruitment_email,
     sanitize_template_html,
+    serialize_email_log,
     serialize_template,
 )
 from api.services.storage_status import calculate_recording_quota, get_r2_storage_status
@@ -42,6 +47,24 @@ logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 _VALID_TYPES = {c[0] for c in RecruitmentEmailTemplateType.choices}
+_VALID_HISTORY_STATUSES = {"queued", "sent", "failed", "unknown", "test"}
+
+
+def _client_ip(request) -> str:
+    return (
+        request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+        or request.META.get("REMOTE_ADDR", "")
+    )
+
+
+def _parse_json_dict(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 
 def _check_admin_mail_rate_limit(admin_email: str, bucket: str, limit: int, window_seconds: int):
@@ -133,7 +156,6 @@ def recruitment_templates_root(request):
     if request.method == "GET":
         ensure_default_templates()
         templates = EmailTemplate.objects.all().order_by("is_system_default", "name")
-        # Order system defaults in lifecycle order first
         order = {
             "aptitude": 1,
             "coding": 2,
@@ -156,10 +178,9 @@ def recruitment_templates_root(request):
         )
 
     if request.method == "POST":
-        try:
-            data = json.loads(request.body or "{}")
-        except json.JSONDecodeError:
-            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        data, err_resp = _parse_json_dict(request)
+        if err_resp is not None:
+            return err_resp
 
         slug = (data.get("slug") or "").strip().lower()
         name = (data.get("name") or "").strip()
@@ -220,10 +241,9 @@ def recruitment_template_detail(request, slug):
     if not tpl:
         return JsonResponse(error_response("Template not found"), status=404)
 
-    try:
-        data = json.loads(request.body or "{}")
-    except json.JSONDecodeError:
-        return JsonResponse(error_response("Invalid JSON body"), status=400)
+    data, err_resp = _parse_json_dict(request)
+    if err_resp is not None:
+        return err_resp
 
     if "name" in data and str(data["name"]).strip():
         tpl.name = str(data["name"]).strip()[:120]
@@ -296,10 +316,9 @@ def recruitment_mail_preview(request):
     """POST /api/v1/admin/recruitment/mail/preview — render safe HTML/text preview."""
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
-    try:
-        data = json.loads(request.body or "{}")
-    except json.JSONDecodeError:
-        return JsonResponse(error_response("Invalid JSON body"), status=400)
+    data, err_resp = _parse_json_dict(request)
+    if err_resp is not None:
+        return err_resp
 
     resolved = _resolve_template_payload(data)
     variables = _merge_variables(resolved["default_values"], data.get("variables") or {})
@@ -331,7 +350,7 @@ def recruitment_mail_preview(request):
 def recruitment_mail_send_test(request):
     """
     POST /api/v1/admin/recruitment/mail/send-test
-    Sends a single [TEST] email (no Candidate/Attempt rows created).
+    Sends a single [TEST] email (no Candidate/Attempt rows created) and reports delivery_mode.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -350,10 +369,9 @@ def recruitment_mail_send_test(request):
             status=429,
         )
 
-    try:
-        data = json.loads(request.body or "{}")
-    except json.JSONDecodeError:
-        return JsonResponse(error_response("Invalid JSON body"), status=400)
+    data, err_resp = _parse_json_dict(request)
+    if err_resp is not None:
+        return err_resp
 
     target_email = (data.get("test_email") or admin_email or "").strip().lower()
     try:
@@ -367,34 +385,50 @@ def recruitment_mail_send_test(request):
     if cta_url and not is_safe_url(cta_url):
         return JsonResponse(error_response("CTA URL must start with http:// or https://"), status=400)
 
-    dispatch = dispatch_recruitment_emails(
-        recipients=[{"name": (data.get("test_name") or "Admin Test").strip()[:120], "email": target_email}],
-        template_type=resolved["template_type"] if resolved["template_type"] in _VALID_TYPES else "custom",
-        template_slug=resolved["slug"],
-        subject_template=resolved["subject_template"],
-        body_html_template=resolved["body_html_template"],
-        body_text_template=resolved["body_text_template"],
-        base_variables=variables,
-        badge_text=resolved["name"],
-        cta_label=data.get("cta_label") or variables.get("action_label"),
-        cta_url=cta_url or None,
-        sent_by=admin_email,
-        is_test_send=True,
-    )
+    try:
+        dispatch = dispatch_recruitment_emails(
+            recipients=[{"name": (data.get("test_name") or "Admin Test").strip()[:120], "email": target_email}],
+            template_type=resolved["template_type"] if resolved["template_type"] in _VALID_TYPES else "custom",
+            template_slug=resolved["slug"],
+            subject_template=resolved["subject_template"],
+            body_html_template=resolved["body_html_template"],
+            body_text_template=resolved["body_text_template"],
+            base_variables=variables,
+            badge_text=resolved["name"],
+            cta_label=data.get("cta_label") or variables.get("action_label"),
+            cta_url=cta_url or None,
+            sent_by=admin_email,
+            is_test_send=True,
+            candidate_id=data.get("candidate_id"),
+            session_id=data.get("session_id"),
+            round_id=data.get("round_id"),
+            attempt_id=data.get("attempt_id"),
+        )
+    except RecruitmentEmailError as exc:
+        return JsonResponse(error_response(exc.message), status=exc.status_code)
 
     log_admin_action(
         request,
         "send_test_recruitment_mail",
         target_type="email_template",
         target_id=resolved["slug"],
-        details={"sent_count": dispatch["sent_count"], "failed_count": dispatch["failed_count"]},
+        details={
+            "sent_count": dispatch["sent_count"],
+            "failed_count": dispatch["failed_count"],
+            "unknown_count": dispatch["unknown_count"],
+            "delivery_mode": dispatch["delivery_mode"],
+            "provider": dispatch["provider"],
+        },
     )
 
-    status_code = 200 if dispatch["sent_count"] > 0 else 502
-    return JsonResponse(
-        success_response(dispatch) if status_code == 200 else error_response("Test email failed to dispatch."),
-        status=status_code,
+    if dispatch["sent_count"] > 0:
+        return JsonResponse(success_response(dispatch), status=200)
+    err_msg = (
+        "Test email delivery outcome is unknown. Check History before retrying."
+        if dispatch["unknown_count"] > 0
+        else "Test email failed to dispatch."
     )
+    return JsonResponse({"success": False, "error": err_msg, "data": dispatch}, status=502)
 
 
 @csrf_exempt
@@ -403,14 +437,26 @@ def recruitment_mail_send(request):
     """
     POST /api/v1/admin/recruitment/mail/send
     Single or bulk dispatch with:
-    - email format validation
-    - duplicate-recipient prevention
+    - explicit confirmed=True gate
+    - email format validation & duplicate-recipient prevention
     - batch size cap (RECRUITMENT_BULK_MAX_RECIPIENTS, default 50)
     - per-admin rate limit (5 batches / 5 min)
-    - partial-failure reporting
+    - validated optional FK linking (candidate_id, session_id, round_id, attempt_id)
+    - idempotency_key dedup & unknown-delivery retry blocking
+    - per-recipient structured reporting (sent, failed, unknown, blocked)
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
+
+    data, err_resp = _parse_json_dict(request)
+    if err_resp is not None:
+        return err_resp
+
+    if data.get("confirmed") is not True:
+        return JsonResponse(
+            error_response("Explicit confirmation is required before sending recruitment emails."),
+            status=400,
+        )
 
     admin_email = getattr(request, "admin_email", None) or "unknown"
     rl_state, retry_after = _check_admin_mail_rate_limit(admin_email, "bulk_send", limit=5, window_seconds=300)
@@ -425,11 +471,6 @@ def recruitment_mail_send(request):
             },
             status=429,
         )
-
-    try:
-        data = json.loads(request.body or "{}")
-    except json.JSONDecodeError:
-        return JsonResponse(error_response("Invalid JSON body"), status=400)
 
     parsed = parse_and_validate_recipients(data.get("recipients"))
     valid_recipients = parsed["valid"]
@@ -460,31 +501,50 @@ def recruitment_mail_send(request):
     if cta_url and not is_safe_url(cta_url):
         return JsonResponse(error_response("CTA URL must start with http:// or https://"), status=400)
 
-    dispatch = dispatch_recruitment_emails(
-        recipients=valid_recipients,
-        template_type=resolved["template_type"] if resolved["template_type"] in _VALID_TYPES else "custom",
-        template_slug=resolved["slug"],
-        subject_template=resolved["subject_template"],
-        body_html_template=resolved["body_html_template"],
-        body_text_template=resolved["body_text_template"],
-        base_variables=variables,
-        badge_text=resolved["name"],
-        cta_label=data.get("cta_label") or variables.get("action_label"),
-        cta_url=cta_url or None,
-        sent_by=admin_email,
-        is_test_send=False,
-    )
+    try:
+        dispatch = dispatch_recruitment_emails(
+            recipients=valid_recipients,
+            template_type=resolved["template_type"] if resolved["template_type"] in _VALID_TYPES else "custom",
+            template_slug=resolved["slug"],
+            subject_template=resolved["subject_template"],
+            body_html_template=resolved["body_html_template"],
+            body_text_template=resolved["body_text_template"],
+            base_variables=variables,
+            badge_text=resolved["name"],
+            cta_label=data.get("cta_label") or variables.get("action_label"),
+            cta_url=cta_url or None,
+            sent_by=admin_email,
+            is_test_send=False,
+            candidate_id=data.get("candidate_id"),
+            session_id=data.get("session_id"),
+            round_id=data.get("round_id"),
+            attempt_id=data.get("attempt_id"),
+            idempotency_key=data.get("idempotency_key"),
+        )
+    except RecruitmentEmailError as exc:
+        return JsonResponse(error_response(exc.message), status=exc.status_code)
 
     summary = {
         "total_input": parsed["total_input"],
         "unique_count": len(valid_recipients),
         "sent_count": dispatch["sent_count"],
         "failed_count": dispatch["failed_count"],
+        "unknown_count": dispatch["unknown_count"],
+        "blocked_count": dispatch["blocked_count"],
+        "replayed_count": dispatch["replayed_count"],
         "skipped_duplicates": parsed["skipped_duplicates"],
         "invalid_recipients": parsed["invalid"],
         "provider": dispatch["provider"],
+        "delivery_mode": dispatch["delivery_mode"],
         "results": dispatch["results"],
-        "partial_failure": dispatch["sent_count"] > 0 and dispatch["failed_count"] > 0,
+        "partial_failure": (
+            dispatch["sent_count"] > 0
+            and (
+                dispatch["failed_count"] > 0
+                or dispatch["unknown_count"] > 0
+                or dispatch["blocked_count"] > 0
+            )
+        ),
     }
 
     log_admin_action(
@@ -496,15 +556,36 @@ def recruitment_mail_send(request):
             "unique_count": summary["unique_count"],
             "sent_count": summary["sent_count"],
             "failed_count": summary["failed_count"],
+            "unknown_count": summary["unknown_count"],
+            "blocked_count": summary["blocked_count"],
+            "replayed_count": summary["replayed_count"],
             "skipped_duplicates_count": len(summary["skipped_duplicates"]),
             "invalid_count": len(summary["invalid_recipients"]),
             "provider": summary["provider"],
+            "delivery_mode": summary["delivery_mode"],
         },
     )
 
-    http_status = 200 if dispatch["sent_count"] > 0 else 502
-    if http_status == 200:
+    if dispatch["sent_count"] > 0:
         return JsonResponse(success_response(summary), status=200)
+    if dispatch["blocked_count"] > 0 and dispatch["failed_count"] == 0 and dispatch["unknown_count"] == 0:
+        return JsonResponse(
+            {
+                "success": False,
+                "error": "Recipient send blocked pending reconciliation of an unknown delivery.",
+                "data": summary,
+            },
+            status=409,
+        )
+    if dispatch["unknown_count"] > 0:
+        return JsonResponse(
+            {
+                "success": False,
+                "error": "Delivery status is unknown for one or more recipients. Reconcile in History before retrying.",
+                "data": summary,
+            },
+            status=502,
+        )
     return JsonResponse(
         {
             "success": False,
@@ -513,6 +594,35 @@ def recruitment_mail_send(request):
         },
         status=502,
     )
+
+
+@csrf_exempt
+@require_admin_role("super_admin", "hiring_manager")
+def recruitment_mail_reconcile(request, log_id):
+    """
+    POST /api/v1/admin/recruitment/mail/history/<log_id>/reconcile
+    Explicitly reconcile a RecruitmentEmailLog entry in 'unknown' status.
+    """
+    if request.method != "POST":
+        return JsonResponse(error_response("Method not allowed"), status=405)
+
+    data, err_resp = _parse_json_dict(request)
+    if err_resp is not None:
+        return err_resp
+
+    try:
+        updated = reconcile_recruitment_email_log(
+            log_id=log_id,
+            resolution=data.get("resolution") or "",
+            reason=data.get("reason") or "",
+            actor_email=getattr(request, "admin_email", "unknown"),
+            actor_role=getattr(request, "admin_role", "hiring_manager"),
+            ip_address=_client_ip(request),
+        )
+    except RecruitmentEmailError as exc:
+        return JsonResponse(error_response(exc.message), status=exc.status_code)
+
+    return JsonResponse(success_response(updated), status=200)
 
 
 @csrf_exempt
@@ -529,7 +639,7 @@ def recruitment_mail_history(request):
         qs = qs.filter(template_type=template_type)
 
     status_filter = (request.GET.get("status") or "").strip().lower()
-    if status_filter in {"queued", "sent", "failed", "test"}:
+    if status_filter in _VALID_HISTORY_STATUSES:
         qs = qs.filter(status=status_filter)
 
     include_tests = (request.GET.get("include_tests") or "true").strip().lower()
@@ -568,24 +678,7 @@ def recruitment_mail_history(request):
     offset = (page - 1) * page_size
     rows = qs[offset : offset + page_size]
 
-    items = [
-        {
-            "id": str(row.id),
-            "recipient_email": row.recipient_email,
-            "recipient_name": row.recipient_name,
-            "template_type": row.template_type,
-            "template_slug": row.template_slug,
-            "subject": row.subject,
-            "status": row.status,
-            "provider": row.provider,
-            "error_summary": row.error_summary,
-            "metadata": row.metadata or {},
-            "sent_by": row.sent_by,
-            "is_test_send": row.is_test_send,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        }
-        for row in rows
-    ]
+    items = [serialize_email_log(row) for row in rows]
 
     return JsonResponse(
         success_response({
@@ -602,7 +695,7 @@ def recruitment_mail_history(request):
 def recruitment_storage_status(request):
     """
     GET /api/v1/admin/recruitment/storage-status
-    Reports honest R2 readiness status + sample bitrate-derived quota calculations.
+    Reports honest R2 readiness status + email delivery mode + sample bitrate-derived quotas.
     """
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -612,6 +705,7 @@ def recruitment_storage_status(request):
         success_response({
             "storage": r2_status,
             "email_provider": (getattr(settings, "EMAIL_PROVIDER", "brevo") or "brevo"),
+            "delivery_mode": get_delivery_mode(),
             "default_from_email": getattr(settings, "DEFAULT_FROM_EMAIL", "Between AI <support@between.indevs.in>"),
             "default_location_mode": "required_gps",
             "supported_location_modes": ["off", "coarse_ip", "optional_gps", "required_gps"],

@@ -556,7 +556,8 @@ class Phase3C9SecurityAndWorkflowTests(unittest.TestCase):
         self.session.refresh_from_db()
         self.assertEqual(cand.status, "hired")
         self.assertEqual(app.status, "hired")
-        self.assertEqual(self.session.status, "completed")
+        # Phase 3L fix: hiring one candidate must NOT close the entire job session.
+        self.assertEqual(self.session.status, "active")
 
         resp_text = resp.content.decode("utf-8")
         log_text = "\n".join(logs.output)

@@ -60,40 +60,48 @@ export default function UserJobDetail() {
     const apiCall = hasSeekerToken ? seekerAPI.getJob(jobId) : publicAPI.getJob(jobId);
     apiCall
       .then((data) => {
-        let reqs = [];
-        if (data.skill_alignment?.missing) {
-          const isDictKeys = data.skill_alignment.missing.includes("inferred_role") || data.skill_alignment.missing.includes("required_skills");
-          if (isDictKeys && data.inferred_skills && typeof data.inferred_skills === "object") {
-            reqs = data.inferred_skills.required_skills || [];
-          } else {
-            reqs = data.skill_alignment.missing;
+        const normalizeSkill = (item) => {
+          if (typeof item === "string") return item.trim();
+          if (item && typeof item === "object") {
+            return String(item.canonical_skill || item.skill || item.raw_skill || item.name || "").trim();
           }
-        } else if (data.inferred_skills) {
-          if (Array.isArray(data.inferred_skills)) {
-            reqs = data.inferred_skills;
-          } else if (typeof data.inferred_skills === "object") {
-            reqs = data.inferred_skills.required_skills || [];
-          }
-        }
+          return "";
+        };
 
-        const inferredTags = Array.isArray(data.inferred_skills)
+        const inferredObj = data.inferred_skills && typeof data.inferred_skills === "object" && !Array.isArray(data.inferred_skills)
           ? data.inferred_skills
-          : (typeof data.inferred_skills === "object" ? (data.inferred_skills.required_skills || []) : []);
+          : null;
+        const rawInferredList = Array.isArray(data.inferred_skills)
+          ? data.inferred_skills
+          : (inferredObj?.required_skills || []);
+        const inferredTags = rawInferredList.map(normalizeSkill).filter(Boolean);
+
+        let reqs = [];
+        if (Array.isArray(data.skill_alignment?.missing)) {
+          const isDictKeys = data.skill_alignment.missing.includes("inferred_role") || data.skill_alignment.missing.includes("required_skills");
+          if (isDictKeys && inferredObj) {
+            reqs = (inferredObj.required_skills || []).map(normalizeSkill).filter(Boolean);
+          } else {
+            reqs = data.skill_alignment.missing.map(normalizeSkill).filter(Boolean);
+          }
+        } else if (inferredTags.length > 0) {
+          reqs = inferredTags;
+        }
 
         const mappedJob = {
           id: data.id,
-          companyId: data.company_id,
-          company: data.company_name,
+          companyId: data.company_id || null,
+          company: data.company_name || "Between Partner",
           title: data.job_title,
           location: data.location || "Remote",
           type: data.employment_type || "Full-time",
           posted: data.created_at ? new Date(data.created_at).toLocaleDateString() : "Just now",
           salary: data.salary_range || "Competitive",
-          description: data.full_description || data.job_description,
+          description: data.full_description || data.job_description || "",
           logoColor: "#4F46E5",
-          logoPath: data.company_logo_path,
+          logoPath: data.company_logo_path || null,
           responsibilities: data.responsibilities || 
-            (typeof data.inferred_skills === "object" ? data.inferred_skills.key_responsibilities : null) || [
+            (inferredObj && Array.isArray(inferredObj.key_responsibilities) ? inferredObj.key_responsibilities : null) || [
             "Analyze requirements and design system specifications",
             "Write high quality, testable, and self-documenting code",
             "Participate in design meetings and code reviews",
@@ -206,12 +214,19 @@ export default function UserJobDetail() {
         <div className="rounded-[2rem] border border-border bg-card p-6 sm:p-10">
           <div className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-5 sm:flex sm:items-center sm:justify-between">
             <div className="flex items-start gap-5 sm:items-center">
-              <CompanyLogo name={job.company} logoPath={job.logoPath} color={job.logoColor} size={72} />
+              <CompanyLogo name={job.company} logoPath={job.logoPath || undefined} color={job.logoColor} size={72} />
               <div className="min-w-0">
-                <Link to={`/jobs/companies/${job.companyId}`} className="text-sm font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1">
-                  <span>{job.company}</span>
-                  <VerifiedBadge size={16} title="Verified Employer" />
-                </Link>
+                {job.companyId ? (
+                  <Link to={`/jobs/companies/${job.companyId}`} className="text-sm font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1">
+                    <span>{job.company}</span>
+                    <VerifiedBadge size={16} title="Verified Employer" />
+                  </Link>
+                ) : (
+                  <span className="text-sm font-medium text-muted-foreground inline-flex items-center gap-1">
+                    <span>{job.company}</span>
+                    <VerifiedBadge size={16} title="Verified Employer" />
+                  </span>
+                )}
                 <h1 className="mt-1 font-display text-3xl font-semibold tracking-tight sm:text-4xl">{job.title}</h1>
                 <div className="mt-3 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
                   <span className="flex items-center gap-1.5"><MapPin className="h-4 w-4" />{job.location}</span>
@@ -416,18 +431,30 @@ export default function UserJobDetail() {
               </div>
             )}
 
-            <Link
-              to={`/jobs/companies/${job.companyId}`}
-              className="block rounded-3xl border border-border bg-card p-6 transition hover:google-shadow"
-            >
-              <div className="flex items-center gap-3">
-                <CompanyLogo name={job.company} logoPath={job.logoPath} color={job.logoColor} size={44} />
-                <div>
-                  <div className="font-display font-semibold">{job.company}</div>
-                  <div className="text-xs text-muted-foreground">View company profile</div>
+            {job.companyId ? (
+              <Link
+                to={`/jobs/companies/${job.companyId}`}
+                className="block rounded-3xl border border-border bg-card p-6 transition hover:google-shadow"
+              >
+                <div className="flex items-center gap-3">
+                  <CompanyLogo name={job.company} logoPath={job.logoPath || undefined} color={job.logoColor} size={44} />
+                  <div>
+                    <div className="font-display font-semibold">{job.company}</div>
+                    <div className="text-xs text-muted-foreground">View company profile</div>
+                  </div>
+                </div>
+              </Link>
+            ) : (
+              <div className="block rounded-3xl border border-border bg-card p-6">
+                <div className="flex items-center gap-3">
+                  <CompanyLogo name={job.company} logoPath={job.logoPath || undefined} color={job.logoColor} size={44} />
+                  <div>
+                    <div className="font-display font-semibold">{job.company}</div>
+                    <div className="text-xs text-muted-foreground">Verified hiring partner</div>
+                  </div>
                 </div>
               </div>
-            </Link>
+            )}
           </aside>
         </div>
       </section>

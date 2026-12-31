@@ -49,6 +49,10 @@ from api.services.assessment_invitation_service import (
     resolve_attempt_by_token,
     session_has_dependent_round_records,
 )
+from api.services.assessment_result_release_service import (
+    compute_release_state,
+    is_attempt_released_to_candidate,
+)
 from api.services.candidate_experience_service import (
     resolve_attempt_from_portal_launch_token,
 )
@@ -363,7 +367,7 @@ def _fallback_coding_problems(job_title):
                 "tags": item["tags"]
             }
         )
-        saved.append(problem)
+        saved.append({"slug": problem.slug, "difficulty": problem.difficulty})
     return saved
 
 
@@ -385,6 +389,233 @@ def auto_progress_candidate(candidate, session, round_score, attempt=None):
         getattr(candidate, "id", ""),
     )
     return build_advisory_result_note(round_score, passing_threshold)
+
+
+def configure_session_rounds_data(session, rounds_data):
+    """
+    Reusable helper for configuring SessionRound records for a session.
+    Preserves validation and the Phase 3A.2 409 destructive-replacement guard
+    when dependent recruitment records exist.
+
+    Returns:
+        (created_or_updated_rounds, status_code, error_message)
+    """
+    if not isinstance(rounds_data, list):
+        return None, 400, "rounds must be a list"
+
+    valid_round_types = set(RoundType.values)
+    normalized_specs = []
+    seen_round_numbers = set()
+
+    for idx, r in enumerate(rounds_data):
+        if not isinstance(r, dict):
+            return None, 400, f"Round at index {idx} must be an object"
+
+        name = str(r.get("name") or f"Round {idx + 1}").strip()[:100]
+        if not name:
+            name = f"Round {idx + 1}"
+
+        raw_round_type = (r.get("round_type") or "").strip().lower()
+        if not raw_round_type:
+            name_lower = name.lower()
+            if "mcq" in name_lower or "aptitude" in name_lower:
+                round_type = "mcq"
+            elif "coding" in name_lower or "programming" in name_lower:
+                round_type = "coding"
+            elif "human" in name_lower:
+                round_type = "human_interview"
+            else:
+                round_type = "interview"
+        else:
+            if raw_round_type not in valid_round_types:
+                return None, 400, f"Invalid round_type '{raw_round_type}' at index {idx}"
+            round_type = raw_round_type
+
+        try:
+            raw_tl = r.get("time_limit_minutes", 30)
+            if isinstance(raw_tl, bool):
+                raise ValueError("bool")
+            time_limit = int(raw_tl)
+            if time_limit <= 0:
+                return None, 400, f"time_limit_minutes must be positive at index {idx}"
+        except (TypeError, ValueError):
+            return None, 400, f"Invalid time_limit_minutes at index {idx}"
+
+        try:
+            raw_ps = r.get("passing_score", 50)
+            if isinstance(raw_ps, bool):
+                raise ValueError("bool")
+            passing_score = int(raw_ps)
+            if passing_score < 0 or passing_score > 100:
+                return None, 400, f"passing_score must be between 0 and 100 at index {idx}"
+        except (TypeError, ValueError):
+            return None, 400, f"Invalid passing_score at index {idx}"
+
+        try:
+            raw_order = r.get("order")
+            if raw_order is not None:
+                if isinstance(raw_order, bool):
+                    raise ValueError("bool")
+                round_num = int(raw_order)
+            else:
+                round_num = idx + 1
+            if round_num <= 0:
+                return None, 400, f"round order must be positive at index {idx}"
+        except (TypeError, ValueError):
+            return None, 400, f"Invalid round order at index {idx}"
+
+        if round_num in seen_round_numbers:
+            return None, 400, f"Duplicate round_number {round_num}"
+        seen_round_numbers.add(round_num)
+
+        mcq_count = 0
+        if round_type == "mcq":
+            try:
+                raw_mc = r.get("mcq_question_count", 30)
+                if isinstance(raw_mc, bool):
+                    raise ValueError("bool")
+                mcq_count = int(raw_mc)
+                if mcq_count <= 0:
+                    return None, 400, f"mcq_question_count must be positive at index {idx}"
+            except (TypeError, ValueError):
+                return None, 400, f"Invalid mcq_question_count at index {idx}"
+
+        custom_question_ids = r.get("custom_question_ids", []) or []
+        custom_slugs = r.get("custom_slugs", []) or []
+        coding_problems = r.get("coding_problems", []) if round_type == "coding" else []
+        interview_questions = r.get("interview_questions", []) if round_type == "interview" else []
+
+        if not isinstance(custom_question_ids, list) or not isinstance(custom_slugs, list):
+            return None, 400, f"custom_question_ids and custom_slugs must be lists at index {idx}"
+        if not isinstance(coding_problems, list) and coding_problems is not None:
+            return None, 400, f"coding_problems must be a list at index {idx}"
+        if not isinstance(interview_questions, list):
+            return None, 400, f"interview_questions must be a list at index {idx}"
+
+        human_interview_url = None
+        if round_type == "human_interview":
+            raw_hi_url = str(r.get("human_interview_url") or "").strip()
+            if raw_hi_url:
+                if not raw_hi_url.startswith("https://"):
+                    return None, 400, f"human_interview_url must use https:// at index {idx}"
+                human_interview_url = raw_hi_url
+
+        normalized_specs.append({
+            "round_type": round_type,
+            "round_num": round_num,
+            "name": name,
+            "time_limit": time_limit,
+            "passing_score": passing_score,
+            "mcq_count": mcq_count,
+            "custom_question_ids": custom_question_ids,
+            "custom_slugs": custom_slugs,
+            "coding_problems": coding_problems or [],
+            "interview_questions": interview_questions,
+            "human_interview_url": human_interview_url,
+            "human_interview_notes": str(r.get("human_interview_notes") or "") if round_type == "human_interview" else "",
+        })
+
+    session_id_str = str(session.id)
+
+    # Phase 3A.2: Prevent destructive cascade replacement when dependent recruitment
+    # records (attempts, invitations, submissions, proctoring consents/recordings) exist.
+    with transaction.atomic():
+        locked_session = Session.objects.select_for_update().get(id=session.id)
+        dep_counts = session_has_dependent_round_records(locked_session)
+        if dep_counts:
+            return (
+                None,
+                409,
+                "Cannot replace rounds because existing invitations, attempts, submissions, "
+                "or proctoring records depend on this session's rounds. "
+                "Update round metadata safely via PATCH /api/v1/sessions/<id> or create a new session.",
+            )
+
+        SessionRound.objects.filter(session=locked_session).delete()
+        created_rounds = []
+        for spec in normalized_specs:
+            round_type = spec["round_type"]
+
+            if spec["custom_question_ids"] and round_type == "mcq":
+                for qid in spec["custom_question_ids"]:
+                    try:
+                        q_uuid = uuid.UUID(str(qid))
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    mq = MCQQuestion.objects.filter(id=q_uuid).first()
+                    if mq:
+                        if not isinstance(mq.tags, list):
+                            mq.tags = []
+                        if session_id_str not in mq.tags:
+                            mq.tags.append(session_id_str)
+                            mq.save(update_fields=["tags"])
+
+            if spec["custom_slugs"] and round_type == "coding":
+                for slug in spec["custom_slugs"]:
+                    cp = CodingProblem.objects.filter(slug=slug).first()
+                    if cp:
+                        if not isinstance(cp.tags, list):
+                            cp.tags = []
+                        if session_id_str not in cp.tags:
+                            cp.tags.append(session_id_str)
+                            cp.save(update_fields=["tags"])
+
+            coding_problems = spec["coding_problems"] if round_type == "coding" else []
+            if round_type == "coding":
+                if spec["custom_slugs"]:
+                    coding_problems = [{"slug": slug, "difficulty": "medium"} for slug in spec["custom_slugs"]]
+                elif not coding_problems or len(coding_problems) <= 2:
+                    try:
+                        custom_probs = generate_coding_problems_for_job(
+                            locked_session.job_title, locked_session.job_description
+                        )
+                        if custom_probs:
+                            coding_problems = custom_probs
+                    except Exception as e:
+                        logger.error("Failed to generate custom coding problems (%s)", type(e).__name__)
+                        coding_problems = _fallback_coding_problems(locked_session.job_title)
+
+                if not coding_problems:
+                    coding_problems = _fallback_coding_problems(locked_session.job_title)
+
+            if coding_problems is None:
+                coding_problems = []
+
+            sr = SessionRound.objects.create(
+                session=locked_session,
+                round_type=round_type,
+                round_number=spec["round_num"],
+                name=spec["name"],
+                time_limit_minutes=spec["time_limit"],
+                mcq_question_count=spec["mcq_count"] if round_type == "mcq" else 0,
+                coding_problems=coding_problems,
+                interview_questions=spec["interview_questions"] if round_type == "interview" else [],
+                human_interview_url=spec["human_interview_url"],
+                human_interview_notes=spec["human_interview_notes"],
+                passing_score=spec["passing_score"],
+            )
+            created_rounds.append(sr)
+
+        # Keep legacy Session.rounds JSON synchronized with SessionRound rows so
+        # candidate-facing serialization (candidate_experience_service) always reflects
+        # configured rounds and approved/released feedback.
+        locked_session.rounds = [
+            {
+                "name": sr.name,
+                "order": sr.round_number,
+                "round_type": sr.round_type,
+                "passing_score": sr.passing_score,
+                "time_limit_minutes": sr.time_limit_minutes,
+                "interviewer": "",
+                "result_announcement_date": (
+                    sr.result_announce_at.isoformat() if sr.result_announce_at else None
+                ),
+            }
+            for sr in created_rounds
+        ]
+        locked_session.save(update_fields=["rounds", "updated_at"])
+
+    return created_rounds, 200, None
 
 
 @csrf_exempt
@@ -412,100 +643,24 @@ def create_session_rounds(request, session_id):
 
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON"), status=400)
         rounds_list = data.get("rounds", [])
     except Exception:
         return JsonResponse(error_response("Invalid JSON"), status=400)
 
-    # Phase 3A.2: Prevent destructive cascade replacement when dependent recruitment
-    # records (attempts, invitations, submissions, proctoring consents/recordings) exist.
-    with transaction.atomic():
-        locked_session = Session.objects.select_for_update().get(id=session.id)
-        dep_counts = session_has_dependent_round_records(locked_session)
-        if dep_counts:
+    created_rounds, status_code, error_msg = configure_session_rounds_data(session, rounds_list)
+    if error_msg is not None:
+        if status_code == 409:
             return JsonResponse(
                 {
-                    **error_response(
-                        "Cannot replace rounds because existing invitations, attempts, submissions, "
-                        "or proctoring records depend on this session's rounds. "
-                        "Update round metadata safely via PATCH /api/v1/sessions/<id> or create a new session."
-                    ),
+                    **error_response(error_msg),
                     "code": "destructive_round_replacement_blocked",
-                    "dependent_records": dep_counts,
+                    "dependent_records": session_has_dependent_round_records(session),
                 },
                 status=409,
             )
-        SessionRound.objects.filter(session=locked_session).delete()
-        created_rounds = []
-        for idx, r in enumerate(rounds_list):
-            round_type = r.get("round_type")
-            name = r.get("name", f"Round {idx+1}")
-            if not round_type:
-                name_lower = name.lower()
-                if "mcq" in name_lower or "aptitude" in name_lower:
-                    round_type = "mcq"
-                elif "coding" in name_lower or "programming" in name_lower:
-                    round_type = "coding"
-                else:
-                    round_type = "interview"
-            time_limit = int(r.get("time_limit_minutes", 30))
-
-            custom_question_ids = r.get("custom_question_ids", [])
-            if custom_question_ids and round_type == 'mcq':
-                from api.models import MCQQuestion
-                for qid in custom_question_ids:
-                    mq = MCQQuestion.objects.filter(id=qid).first()
-                    if mq:
-                        if not isinstance(mq.tags, list):
-                            mq.tags = []
-                        if session_id not in mq.tags:
-                            mq.tags.append(session_id)
-                            mq.save(update_fields=['tags'])
-
-            custom_slugs = r.get("custom_slugs", [])
-            if custom_slugs and round_type == 'coding':
-                from api.models import CodingProblem
-                for slug in custom_slugs:
-                    cp = CodingProblem.objects.filter(slug=slug).first()
-                    if cp:
-                        if not isinstance(cp.tags, list):
-                            cp.tags = []
-                        if session_id not in cp.tags:
-                            cp.tags.append(session_id)
-                            cp.save(update_fields=['tags'])
-
-            coding_problems = r.get("coding_problems", []) if round_type == 'coding' else []
-            if round_type == 'coding':
-                if custom_slugs:
-                    coding_problems = [{"slug": slug, "difficulty": "medium"} for slug in custom_slugs]
-                elif not coding_problems or len(coding_problems) <= 2:
-                    try:
-                        custom_probs = generate_coding_problems_for_job(locked_session.job_title, locked_session.job_description)
-                        if custom_probs:
-                            coding_problems = custom_probs
-                    except Exception as e:
-                        logger.error("Failed to generate custom coding problems (%s)", type(e).__name__)
-                        coding_problems = _fallback_coding_problems(locked_session.job_title)
-
-                if not coding_problems:
-                    coding_problems = _fallback_coding_problems(locked_session.job_title)
-
-            if coding_problems is None:
-                coding_problems = []
-
-            round_num = int(r.get("order")) if r.get("order") is not None else (idx + 1)
-
-            sr = SessionRound.objects.create(
-                session=locked_session,
-                round_type=round_type,
-                round_number=round_num,
-                name=name,
-                time_limit_minutes=time_limit,
-                mcq_question_count=int(r.get("mcq_question_count", 30)) if round_type == 'mcq' else 0,
-                coding_problems=coding_problems,
-                interview_questions=r.get("interview_questions", []) if round_type == 'interview' else [],
-                passing_score=int(r.get("passing_score", 50))
-            )
-            created_rounds.append(sr)
+        return JsonResponse(error_response(error_msg), status=status_code)
 
     # Phase 3A.1: Do NOT eagerly create hashed ApplicantRoundAttempt rows here.
     # Discarding the one-time raw token on round creation produces unusable dead
@@ -531,7 +686,7 @@ def get_session_rounds(request, session_id):
     if str(session.company_id) != str(request.company.id):
         return JsonResponse(error_response("Permission denied"), status=403)
 
-    rounds = SessionRound.objects.filter(session=session).order_safe() if hasattr(SessionRound.objects.filter(session=session), "order_safe") else SessionRound.objects.filter(session=session)
+    rounds = SessionRound.objects.filter(session=session).order_by("round_number")
     data = []
     for r in rounds:
         data.append({
@@ -613,7 +768,12 @@ def get_applicant_results(request, session_id):
     GET /api/v1/sessions/<session_id>/applicant-results
     Admin side detailed dashboard results for all candidates.
     """
-    session = Session.objects.filter(id=session_id).first()
+    try:
+        session_uuid = uuid.UUID(str(session_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid session ID"), status=400)
+
+    session = Session.objects.filter(id=session_uuid).first()
     if not session:
         return JsonResponse(error_response("Session not found"), status=404)
 
@@ -640,7 +800,8 @@ def get_applicant_results(request, session_id):
                 "mcq": a.mcq_score,
                 "coding": a.coding_score,
                 "interview": a.interview_score,
-                "proctoring": a.proctoring_score
+                "human_interview": a.human_interview_score,
+                "proctoring": a.proctoring_score,
             }
             primary_score = scores.get(a.round.round_type)
 
@@ -666,10 +827,14 @@ def get_applicant_results(request, session_id):
                 "interview_summary": a.interview_summary,
                 "interview_recommendation": a.interview_recommendation,
                 "interview_hiring_likelihood": a.interview_hiring_likelihood,
+                "human_interview_score": a.human_interview_score,
                 "proctoring_flags": a.proctoring_flags,
                 "proctoring_score": a.proctoring_score,
                 "token_prefix": a.token_prefix or "",
+                "token_expires_at": a.token_expires_at.isoformat() if a.token_expires_at else None,
                 "invitation_status": get_invitation_status(a),
+                "result_released": is_attempt_released_to_candidate(a),
+                "release_state": compute_release_state(a),
             })
 
         avg_score = round(overall_scores_sum / valid_scores_count, 2) if valid_scores_count > 0 else None
