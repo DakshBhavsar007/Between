@@ -47,12 +47,16 @@ def upload_resume(request):
         if file.size > 10 * 1024 * 1024:  # 10 MB
             return JsonResponse(error_response("File size must be under 10 MB"), status=400)
 
-        # Save file
+        # Save file safely inside seeker directory
+        from api.services.private_documents import DOC_EXTENSIONS, resolve_contained_path, safe_upload_filename
+        safe_name = safe_upload_filename(file.name, fallback="resume.pdf")
         seeker_dir = os.path.join(UPLOAD_DIR, "seekers", str(request.seeker.id))
         os.makedirs(seeker_dir, exist_ok=True)
 
-        fname = f"{uuid.uuid4()}_{file.name}"
-        file_path = os.path.join(seeker_dir, fname)
+        fname = f"{uuid.uuid4()}_{safe_name}"
+        file_path = resolve_contained_path(os.path.join(seeker_dir, fname), seeker_dir, DOC_EXTENSIONS)
+        if not file_path:
+            return JsonResponse(error_response("Invalid file format or filename"), status=400)
         with open(file_path, "wb+") as f:
             for chunk in file.chunks():
                 f.write(chunk)
@@ -86,7 +90,7 @@ def upload_resume(request):
             # Ensure normalized output is also flat strings
             normalized_skills = [flatten_skill(s) for s in normalized_skills if s]
         except Exception as norm_err:
-            logger.warning("Skill normalization failed: %s", norm_err)
+            logger.warning("Skill normalization failed (%s)", type(norm_err).__name__)
             normalized_skills = raw_skills_flat
 
         # Save to seeker account
@@ -115,8 +119,8 @@ def upload_resume(request):
         }))
 
     except Exception as e:
-        logger.error("Resume upload error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("upload_resume failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -140,8 +144,10 @@ def enhance_resume(request):
         if request.body:
             try:
                 body = _json.loads(request.body)
-            except Exception:
-                pass
+            except (_json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(body, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
 
         job_description = body.get("job_description", "")
 
@@ -156,8 +162,8 @@ def enhance_resume(request):
         return JsonResponse(success_response(result["data"]))
 
     except Exception as e:
-        logger.error("Resume enhance error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("enhance_resume failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -203,7 +209,15 @@ def download_enhanced_resume_file(request):
         template_type = "modern"
         
         if request.content_type == "application/json" or "application/json" in request.headers.get("Content-Type", ""):
-            body = _json.loads(request.body) if request.body else {}
+            if request.body:
+                try:
+                    body = _json.loads(request.body)
+                except (_json.JSONDecodeError, ValueError, TypeError):
+                    return JsonResponse(error_response("Invalid JSON body"), status=400)
+                if not isinstance(body, dict):
+                    return JsonResponse(error_response("Invalid JSON body"), status=400)
+            else:
+                body = {}
             file_format = body.get("format", "docx")
             template_type = body.get("template_type", "modern")
         else:
@@ -482,8 +496,8 @@ def download_enhanced_resume_file(request):
         return JsonResponse(error_response("Unsupported download format"), status=400)
         
     except Exception as e:
-        logger.error("Download enhanced resume error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("download_enhanced_resume_file failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -509,8 +523,10 @@ def check_ats_score(request):
         if request.body:
             try:
                 body = _json.loads(request.body)
-            except Exception:
-                pass
+            except (_json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(body, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
                 
         job_description = body.get("job_description", "")
         
@@ -603,5 +619,5 @@ def check_ats_score(request):
 
         
     except Exception as e:
-        logger.error("ATS checking error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("check_ats_score failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

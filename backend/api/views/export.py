@@ -1,5 +1,7 @@
 import io
 import json as json_stdlib
+import logging
+import uuid
 import pandas as pd
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -8,16 +10,40 @@ from api.models import Session, Candidate
 from api.decorators import require_api_key
 from models.schemas import error_response, success_response
 
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _csv_safe(val):
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
 @csrf_exempt
 @require_api_key
 def export_candidates(request, session_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
+        session = Session.objects.filter(id=session_id).first()
+        if not session:
+            return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
         status = request.GET.get("status", "all")
         export_format = request.GET.get("format", "csv").lower()
-        
-        query = Candidate.objects.filter(session_id=session_id)
+
+        query = Candidate.objects.filter(session_id=session.id, deleted_at__isnull=True)
         if status != "all":
             query = query.filter(status=status)
 
@@ -48,18 +74,18 @@ def export_candidates(request, session_id):
             rounds = c.current_round_index or 0
 
             rows.append({
-                "Name": c.name,
-                "Email": c.email,
-                "Phone": c.phone,
-                "Location": c.location,
+                "Name": _csv_safe(c.name),
+                "Email": _csv_safe(c.email),
+                "Phone": _csv_safe(c.phone),
+                "Location": _csv_safe(c.location),
                 "Match Score(%)": c.match_score,
-                "Recommendation": c.recommendation,
-                "Matched Skills": matched,
-                "Missing Skills": missing,
+                "Recommendation": _csv_safe(c.recommendation),
+                "Matched Skills": _csv_safe(matched),
+                "Missing Skills": _csv_safe(missing),
                 "Experience(years)": c.total_experience_years,
-                "Education": edu_str,
-                "Certifications": cert_str,
-                "Status": c.status,
+                "Education": _csv_safe(edu_str),
+                "Certifications": _csv_safe(cert_str),
+                "Status": _csv_safe(c.status),
                 "Round Reached": rounds
             })
 
@@ -89,7 +115,8 @@ def export_candidates(request, session_id):
             df.to_csv(path_or_buf=response, index=False)
             return response
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("export_candidates failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_api_key
@@ -97,25 +124,29 @@ def export_report(request, session_id):
     if request.method != "GET":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(session_id):
+            return JsonResponse(error_response("Invalid session ID format"), status=400)
         session = Session.objects.filter(id=session_id).first()
         if not session:
             return JsonResponse(error_response("Session not found"), status=404)
+        if str(session.company_id) != str(request.company.id):
+            return JsonResponse(error_response("Permission denied"), status=403)
 
-        candidates = list(Candidate.objects.filter(session_id=session_id))
+        candidates = list(Candidate.objects.filter(session_id=session.id, deleted_at__isnull=True))
 
         lines = []
 
         # Section 1: Session summary
         lines.append("=== SESSION SUMMARY ===")
-        lines.append(f"Session,{session.name}")
-        lines.append(f"Job Title,{session.job_title}")
+        lines.append(f"Session,{_csv_safe(session.name)}")
+        lines.append(f"Job Title,{_csv_safe(session.job_title)}")
         lines.append(f"Total Candidates,{len(candidates)}")
 
         status_counts = {}
         for c in candidates:
             status_counts[c.status] = status_counts.get(c.status, 0) + 1
         for st, cnt in status_counts.items():
-            lines.append(f"{st},{cnt}")
+            lines.append(f"{_csv_safe(st)},{cnt}")
 
         avg_score = 0
         scored = [c for c in candidates if c.match_score is not None]
@@ -136,7 +167,7 @@ def export_report(request, session_id):
             rounds_data = session.rounds or []
             if ri < len(rounds_data):
                 round_name = rounds_data[ri].get("name", round_name)
-            lines.append(f"{round_name},{round_counts[ri]}")
+            lines.append(f"{_csv_safe(round_name)},{round_counts[ri]}")
         lines.append("")
 
         # Section 3: Top 10 candidates
@@ -145,8 +176,8 @@ def export_report(request, session_id):
         top10 = sorted(candidates, key=lambda c: c.match_score or 0, reverse=True)[:10]
         for c in top10:
             lines.append(
-                f"{c.name},{c.email},{c.match_score},{c.recommendation},"
-                f"{c.total_experience_years},{c.status}"
+                f"{_csv_safe(c.name)},{_csv_safe(c.email)},{c.match_score},{_csv_safe(c.recommendation)},"
+                f"{c.total_experience_years},{_csv_safe(c.status)}"
             )
 
         content = "\n".join(lines)
@@ -156,4 +187,5 @@ def export_report(request, session_id):
         response.write(content)
         return response
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("export_report failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

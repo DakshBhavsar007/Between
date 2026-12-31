@@ -1,55 +1,297 @@
-import React, { useState, useEffect } from "react";
-import { useLocation } from "react-router-dom";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Header, Footer } from "../../components/user/site-chrome";
 import { CompanyLogo } from "../../components/user/company-logo";
-import { seekerAPI, testAPI, API_HOST } from "../../lib/api";
+import { seekerAPI, API_HOST } from "../../lib/api";
 import LoadingSkeleton from "../../components/LoadingSkeleton";
-import { 
-  Calendar, 
-  MapPin, 
-  ChevronDown, 
-  ChevronUp, 
-  Clock, 
-  CheckCircle2, 
-  XCircle, 
-  Lock, 
+import {
+  Calendar,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  CheckCircle2,
+  XCircle,
+  Lock,
   AlertCircle,
   FileText,
   UserCheck,
-  Info,
-  Sparkles
+  Sparkles,
+  History,
+  RefreshCw,
+  ArrowRight,
+  Loader2,
+  ShieldCheck,
 } from "lucide-react";
 import toast from "react-hot-toast";
 
-const SHOW_MOCK_TESTING_CONTROLS = true; // Set to false to easily remove mock controls
-
-const getTestToken = (url) => {
-  if (!url) return "";
-  try {
-    const u = new URL(url, window.location.origin);
-    return u.searchParams.get("token") || "";
-  } catch (e) {
-    return "";
-  }
+const CANDIDATE_STATUS_LABELS = {
+  withdrawn: "Withdrawn",
+  offer: "Offer",
+  rejected: "Rejected",
+  on_hold: "On Hold",
+  final_decision: "Final Decision",
+  interview_stage: "Interview Stage",
+  assessment_in_progress: "Assessment In Progress",
+  assessment_invited: "Assessment Invited",
+  result_released: "Result Released",
+  pending_recruiter_review: "Pending Recruiter Review",
+  pending_evaluation: "Pending Evaluation",
+  assessment_submitted: "Assessment Submitted",
+  under_initial_review: "Under Initial Review",
+  application_submitted: "Application Submitted",
 };
+
+const CANDIDATE_STATUS_STYLES = {
+  offer: "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800",
+  result_released: "bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800",
+  assessment_invited: "bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800",
+  assessment_in_progress: "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800",
+  interview_stage: "bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800",
+  final_decision: "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800",
+  pending_recruiter_review: "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800",
+  pending_evaluation: "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800",
+  assessment_submitted: "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800",
+  under_initial_review: "bg-muted text-foreground border border-border",
+  application_submitted: "bg-muted text-muted-foreground border border-border",
+  on_hold: "bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800",
+  rejected: "bg-destructive/10 text-destructive border border-destructive/20",
+  withdrawn: "bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border border-zinc-200 dark:border-zinc-800",
+};
+
+const INVITATION_STATUS_META = {
+  invited: {
+    label: "Invited",
+    className: "bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800",
+  },
+  in_progress: {
+    label: "In Progress",
+    className: "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800",
+  },
+  submitted: {
+    label: "Submitted",
+    className: "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800",
+  },
+  expired: {
+    label: "Expired",
+    className: "bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800",
+  },
+  revoked: {
+    label: "Revoked",
+    className: "bg-destructive/10 text-destructive border border-destructive/20",
+  },
+};
+
+const ATTEMPTED_STATUSES = new Set(["submitted", "completed", "evaluated"]);
+const TERMINAL_OR_PAUSED_STATUSES = new Set(["rejected", "withdrawn", "offer", "on_hold"]);
+const IN_REVIEW_STATUSES = new Set([
+  "application_submitted",
+  "under_initial_review",
+  "assessment_submitted",
+  "pending_evaluation",
+  "pending_recruiter_review",
+  "result_released",
+  "interview_stage",
+  "final_decision",
+  "on_hold",
+]);
+
+function getCandidateStatusKey(app) {
+  return String(app?.candidate_status || "").toLowerCase();
+}
+
+function getStatusBadgeMeta(app) {
+  const cs = getCandidateStatusKey(app);
+  if (cs) {
+    return {
+      label: app.candidate_status_label || CANDIDATE_STATUS_LABELS[cs] || cs.replace(/_/g, " "),
+      className: CANDIDATE_STATUS_STYLES[cs] || "bg-muted text-muted-foreground border border-border",
+    };
+  }
+  const legacy = String(app?.status || "").toLowerCase();
+  if (legacy === "hired") {
+    return { label: "Offer Made", className: CANDIDATE_STATUS_STYLES.offer };
+  }
+  if (legacy === "rejected") {
+    return { label: "Rejected", className: CANDIDATE_STATUS_STYLES.rejected };
+  }
+  if (legacy === "shortlisted") {
+    return { label: "Shortlisted", className: CANDIDATE_STATUS_STYLES.assessment_invited };
+  }
+  return { label: "Applied", className: CANDIDATE_STATUS_STYLES.application_submitted };
+}
+
+function matchesFilter(app, filterId) {
+  const cs = getCandidateStatusKey(app);
+  if (filterId === "all") return true;
+  if (filterId === "action_required") {
+    return (
+      cs === "assessment_invited" ||
+      cs === "assessment_in_progress" ||
+      (cs === "offer" && !app?.accepted_terms)
+    );
+  }
+  if (filterId === "in_review") {
+    if (cs) return IN_REVIEW_STATUSES.has(cs);
+    return app?.status === "applied" || app?.status === "shortlisted";
+  }
+  if (filterId === "offers") {
+    return cs === "offer" || app?.status === "hired";
+  }
+  if (filterId === "closed") {
+    return cs === "rejected" || cs === "withdrawn" || (!cs && app?.status === "rejected");
+  }
+  return true;
+}
+
+function isRoundAttempted(round) {
+  if (!round) return false;
+  const status = String(round.attempt_status || "").toLowerCase();
+  return (
+    ATTEMPTED_STATUSES.has(status) ||
+    (round.score !== undefined && round.score !== null)
+  );
+}
+
+function getEvaluationBadge(round) {
+  if (!round) return null;
+  if (round.result_released === true) {
+    return {
+      label: "Result Released",
+      className: "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800",
+    };
+  }
+  const attStatus = String(round.attempt_status || "").toLowerCase();
+  if (attStatus === "evaluated") {
+    return {
+      label: "Pending Human Review",
+      className: "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800",
+    };
+  }
+  if (
+    attStatus === "submitted" ||
+    attStatus === "completed" ||
+    round.release_state === "pending_evaluation"
+  ) {
+    return {
+      label: "Pending Evaluation",
+      className: "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800",
+    };
+  }
+  if (round.release_state === "pending_review") {
+    return {
+      label: "Pending Human Review",
+      className: "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800",
+    };
+  }
+  return null;
+}
+
+function sanitizeLaunchUrl(data) {
+  let target = "";
+  if (data?.launch_url && typeof data.launch_url === "string") {
+    const raw = data.launch_url.trim();
+    if (raw.startsWith("/test/")) {
+      target = raw;
+    }
+  }
+  if (!target && data?.token && typeof data.token === "string") {
+    target = `/test/entry?token=${encodeURIComponent(data.token)}`;
+  }
+  if (!target) return null;
+  try {
+    const parsed = new URL(target, "https://between.local");
+    parsed.searchParams.delete("is_mock_test");
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function getSafeOfferLetterUrl(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  if (!rawPath.startsWith("/") || rawPath.startsWith("//")) return null;
+  return `${API_HOST}${rawPath}`;
+}
+
+function formatDate(dateStr) {
+  if (!dateStr) return "";
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+function formatDateTime(dateStr) {
+  if (!dateStr) return "";
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function formatEventLabel(raw) {
+  if (!raw || typeof raw !== "string") return "Status Update";
+  return raw
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function normalizeTimelineEvents(response) {
+  const list = Array.isArray(response)
+    ? response
+    : Array.isArray(response?.items)
+      ? response.items
+      : Array.isArray(response?.events)
+        ? response.events
+        : Array.isArray(response?.timeline)
+          ? response.timeline
+          : [];
+  return [...list].sort((a, b) => {
+    const ta = new Date(a?.created_at || a?.timestamp || a?.occurred_at || a?.at || 0).getTime();
+    const tb = new Date(b?.created_at || b?.timestamp || b?.occurred_at || b?.at || 0).getTime();
+    if (Number.isNaN(ta) || Number.isNaN(tb)) return 0;
+    return ta - tb;
+  });
+}
+
+function isNotFoundError(err) {
+  if (!err) return false;
+  if (err.status === 404) return true;
+  const msg = String(err.message || "").toLowerCase();
+  return msg.includes("404") || msg.includes("not found");
+}
 
 function CountdownTimer({ targetDate, serverTime, onComplete }) {
   const [timeLeft, setTimeLeft] = useState(0);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   useEffect(() => {
     if (!targetDate) return;
     const targetUtc = new Date(targetDate).getTime();
     const serverUtc = new Date(serverTime).getTime();
+    if (Number.isNaN(targetUtc) || Number.isNaN(serverUtc)) return;
     const initialDiff = targetUtc - serverUtc;
-    
     const startTime = Date.now();
-    
+    let fired = false;
+
     const updateTimer = () => {
       const elapsed = Date.now() - startTime;
       const remaining = initialDiff - elapsed;
       if (remaining <= 0) {
         setTimeLeft(0);
-        if (onComplete) onComplete();
+        if (!fired) {
+          fired = true;
+          if (onCompleteRef.current) onCompleteRef.current();
+        }
       } else {
         setTimeLeft(remaining);
       }
@@ -60,7 +302,14 @@ function CountdownTimer({ targetDate, serverTime, onComplete }) {
     return () => clearInterval(interval);
   }, [targetDate, serverTime]);
 
-  if (timeLeft <= 0) return <span className="text-xs font-medium text-warning flex items-center gap-1"><Clock className="h-3.5 w-3.5" />Announcing result shortly</span>;
+  if (timeLeft <= 0) {
+    return (
+      <span className="text-xs font-medium text-amber-600 dark:text-amber-400 flex items-center gap-1">
+        <Clock className="h-3.5 w-3.5" />
+        Awaiting update
+      </span>
+    );
+  }
 
   const seconds = Math.floor((timeLeft / 1000) % 60);
   const minutes = Math.floor((timeLeft / 1000 / 60) % 60);
@@ -70,129 +319,241 @@ function CountdownTimer({ targetDate, serverTime, onComplete }) {
   return (
     <span className="font-mono text-xs bg-primary/10 text-primary px-2.5 py-1 rounded-full flex items-center gap-1.5 font-semibold">
       <Clock className="h-3.5 w-3.5" />
-      {days > 0 ? `${days}d ` : ""}{hours.toString().padStart(2, '0')}:{minutes.toString().padStart(2, '0')}:{seconds.toString().padStart(2, '0')}
+      {days > 0 ? `${days}d ` : ""}
+      {hours.toString().padStart(2, "0")}:{minutes.toString().padStart(2, "0")}:{seconds.toString().padStart(2, "0")}
     </span>
   );
 }
 
+const FILTER_TABS = [
+  { id: "all", label: "All" },
+  { id: "action_required", label: "Action Required" },
+  { id: "in_review", label: "In Review" },
+  { id: "offers", label: "Offers" },
+  { id: "closed", label: "Closed" },
+];
+
 export default function UserApplications() {
   const location = useLocation();
+  const navigate = useNavigate();
   const [applications, setApplications] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState("all"); // all, active, rejected, hired
+  const [error, setError] = useState("");
+  const [filter, setFilter] = useState("all");
   const [expandedAppId, setExpandedAppId] = useState(null);
   const [serverTime, setServerTime] = useState(new Date().toISOString());
+  const [launchingKey, setLaunchingKey] = useState(null);
+  const [detailByAppId, setDetailByAppId] = useState({});
+  const [timelineByAppId, setTimelineByAppId] = useState({});
+  const fetchedAppsRef = useRef(new Set());
+  const mountedRef = useRef(true);
 
-  const fetchApplications = () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchApplications = useCallback(() => {
     setLoading(true);
-    seekerAPI.getApplications()
+    setError("");
+    seekerAPI
+      .getApplications()
       .then((data) => {
-        setApplications(data.applications || []);
-        setServerTime(data.server_time || new Date().toISOString());
+        if (!mountedRef.current) return;
+        setApplications(Array.isArray(data?.applications) ? data.applications : []);
+        setServerTime(data?.server_time || new Date().toISOString());
       })
       .catch((err) => {
+        if (!mountedRef.current) return;
         console.error(err);
-        toast.error("Failed to load applications");
+        const msg = err?.message || "Failed to load applications";
+        setError(msg);
+        toast.error(msg);
       })
       .finally(() => {
-        setLoading(false);
+        if (mountedRef.current) setLoading(false);
       });
-  };
+  }, []);
 
   useEffect(() => {
     fetchApplications();
+  }, [fetchApplications]);
+
+  const loadExpandedApp = useCallback((appId, force = false) => {
+    if (!appId) return;
+    if (!force && fetchedAppsRef.current.has(appId)) return;
+    fetchedAppsRef.current.add(appId);
+
+    setDetailByAppId((prev) => ({
+      ...prev,
+      [appId]: { loading: true, data: prev[appId]?.data || null, error: null },
+    }));
+    setTimelineByAppId((prev) => ({
+      ...prev,
+      [appId]: { loading: true, events: prev[appId]?.events || [], error: null, unavailable: false },
+    }));
+
+    if (typeof seekerAPI.getApplication === "function") {
+      seekerAPI
+        .getApplication(appId)
+        .then((data) => {
+          if (!mountedRef.current) return;
+          setDetailByAppId((prev) => ({
+            ...prev,
+            [appId]: { loading: false, data: data || null, error: null },
+          }));
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          setDetailByAppId((prev) => ({
+            ...prev,
+            [appId]: {
+              loading: false,
+              data: prev[appId]?.data || null,
+              error: isNotFoundError(err) ? null : (err?.message || "Could not refresh application details."),
+            },
+          }));
+        });
+    } else {
+      setDetailByAppId((prev) => ({
+        ...prev,
+        [appId]: { loading: false, data: prev[appId]?.data || null, error: null },
+      }));
+    }
+
+    if (typeof seekerAPI.getTimeline === "function") {
+      seekerAPI
+        .getTimeline(appId)
+        .then((data) => {
+          if (!mountedRef.current) return;
+          setTimelineByAppId((prev) => ({
+            ...prev,
+            [appId]: {
+              loading: false,
+              events: normalizeTimelineEvents(data),
+              error: null,
+              unavailable: false,
+            },
+          }));
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          setTimelineByAppId((prev) => ({
+            ...prev,
+            [appId]: {
+              loading: false,
+              events: [],
+              error: isNotFoundError(err) ? null : "Timeline is temporarily unavailable.",
+              unavailable: true,
+            },
+          }));
+        });
+    } else {
+      setTimelineByAppId((prev) => ({
+        ...prev,
+        [appId]: { loading: false, events: [], error: null, unavailable: true },
+      }));
+    }
   }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const appIdParam = params.get("app_id");
-    if (appIdParam) {
+    if (appIdParam && applications.some((app) => String(app.id) === String(appIdParam))) {
       setFilter("all");
-      if (applications.some(app => app.id === appIdParam)) {
-        setExpandedAppId(appIdParam);
-        setTimeout(() => {
-          const el = document.getElementById(`app-card-${appIdParam}`);
-          if (el) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }, 300);
-      }
+      setExpandedAppId(appIdParam);
+      const timer = setTimeout(() => {
+        const el = document.getElementById(`app-card-${appIdParam}`);
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }, 300);
+      return () => clearTimeout(timer);
     }
+    return undefined;
   }, [location.search, applications]);
 
+  useEffect(() => {
+    if (expandedAppId) {
+      loadExpandedApp(expandedAppId);
+    }
+  }, [expandedAppId, loadExpandedApp]);
+
   const toggleExpand = (id) => {
-    setExpandedAppId(prev => (prev === id ? null : id));
+    setExpandedAppId((prev) => (prev === id ? null : id));
   };
 
-  const filteredApps = applications.filter((app) => {
-    if (filter === "all") return true;
-    if (filter === "rejected") return app.status === "rejected";
-    if (filter === "hired") return app.status === "hired";
-    // active means status is applied or shortlisted (not rejected or hired)
-    if (filter === "active") return app.status === "applied" || app.status === "shortlisted";
-    return true;
-  });
-
-  const getStatusBadge = (status) => {
-    switch (status) {
-      case "hired":
-        return <span className="pill bg-[oklch(0.95_0.02_145)] text-[oklch(0.4_0.15_145)] font-semibold text-xs px-3 py-1">Offer Made</span>;
-      case "rejected":
-        return <span className="pill bg-destructive/10 text-destructive font-semibold text-xs px-3 py-1">Rejected</span>;
-      case "shortlisted":
-        return <span className="pill bg-primary/10 text-primary font-semibold text-xs px-3 py-1">Shortlisted</span>;
-      default:
-        return <span className="pill bg-muted text-muted-foreground font-semibold text-xs px-3 py-1">Applied</span>;
+  const handleLaunchAssessment = async (e, appId, roundId) => {
+    e.stopPropagation();
+    const key = `${appId}:${roundId}`;
+    if (launchingKey) return;
+    setLaunchingKey(key);
+    try {
+      const data = await seekerAPI.launchAssessment(appId, roundId);
+      const targetUrl = sanitizeLaunchUrl(data);
+      if (!targetUrl) {
+        toast.error("Assessment link could not be prepared. Please refresh and try again.");
+        return;
+      }
+      navigate(targetUrl);
+    } catch (err) {
+      toast.error(err?.message || "Failed to start assessment. Please try again.");
+    } finally {
+      if (mountedRef.current) setLaunchingKey(null);
     }
   };
 
-  const formatDate = (dateStr) => {
-    if (!dateStr) return "";
-    return new Date(dateStr).toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-    });
-  };
+  const filteredApps = applications.filter((app) => matchesFilter(app, filter));
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="min-h-screen bg-background flex flex-col">
       <Header />
 
-      <section className="mx-auto max-w-7xl px-6 pt-10">
+      <section className="mx-auto max-w-7xl w-full px-4 sm:px-6 pt-10">
         <div className="max-w-2xl">
           <div className="text-xs font-medium uppercase tracking-wider text-primary">Dashboard</div>
           <h1 className="mt-2 font-display text-4xl font-semibold tracking-tight sm:text-5xl">Your Job Applications</h1>
-          <p className="mt-3 text-muted-foreground">Track the status of your live submissions and scheduled recruitment rounds.</p>
+          <p className="mt-3 text-muted-foreground">Track the status of your live submissions, assessments, and hiring updates.</p>
         </div>
 
         {/* Tab Filters */}
-        <div className="flex border-b border-border mt-8 gap-6 text-sm">
-          {[
-            { id: "all", label: "All Applications" },
-            { id: "active", label: "Active" },
-            { id: "hired", label: "Offers" },
-            { id: "rejected", label: "Archived / Rejected" }
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => {
-                setFilter(tab.id);
-                setExpandedAppId(null);
-              }}
-              className={`pb-3 font-medium transition relative ${
-                filter === tab.id 
-                  ? "text-primary border-b-2 border-primary" 
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="flex border-b border-border mt-8 gap-5 sm:gap-6 text-sm overflow-x-auto hide-scrollbar">
+          {FILTER_TABS.map((tab) => {
+            const count = applications.filter((app) => matchesFilter(app, tab.id)).length;
+            const isActive = filter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setFilter(tab.id);
+                  setExpandedAppId(null);
+                }}
+                className={`pb-3 font-medium transition relative whitespace-nowrap inline-flex items-center gap-1.5 shrink-0 ${
+                  isActive
+                    ? "text-primary border-b-2 border-primary"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <span>{tab.label}</span>
+                {!loading && !error && (
+                  <span
+                    className={`text-[11px] font-semibold px-1.5 py-0.5 rounded-full ${
+                      isActive ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </section>
 
-      <section className="mx-auto max-w-7xl px-6 py-10">
+      <section className="mx-auto max-w-7xl w-full flex-1 px-4 sm:px-6 py-10">
         {loading ? (
           <div className="space-y-4">
             {[1, 2, 3].map((i) => (
@@ -211,139 +572,151 @@ export default function UserApplications() {
               </div>
             ))}
           </div>
+        ) : error ? (
+          <div
+            role="alert"
+            className="rounded-3xl border border-destructive/30 bg-destructive/5 p-8 sm:p-10 text-center max-w-xl mx-auto"
+          >
+            <div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-destructive/10 text-destructive mb-4">
+              <AlertCircle className="h-6 w-6" />
+            </div>
+            <h2 className="font-display text-lg font-semibold text-foreground">Unable to load applications</h2>
+            <p className="mt-2 text-sm text-muted-foreground">{error}</p>
+            <button
+              type="button"
+              onClick={fetchApplications}
+              className="mt-5 pill bg-primary text-primary-foreground px-5 py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-primary/90 transition"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Retry
+            </button>
+          </div>
+        ) : applications.length === 0 ? (
+          <div className="text-center p-10 sm:p-12 border border-dashed border-border rounded-3xl bg-card">
+            <h2 className="font-display text-lg font-semibold text-foreground">No applications yet</h2>
+            <p className="mt-2 text-sm text-muted-foreground max-w-md mx-auto">
+              Once you apply to roles on Between, you&apos;ll be able to track assessments, review updates, and manage offers here.
+            </p>
+            <Link
+              to="/jobs/search"
+              className="mt-5 pill bg-primary text-primary-foreground px-6 py-2.5 text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-primary/90 transition"
+            >
+              Browse Jobs <ArrowRight className="h-4 w-4" />
+            </Link>
+          </div>
         ) : filteredApps.length === 0 ? (
-          <div className="text-center p-12 border border-dashed border-border rounded-3xl bg-card text-muted-foreground">
-            No applications found matching this category.
+          <div className="text-center p-10 sm:p-12 border border-dashed border-border rounded-3xl bg-card text-muted-foreground">
+            <p className="text-sm">No applications found matching this category.</p>
+            <button
+              type="button"
+              onClick={() => setFilter("all")}
+              className="mt-4 pill border border-border bg-background px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted transition"
+            >
+              Show All Applications
+            </button>
           </div>
         ) : (
           <div className="space-y-4">
             {filteredApps.map((app) => {
               const isExpanded = expandedAppId === app.id;
-              const rounds = app.rounds || [];
-              const sortedRounds = [...rounds].sort((a, b) => a.order - b.order);
+              const detailState = detailByAppId[app.id];
+              const timelineState = timelineByAppId[app.id];
+              const displayApp = detailState?.data ? { ...app, ...detailState.data } : app;
+              const candidateStatus = getCandidateStatusKey(displayApp);
+              const badgeMeta = getStatusBadgeMeta(displayApp);
+              const isTerminalOrPaused =
+                TERMINAL_OR_PAUSED_STATUSES.has(candidateStatus) ||
+                displayApp.status === "rejected" ||
+                displayApp.status === "hired";
+              const isOffer = candidateStatus === "offer" || displayApp.status === "hired";
 
-              // Find active round details
-              const activeRoundObj = sortedRounds.find(r => Number(r.order) === Number(app.visible_round_index)) || sortedRounds[0];
-              const activeHasDate = activeRoundObj && !!activeRoundObj.result_announcement_date;
-              const activeDatePassed = activeHasDate && new Date(serverTime) >= new Date(activeRoundObj.result_announcement_date);
+              const rounds = Array.isArray(displayApp.rounds) ? displayApp.rounds : [];
+              const sortedRounds = [...rounds].sort((a, b) => Number(a.order) - Number(b.order));
+
+              const activeRoundObj =
+                sortedRounds.find((r) => Number(r.order) === Number(displayApp.visible_round_index)) ||
+                sortedRounds[0];
+              const matchingLaunchRound = displayApp.launchable_round_id
+                ? sortedRounds.find((r) => r.round_id && String(r.round_id) === String(displayApp.launchable_round_id))
+                : null;
+              const targetRoundObj = matchingLaunchRound || activeRoundObj;
+              const activeHasDate = Boolean(activeRoundObj?.result_announcement_date);
+              const activeDatePassed =
+                activeHasDate && new Date(serverTime) >= new Date(activeRoundObj.result_announcement_date);
               const activeIsScheduled = activeHasDate && !activeDatePassed;
-              const activeIsAttempted = activeRoundObj && (activeRoundObj.score !== undefined && activeRoundObj.score !== null || activeRoundObj.attempt_status === "submitted");
+              const activeIsAttempted = isRoundAttempted(targetRoundObj);
 
-              // Show action buttons ONLY IF round is active, application is active, not scheduled/awaiting results, and not yet attempted!
-              const showActiveRoundButtons = app.status !== "rejected" && app.status !== "hired" && !activeIsScheduled && !activeIsAttempted;
+              const canLaunchAssessment = Boolean(
+                displayApp.can_launch_round &&
+                displayApp.launchable_round_id &&
+                !isTerminalOrPaused &&
+                !activeIsAttempted
+              );
+              const isLaunchingThis = launchingKey === `${displayApp.id}:${displayApp.launchable_round_id}`;
+              const safeOfferUrl = getSafeOfferLetterUrl(displayApp.offer_letter_url);
+              const events = timelineState?.events || [];
 
               return (
-                <div 
-                  key={app.id} 
+                <div
+                  key={app.id}
                   id={`app-card-${app.id}`}
                   className={`rounded-3xl border border-border bg-card transition duration-200 overflow-hidden ${
-                    isExpanded ? "google-shadow border-primary/20" : "hover:border-border-hover"
+                    isExpanded ? "google-shadow border-primary/20" : "hover:border-primary/20"
                   }`}
                 >
-                  {/* Card Header (Standard Clickable Area) */}
-                  <div 
+                  {/* Card Header */}
+                  <div
                     onClick={() => toggleExpand(app.id)}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between p-6 gap-4 cursor-pointer hover:bg-muted/10 transition"
+                    className="flex flex-col sm:flex-row sm:items-center justify-between p-5 sm:p-6 gap-4 cursor-pointer hover:bg-muted/10 transition"
                   >
-                    <div className="flex items-start sm:items-center gap-4">
-                      <CompanyLogo name={app.company_name} logoPath={app.company_logo_path} color="#2563eb" size={52} />
-                      <div>
-                        <h3 className="font-display text-lg font-semibold tracking-tight">{app.job_title}</h3>
-                        <p className="text-sm text-muted-foreground font-medium">{app.company_name}</p>
+                    <div className="flex items-start sm:items-center gap-4 min-w-0">
+                      <CompanyLogo name={displayApp.company_name} logoPath={displayApp.company_logo_path} color="#2563eb" size={52} />
+                      <div className="min-w-0">
+                        <h3 className="font-display text-lg font-semibold tracking-tight truncate">{displayApp.job_title}</h3>
+                        <p className="text-sm text-muted-foreground font-medium truncate">{displayApp.company_name}</p>
                         <p className="text-xs text-muted-foreground/80 mt-1 flex items-center gap-1.5">
-                          <Calendar className="h-3.5 w-3.5" />
-                          Applied on {formatDate(app.applied_at)}
+                          <Calendar className="h-3.5 w-3.5 shrink-0" />
+                          Applied on {formatDate(displayApp.applied_at) || "Recently"}
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-4 self-end sm:self-center">
-                      <div className="flex flex-col items-end gap-1.5">
-                        {getStatusBadge(app.status)}
-                        {app.match_score !== null && (
-                          <div className="flex flex-wrap items-center justify-end gap-1 mt-0.5">
-                            <span className="text-xs font-semibold px-2 py-0.5 rounded bg-muted text-muted-foreground">
-                              {app.match_score}% Match
-                            </span>
-                            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-100 flex items-center gap-1">
-                              <Sparkles className="w-3 h-3 text-blue-600 inline" /> Min Req: {app.min_match_score || 60}%
-                            </span>
-                          </div>
-                        )}
-                        {app.is_below_min_score && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-red-100 text-red-700 border border-red-200">
-                            Below Threshold ({app.min_match_score || 60}%)
-                          </span>
-                        )}
-                        {showActiveRoundButtons ? (
-                          <div className="flex flex-col items-end gap-1.5 mt-1">
-                            <a
-                              href={app.test_link || "#"}
-                              onClick={(e) => {
-                                if (!app.test_link) {
-                                  e.preventDefault();
-                                  toast.error("Test link is being generated. Please refresh in a moment.");
-                                } else {
-                                  e.stopPropagation();
-                                }
-                              }}
-                              className="text-xs font-bold px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition no-underline inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              Start {activeRoundObj?.name || app.test_round_name || "Assessment"} →
-                            </a>
-                            {SHOW_MOCK_TESTING_CONTROLS && (
-                              <div className="flex gap-1.5 mt-1" onClick={(e) => e.stopPropagation()}>
-                                <button
-                                  onClick={async (e) => {
-                                    e.preventDefault();
-                                    const token = getTestToken(app.test_link);
-                                    if (!token) return toast.error("Please refresh page to get valid test token");
-                                    const tId = toast.loading("Submitting mock pass (85%)...");
-                                    try {
-                                      await testAPI.mockSubmit(token, 85);
-                                      toast.success("Mock pass submitted!", { id: tId });
-                                      fetchApplications();
-                                    } catch (err) {
-                                      toast.error(err.message || "Failed mock submit", { id: tId });
-                                    }
-                                  }}
-                                  className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer"
-                                >
-                                  Mock Pass
-                                </button>
-                                <button
-                                  onClick={async (e) => {
-                                    e.preventDefault();
-                                    const token = getTestToken(app.test_link);
-                                    if (!token) return toast.error("Please refresh page to get valid test token");
-                                    const tId = toast.loading("Submitting mock fail (30%)...");
-                                    try {
-                                      await testAPI.mockSubmit(token, 30);
-                                      toast.success("Mock fail submitted!", { id: tId });
-                                      fetchApplications();
-                                    } catch (err) {
-                                      toast.error(err.message || "Failed mock submit", { id: tId });
-                                    }
-                                  }}
-                                  className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition cursor-pointer"
-                                >
-                                  Mock Fail
-                                </button>
-                              </div>
+                    <div className="flex items-center justify-between sm:justify-end gap-3 w-full sm:w-auto">
+                      <div className="flex flex-col items-start sm:items-end gap-1.5">
+                        <span className={`pill font-semibold text-xs px-3 py-1 ${badgeMeta.className}`}>
+                          {badgeMeta.label}
+                        </span>
+
+                        {canLaunchAssessment ? (
+                          <button
+                            type="button"
+                            disabled={Boolean(launchingKey)}
+                            onClick={(e) => handleLaunchAssessment(e, displayApp.id, displayApp.launchable_round_id)}
+                            className="mt-1 text-xs font-bold px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white shadow-sm transition inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {isLaunchingThis ? (
+                              <>
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Starting...
+                              </>
+                            ) : (
+                              <>Start Assessment →</>
                             )}
-                          </div>
-                        ) : activeIsScheduled && app.status !== "rejected" && app.status !== "hired" ? (
-                          <div className="flex items-center gap-1.5 mt-1 text-xs text-muted-foreground font-medium bg-muted/50 px-2.5 py-1 rounded-lg border border-border" onClick={(e) => e.stopPropagation()}>
+                          </button>
+                        ) : activeIsScheduled && !isTerminalOrPaused ? (
+                          <div
+                            className="flex items-center gap-1.5 mt-1 text-xs text-muted-foreground font-medium bg-muted/50 px-2.5 py-1 rounded-lg border border-border"
+                            onClick={(e) => e.stopPropagation()}
+                          >
                             <span>Result release in:</span>
-                            <CountdownTimer 
-                              targetDate={activeRoundObj.result_announcement_date} 
+                            <CountdownTimer
+                              targetDate={activeRoundObj.result_announcement_date}
                               serverTime={serverTime}
                               onComplete={fetchApplications}
                             />
                           </div>
                         ) : null}
                       </div>
-                      <div className="p-1.5 rounded-full hover:bg-muted text-muted-foreground">
+
+                      <div className="p-1.5 rounded-full hover:bg-muted text-muted-foreground shrink-0">
                         {isExpanded ? <ChevronUp className="h-5 w-5" /> : <ChevronDown className="h-5 w-5" />}
                       </div>
                     </div>
@@ -351,33 +724,52 @@ export default function UserApplications() {
 
                   {/* Expanded Accordion Panel */}
                   {isExpanded && (
-                    <div className="border-t border-border bg-muted/20 p-6 animate-in slide-in-from-top-1 duration-200">
+                    <div className="border-t border-border bg-muted/20 p-5 sm:p-6 space-y-8 animate-in slide-in-from-top-1 duration-200">
+                      {detailState?.error && (
+                        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                          <AlertCircle className="h-4 w-4 shrink-0" />
+                          <span>Showing cached application details. {detailState.error}</span>
+                        </div>
+                      )}
+
                       {/* Offer Acceptance Banner */}
-                      {app.status === "hired" && (
-                        <div className={`mb-6 rounded-2xl border p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${
-                          app.accepted_terms 
-                            ? "bg-emerald-50 border-emerald-200 text-emerald-800" 
-                            : "bg-blue-50 border-blue-200 text-blue-800"
-                        }`}>
+                      {isOffer && (
+                        <div
+                          className={`rounded-2xl border p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${
+                            displayApp.accepted_terms
+                              ? "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200"
+                              : "bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200"
+                          }`}
+                        >
                           <div className="flex items-start gap-3">
-                            <CheckCircle2 className={`h-6 w-6 shrink-0 mt-0.5 ${app.accepted_terms ? "text-emerald-600" : "text-blue-600"}`} />
+                            <CheckCircle2
+                              className={`h-6 w-6 shrink-0 mt-0.5 ${
+                                displayApp.accepted_terms ? "text-emerald-600" : "text-blue-600"
+                              }`}
+                            />
                             <div>
                               <h5 className="font-bold text-sm flex items-center gap-1.5">
-                                {app.accepted_terms 
-                                  ? <>Offer Accepted! <Sparkles className="h-4 w-4 text-emerald-600 inline" /></>
-                                  : <>Congratulations! You have an Offer! <Sparkles className="h-4 w-4 text-blue-600 inline" /></>}
+                                {displayApp.accepted_terms ? (
+                                  <>
+                                    Offer Accepted! <Sparkles className="h-4 w-4 text-emerald-600 inline" />
+                                  </>
+                                ) : (
+                                  <>
+                                    Congratulations! You have an Offer! <Sparkles className="h-4 w-4 text-blue-600 inline" />
+                                  </>
+                                )}
                               </h5>
                               <p className="text-xs mt-1 leading-normal opacity-90">
-                                {app.accepted_terms 
-                                  ? `You have accepted the offer from ${app.company_name} and agreed to the salary & employment terms.`
-                                  : `${app.company_name} has extended an offer to you. Please accept the salary & employment terms to finalize your hiring.`}
+                                {displayApp.accepted_terms
+                                  ? `You have accepted the offer from ${displayApp.company_name} and agreed to the salary & employment terms.`
+                                  : `${displayApp.company_name} has extended an offer to you. Please accept the salary & employment terms to finalize your hiring.`}
                               </p>
                             </div>
                           </div>
                           <div className="flex items-center gap-3 shrink-0 self-start sm:self-center flex-wrap">
-                            {app.offer_letter_url && (
+                            {safeOfferUrl && (
                               <a
-                                href={`${API_HOST}${app.offer_letter_url}`}
+                                href={safeOfferUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="pill bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 text-xs font-bold transition shadow-sm flex items-center gap-1.5"
@@ -385,16 +777,19 @@ export default function UserApplications() {
                                 <FileText className="h-3.5 w-3.5" /> Download Offer Letter
                               </a>
                             )}
-                            {!app.accepted_terms && (
+                            {!displayApp.accepted_terms && (
                               <button
+                                type="button"
                                 onClick={async () => {
                                   const toastId = toast.loading("Accepting offer and terms...");
                                   try {
-                                    await seekerAPI.acceptOffer(app.id);
+                                    await seekerAPI.acceptOffer(displayApp.id);
                                     toast.success("Offer accepted successfully!", { id: toastId });
+                                    fetchedAppsRef.current.delete(displayApp.id);
                                     fetchApplications();
+                                    loadExpandedApp(displayApp.id, true);
                                   } catch (err) {
-                                    toast.error(err.message || "Failed to accept offer", { id: toastId });
+                                    toast.error(err?.message || "Failed to accept offer", { id: toastId });
                                   }
                                 }}
                                 className="pill bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-5 py-2 text-xs font-bold shrink-0 transition shadow-sm"
@@ -407,239 +802,259 @@ export default function UserApplications() {
                       )}
 
                       {/* Top Details */}
-                      <div className="grid md:grid-cols-3 gap-6 mb-8">
+                      <div className="grid md:grid-cols-3 gap-6">
                         <div className="md:col-span-2">
                           <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
                             <FileText className="h-4 w-4" /> Cover Note
-                            <span className="text-[10px] text-muted-foreground/70 normal-case font-normal ml-1">
-                              (A brief message to the company submitted with your application)
-                            </span>
                           </h4>
-                          <p className="text-sm text-foreground mt-2 italic leading-relaxed whitespace-pre-line bg-card border border-border/50 p-4 rounded-2xl">
-                            {app.cover_note || "No cover note provided."}
+                          <p className="text-sm text-foreground mt-2 italic leading-relaxed whitespace-pre-line bg-card border border-border/50 p-4 rounded-2xl break-words">
+                            {displayApp.cover_note || "No cover note provided."}
                           </p>
                         </div>
                         <div>
-                          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5 relative group">
-                            <AlertCircle className="h-4 w-4" /> Match Agent Status
-                            <Info className="h-3.5 w-3.5 text-muted-foreground/75 cursor-help hover:text-foreground transition-colors" />
-                            <div className="absolute left-0 bottom-full mb-2 w-64 p-3 bg-slate-900 dark:bg-zinc-950 text-slate-100 dark:text-zinc-100 border border-slate-800 dark:border-zinc-800 rounded-2xl shadow-xl opacity-0 scale-95 origin-bottom-left group-hover:opacity-100 group-hover:scale-100 transition-all duration-200 pointer-events-none z-50 text-[11px] leading-normal font-normal normal-case">
-                              <p className="font-semibold mb-1 text-xs text-white">AI Match Agent</p>
-                              Our background agent parses and cross-references your resume skills and experience directly against the recruiter's job requirements. 
-                              <div className="mt-1 text-slate-400">
-                                If a temporary provider delay occurs, standard heuristics activate as a fallback to score your profile instantly.
-                              </div>
-                            </div>
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                            <ShieldCheck className="h-4 w-4" /> Current Status
                           </h4>
-                          <div className="mt-2 text-xs bg-card border border-border/50 p-4 rounded-2xl space-y-2">
+                          <div className="mt-2 text-xs bg-card border border-border/50 p-4 rounded-2xl space-y-2.5">
                             <div>
-                              <span className="font-semibold">Status:</span>{" "}
-                              <span className={`capitalize font-bold ${
-                                app.agent_processing_status === "failed" ? "text-destructive" : "text-success"
-                              }`}>
-                                {app.agent_processing_status === "failed" ? "Fallback Mode" : "Analysis Completed"}
+                              <span className={`pill font-semibold text-xs px-2.5 py-0.5 inline-flex ${badgeMeta.className}`}>
+                                {badgeMeta.label}
                               </span>
                             </div>
-                            {app.agent_processing_status === "failed" ? (
-                              <p className="text-muted-foreground leading-normal">
-                                Standard heuristics are active. Core resume criteria matched successfully.
-                              </p>
-                            ) : (
-                              <p className="text-muted-foreground leading-normal">
-                                Agent matching parity verified against recruiter criteria parameters.
-                              </p>
+                            {displayApp.applied_at && (
+                              <div className="text-muted-foreground">
+                                Submitted: <span className="font-medium text-foreground">{formatDate(displayApp.applied_at)}</span>
+                              </div>
+                            )}
+                            {displayApp.updated_at && (
+                              <div className="text-muted-foreground">
+                                Last updated: <span className="font-medium text-foreground">{formatDate(displayApp.updated_at)}</span>
+                              </div>
+                            )}
+                            {displayApp.rejection_reason && candidateStatus === "rejected" && (
+                              <div className="pt-1 border-t border-border/60 text-muted-foreground whitespace-pre-wrap break-words">
+                                {String(displayApp.rejection_reason)}
+                              </div>
                             )}
                           </div>
                         </div>
                       </div>
 
-                      {/* Stepper Pipeline */}
+                      {/* Assessments & Results */}
                       <div>
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5 mb-6">
-                          <UserCheck className="h-4 w-4" /> Recruitment Stages
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                            <UserCheck className="h-4 w-4" /> Assessments &amp; Results
+                          </h4>
+                          {detailState?.loading && (
+                            <span className="text-[11px] text-muted-foreground inline-flex items-center gap-1">
+                              <Loader2 className="h-3 w-3 animate-spin" /> Syncing details...
+                            </span>
+                          )}
+                        </div>
+
+                        {sortedRounds.length === 0 ? (
+                          <div className="rounded-2xl border border-dashed border-border bg-card/60 px-4 py-5 text-xs text-muted-foreground">
+                            No assessment rounds have been scheduled for this application yet.
+                          </div>
+                        ) : (
+                          <>
+                            <div className="relative pl-6 sm:pl-8 border-l border-border/80 ml-3 py-2 space-y-6">
+                              {sortedRounds.map((round) => {
+                                const isCompleted = Number(round.order) < Number(displayApp.visible_round_index);
+                                const isActive = Number(round.order) === Number(displayApp.visible_round_index);
+                                const hasDate = Boolean(round.result_announcement_date);
+                                const datePassed =
+                                  hasDate && new Date(serverTime) >= new Date(round.result_announcement_date);
+                                const isScheduled = hasDate && !datePassed;
+                                const invKey = String(round.invitation_status || "").toLowerCase();
+                                const invMeta = INVITATION_STATUS_META[invKey] || null;
+                                const evalBadge = getEvaluationBadge(round);
+                                const roundIsAttempted = isRoundAttempted(round);
+                                const isThisRoundLaunchable = Boolean(
+                                  canLaunchAssessment &&
+                                  ((round.round_id && String(round.round_id) === String(displayApp.launchable_round_id)) ||
+                                    (!round.round_id && isActive)) &&
+                                  !roundIsAttempted
+                                );
+
+                                let iconEl = <Lock className="h-4 w-4 text-muted-foreground/60" />;
+                                if (isCompleted || round.result_released === true) {
+                                  iconEl = <CheckCircle2 className="h-5 w-5 text-emerald-600" />;
+                                } else if (isActive) {
+                                  if (candidateStatus === "rejected" || displayApp.status === "rejected") {
+                                    iconEl = <XCircle className="h-5 w-5 text-destructive" />;
+                                  } else if (isOffer) {
+                                    iconEl = <CheckCircle2 className="h-5 w-5 text-emerald-600" />;
+                                  } else {
+                                    iconEl = <CircleProgress />;
+                                  }
+                                }
+
+                                const hasReleasedScore =
+                                  round.result_released === true &&
+                                  round.score !== null &&
+                                  round.score !== undefined;
+                                const hasReleasedFeedback =
+                                  round.result_released === true && Boolean(round.feedback);
+
+                                return (
+                                  <div key={round.round_id || round.order} className="relative">
+                                    <div className="absolute -left-[35px] sm:-left-[43px] top-0.5 flex h-7 w-7 items-center justify-center rounded-full bg-background border border-border">
+                                      {iconEl}
+                                    </div>
+
+                                    <div className="rounded-2xl border border-border/70 bg-card p-4">
+                                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <h5
+                                              className={`font-display text-sm font-semibold tracking-tight ${
+                                                isActive ? "text-foreground" : "text-muted-foreground"
+                                              }`}
+                                            >
+                                              {round.name || `Round ${round.order}`}
+                                            </h5>
+                                            {isActive && !isTerminalOrPaused && (
+                                              <span className="pill text-[10px] bg-primary/10 text-primary font-bold px-2 py-0.5">
+                                                Active Round
+                                              </span>
+                                            )}
+                                            {invMeta && (
+                                              <span className={`pill text-[10px] font-semibold px-2 py-0.5 ${invMeta.className}`}>
+                                                {invMeta.label}
+                                              </span>
+                                            )}
+                                            {evalBadge && (
+                                              <span className={`pill text-[10px] font-semibold px-2 py-0.5 ${evalBadge.className}`}>
+                                                {evalBadge.label}
+                                              </span>
+                                            )}
+                                          </div>
+
+                                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                                            {hasReleasedScore && (
+                                              <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                                                Score: {round.score}%
+                                              </span>
+                                            )}
+                                            {round.interviewer &&
+                                              round.interviewer.trim() !== "" &&
+                                              round.interviewer.trim().toLowerCase() !== "not assigned" && (
+                                                <span>
+                                                  Interviewer:{" "}
+                                                  <span className="font-medium text-foreground/80">
+                                                    {round.interviewer}
+                                                  </span>
+                                                </span>
+                                              )}
+                                            {round.result_released === true && round.released_at && (
+                                              <span>Released {formatDate(round.released_at)}</span>
+                                            )}
+                                          </div>
+
+                                          {hasReleasedFeedback && (
+                                            <div className="mt-3 rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-foreground whitespace-pre-wrap break-words">
+                                              {String(round.feedback)}
+                                            </div>
+                                          )}
+
+                                          {isThisRoundLaunchable && (
+                                            <div className="mt-3">
+                                              <button
+                                                type="button"
+                                                disabled={Boolean(launchingKey)}
+                                                onClick={(e) =>
+                                                  handleLaunchAssessment(e, displayApp.id, displayApp.launchable_round_id)
+                                                }
+                                                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold px-4 py-1.5 text-xs transition shadow-sm cursor-pointer"
+                                              >
+                                                {isLaunchingThis ? (
+                                                  <>
+                                                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Starting...
+                                                  </>
+                                                ) : (
+                                                  <>Start Assessment →</>
+                                                )}
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        {isScheduled && isActive && !isTerminalOrPaused && (
+                                          <div className="flex items-center gap-2 mt-1 sm:mt-0 self-start sm:self-center shrink-0">
+                                            <span className="text-xs text-muted-foreground font-medium">Result release in:</span>
+                                            <CountdownTimer
+                                              targetDate={round.result_announcement_date}
+                                              serverTime={serverTime}
+                                              onComplete={fetchApplications}
+                                            />
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            <p className="mt-4 text-xs text-muted-foreground flex items-center gap-1.5">
+                              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
+                              <span>Assessment results are one part of a holistic human review.</span>
+                            </p>
+                          </>
+                        )}
+                      </div>
+
+                      {/* Application Timeline */}
+                      <div className="pt-2 border-t border-border/70">
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5 mb-4">
+                          <History className="h-4 w-4" /> Application Timeline
                         </h4>
 
-                        <div className="relative pl-6 sm:pl-8 border-l border-border/80 ml-3 py-2 space-y-8">
-                          {sortedRounds.map((round, idx) => {
-                            const isCompleted = Number(round.order) < Number(app.visible_round_index);
-                            const isActive = Number(round.order) === Number(app.visible_round_index);
-                            const isUpcoming = Number(round.order) > Number(app.visible_round_index);
-                            
-                            // Check announcement dates
-                            const hasDate = !!round.result_announcement_date;
-                            const datePassed = hasDate && new Date(serverTime) >= new Date(round.result_announcement_date);
-                            const isScheduled = hasDate && !datePassed;
-
-                            // Icon logic
-                            let iconEl = null;
-                            if (isCompleted) {
-                              iconEl = <CheckCircle2 className="h-5 w-5 text-success fill-success/10" />;
-                            } else if (isActive) {
-                              if (app.status === "rejected") {
-                                iconEl = <XCircle className="h-5 w-5 text-destructive fill-destructive/10" />;
-                              } else if (app.status === "hired") {
-                                iconEl = <CheckCircle2 className="h-5 w-5 text-success fill-success/10" />;
-                              } else {
-                                iconEl = <CircleProgress />;
-                              }
-                            } else {
-                              iconEl = <Lock className="h-4 w-4 text-muted-foreground/60" />;
-                            }
-
-                            let roundStatus = "";
-                            let statusColor = "text-muted-foreground";
-
-                            if (isCompleted) {
-                              roundStatus = "Cleared";
-                              statusColor = "text-emerald-600 dark:text-emerald-400 font-semibold";
-                            } else if (isActive) {
-                              if (app.status === "rejected") {
-                                roundStatus = "Rejected";
-                                statusColor = "text-rose-600 dark:text-rose-400 font-semibold";
-                              } else if (app.status === "hired") {
-                                roundStatus = "Hired";
-                                statusColor = "text-emerald-600 dark:text-emerald-400 font-semibold";
-                              } else if (isScheduled) {
-                                roundStatus = "Awaiting Results";
-                                statusColor = "text-blue-600 dark:text-blue-400 font-semibold";
-                              } else {
-                                roundStatus = "Evaluating";
-                                statusColor = "text-amber-600 dark:text-amber-400 font-semibold";
-                              }
-                            } else {
-                              roundStatus = "Upcoming";
-                              statusColor = "text-muted-foreground/60";
-                            }
-
-                            return (
-                              <div key={round.order} className="relative">
-                                {/* Dot Icon Container */}
-                                <div className="absolute -left-[35px] sm:-left-[43px] top-0.5 flex h-7 w-7 items-center justify-center rounded-full bg-background border border-border">
-                                  {iconEl}
-                                </div>
-
-                                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-                                  <div>
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <h5 className={`font-display text-sm font-semibold tracking-tight ${
-                                        isActive ? "text-foreground" : "text-muted-foreground"
-                                      }`}>
-                                        {round.name || `Round ${round.order}`}
-                                      </h5>
-                                      {isActive && app.status !== "rejected" && app.status !== "hired" && (
-                                        <span className="pill text-[10px] bg-primary/10 text-primary font-bold px-2 py-0.5">
-                                          Active Round
-                                        </span>
-                                      )}
-                                    </div>
-                                    <p className="text-xs text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5">
-                                      <span>Status: <span className={statusColor}>{roundStatus}</span></span>
-                                      {(isActive || isCompleted) && round.passing_score !== undefined && round.passing_score !== null && (
-                                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                                          Min. Passing: {round.passing_score}%
-                                        </span>
-                                      )}
-                                      {round.score !== undefined && round.score !== null && (
-                                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                                          round.score >= (round.passing_score || 50)
-                                            ? "bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
-                                            : "bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800"
-                                        }`}>
-                                          {round.score >= (round.passing_score || 50) ? `Passed (${round.score}%)` : `Failed (${round.score}%)`}
-                                        </span>
-                                      )}
-                                      {round.interviewer && round.interviewer.trim() !== "" && round.interviewer.trim().toLowerCase() !== "not assigned" && (
-                                        <span className="border-l border-border pl-2 text-muted-foreground/75">
-                                          Interviewer: <span className="font-medium text-foreground/80">{round.interviewer}</span>
-                                        </span>
-                                      )}
-                                    </p>
-                                    {isActive && showActiveRoundButtons && (
-                                       <div className="mt-2.5 flex flex-wrap gap-2 items-center">
-                                         {app.test_link ? (
-                                           <a
-                                             href={SHOW_MOCK_TESTING_CONTROLS 
-                                               ? (app.test_link.includes('?') ? `${app.test_link}&is_mock_test=true` : `${app.test_link}?is_mock_test=true`)
-                                               : app.test_link
-                                             }
-                                             onClick={(e) => e.stopPropagation()}
-                                             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-1.5 text-xs transition shadow-sm no-underline cursor-pointer"
-                                             style={{ textDecoration: 'none' }}
-                                           >
-                                             Start {round.name || app.test_round_name || "Assessment"} →
-                                           </a>
-                                         ) : (
-                                           <span className="text-xs text-amber-600 dark:text-amber-400 font-medium italic">
-                                             Preparing assessment link...
-                                           </span>
-                                         )}
-
-                                         {SHOW_MOCK_TESTING_CONTROLS && (
-                                           <div className="flex gap-1.5" onClick={(e) => e.stopPropagation()}>
-                                             <button
-                                               onClick={async (e) => {
-                                                 e.preventDefault();
-                                                 const token = getTestToken(app.test_link);
-                                                 if (!token) return toast.error("Please refresh page to get valid test token");
-                                                 const tId = toast.loading("Submitting mock pass (85%)...");
-                                                 try {
-                                                   await testAPI.mockSubmit(token, 85);
-                                                   toast.success("Mock pass submitted!", { id: tId });
-                                                   fetchApplications();
-                                                 } catch (err) {
-                                                   toast.error(err.message || "Failed mock submit", { id: tId });
-                                                 }
-                                               }}
-                                               className="text-[10px] font-bold px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer"
-                                             >
-                                               Mock Pass
-                                             </button>
-                                             <button
-                                               onClick={async (e) => {
-                                                 e.preventDefault();
-                                                 const token = getTestToken(app.test_link);
-                                                 if (!token) return toast.error("Please refresh page to get valid test token");
-                                                 const tId = toast.loading("Submitting mock fail (30%)...");
-                                                 try {
-                                                   await testAPI.mockSubmit(token, 30);
-                                                   toast.success("Mock fail submitted!", { id: tId });
-                                                   fetchApplications();
-                                                 } catch (err) {
-                                                   toast.error(err.message || "Failed mock submit", { id: tId });
-                                                 }
-                                               }}
-                                               className="text-[10px] font-bold px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition cursor-pointer"
-                                             >
-                                               Mock Fail
-                                             </button>
-                                           </div>
-                                         )}
-                                       </div>
-                                     )}
+                        {timelineState?.loading ? (
+                          <div className="space-y-3">
+                            <LoadingSkeleton width="60%" height="14px" />
+                            <LoadingSkeleton width="45%" height="14px" />
+                          </div>
+                        ) : events.length === 0 ? (
+                          <div className="rounded-2xl border border-dashed border-border bg-card/60 px-4 py-4 text-xs text-muted-foreground">
+                            {timelineState?.error || "No timeline updates yet."}
+                          </div>
+                        ) : (
+                          <ol className="relative pl-5 border-l border-border space-y-4 ml-2">
+                            {events.map((event, idx) => {
+                              const title =
+                                event?.title ||
+                                event?.label ||
+                                event?.event_label ||
+                                event?.status_label ||
+                                event?.to_stage_label ||
+                                formatEventLabel(event?.event_type || event?.to_stage || event?.stage);
+                              const description = event?.description || event?.message || event?.summary || "";
+                              const ts =
+                                event?.created_at || event?.timestamp || event?.occurred_at || event?.at;
+                              return (
+                                <li key={event?.id || `${idx}-${title}`} className="relative">
+                                  <span className="absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full bg-primary ring-4 ring-background" />
+                                  <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1">
+                                    <span className="text-xs font-semibold text-foreground">{String(title)}</span>
+                                    {ts && formatDateTime(ts) && (
+                                      <span className="text-[11px] text-muted-foreground shrink-0">
+                                        {formatDateTime(ts)}
+                                      </span>
+                                    )}
                                   </div>
-
-                                  {/* Right side date/countdown */}
-                                  {isScheduled && isActive && app.status !== "rejected" && app.status !== "hired" && (
-                                    <div className="flex items-center gap-2 mt-1 sm:mt-0 self-start sm:self-center">
-                                      <span className="text-xs text-muted-foreground font-medium">Result release in:</span>
-                                      <CountdownTimer 
-                                        targetDate={round.result_announcement_date} 
-                                        serverTime={serverTime}
-                                        onComplete={fetchApplications}
-                                      />
-                                    </div>
+                                  {description && (
+                                    <p className="mt-0.5 text-xs text-muted-foreground whitespace-pre-wrap break-words">
+                                      {String(description)}
+                                    </p>
                                   )}
-
-                                  {hasDate && !isScheduled && (
-                                    <span className="text-xs text-muted-foreground/60 font-medium self-start sm:self-center">
-                                      Released {formatDate(round.result_announcement_date)}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        )}
                       </div>
                     </div>
                   )}

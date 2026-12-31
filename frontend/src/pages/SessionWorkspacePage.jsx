@@ -119,9 +119,11 @@ export default function SessionWorkspacePage() {
   const [editPreferredLocations, setEditPreferredLocations] = useState([]);
   const [editMinExperience, setEditMinExperience] = useState(0);
   const [editMinMatchScore, setEditMinMatchScore] = useState(60);
+  const [editEmploymentType, setEditEmploymentType] = useState("Full-time");
+  const [editWorkplaceType, setEditWorkplaceType] = useState("On-site");
   const [editSalaryMin, setEditSalaryMin] = useState("");
   const [editSalaryMax, setEditSalaryMax] = useState("");
-  const [editSalaryCurrency, setEditSalaryCurrency] = useState("USD");
+  const [editSalaryCurrency, setEditSalaryCurrency] = useState("INR");
   const [editRounds, setEditRounds] = useState([]);
   const [isSaving, setIsSaving] = useState(false);
   const [showNameSuggestions, setShowNameSuggestions] = useState(false);
@@ -138,10 +140,14 @@ export default function SessionWorkspacePage() {
       setEditPreferredLocations(criteria.preferred_locations || []);
       setEditMinExperience(criteria.min_experience || 0);
       setEditMinMatchScore(criteria.min_match_score || 60);
-      setEditSalaryMin(criteria.salary_min !== undefined && criteria.salary_min !== null ? criteria.salary_min : "");
-      setEditSalaryMax(criteria.salary_max !== undefined && criteria.salary_max !== null ? criteria.salary_max : "");
-      setEditSalaryCurrency(criteria.salary_currency || "USD");
-      setEditRounds(session.rounds || []);
+      setEditEmploymentType(criteria.employment_type || "Full-time");
+      setEditWorkplaceType(criteria.workplace_type || "On-site");
+      const salMin = session.min_salary !== undefined && session.min_salary !== null ? session.min_salary : criteria.salary_min;
+      const salMax = session.max_salary !== undefined && session.max_salary !== null ? session.max_salary : criteria.salary_max;
+      setEditSalaryMin(salMin !== undefined && salMin !== null ? salMin : "");
+      setEditSalaryMax(salMax !== undefined && salMax !== null ? salMax : "");
+      setEditSalaryCurrency(session.salary_currency || criteria.salary_currency || "INR");
+      setEditRounds((session.rounds || []).map(r => ({ ...r })));
     }
   }, [session, isEditModalOpen]);
 
@@ -170,18 +176,27 @@ export default function SessionWorkspacePage() {
 
     setIsSaving(true);
     try {
-      // 1. Update session details & rounds
+      const parsedMinSalary = editSalaryMin !== "" ? Number(editSalaryMin) : null;
+      const parsedMaxSalary = editSalaryMax !== "" ? Number(editSalaryMax) : null;
+
+      // 1. Update session details, salary, job meta & rounds
       await sessionsAPI.update(id, {
         name: editName,
         job_title: editJobTitle,
         job_description: editJobDescription,
+        employment_type: editEmploymentType,
+        workplace_type: editWorkplaceType,
+        min_salary: parsedMinSalary,
+        max_salary: parsedMaxSalary,
+        salary_currency: editSalaryCurrency,
         rounds: editRounds.map(r => ({
           name: r.name,
           interviewer: r.interviewer,
           order: r.order,
           result_announcement_date: r.result_announcement_date,
           round_type: r.round_type || (r.name.toLowerCase().includes("aptitude") || r.name.toLowerCase().includes("mcq") ? "mcq" : r.name.toLowerCase().includes("coding") ? "coding" : "interview"),
-          interview_mode: r.interview_mode || (r.name.toLowerCase().includes("hr") || r.name.toLowerCase().includes("behavioral") ? "hr" : r.name.toLowerCase().includes("screening") ? "screening" : "technical")
+          interview_mode: r.interview_mode || (r.name.toLowerCase().includes("hr") || r.name.toLowerCase().includes("behavioral") ? "hr" : r.name.toLowerCase().includes("screening") ? "screening" : "technical"),
+          passing_score: r.passing_score !== undefined && r.passing_score !== "" ? Number(r.passing_score) : 50
         }))
       });
 
@@ -191,10 +206,12 @@ export default function SessionWorkspacePage() {
         required_skills: editRequiredSkills,
         nice_to_have: editNiceToHave,
         preferred_locations: editPreferredLocations,
+        employment_type: editEmploymentType,
+        workplace_type: editWorkplaceType,
         min_experience: Number(editMinExperience),
         min_match_score: Number(editMinMatchScore),
-        salary_min: editSalaryMin !== "" ? Number(editSalaryMin) : null,
-        salary_max: editSalaryMax !== "" ? Number(editSalaryMax) : null,
+        salary_min: parsedMinSalary,
+        salary_max: parsedMaxSalary,
         salary_currency: editSalaryCurrency,
         weights
       });
@@ -253,13 +270,23 @@ export default function SessionWorkspacePage() {
       if (activeRound !== null) {
         params.set("round_index", activeRound.toString());
       }
-      // Include "new" status so freshly uploaded candidates appear
-      params.set("status", "new,active,forwarded");
+      // Include all non-terminal/active pipeline statuses so candidates never disappear from rounds
+      params.set("status", "new,active,forwarded,shortlisted,on_hold,withdrawn");
     }
     if (filters.search) params.set("search", filters.search);
     if (filters.min_score) params.set("min_score", filters.min_score.toString());
     if (filters.location) params.set("location", filters.location);
-    if (filters.sort) params.set("sort", filters.sort);
+    if (filters.skill && filters.skill.trim()) params.set("skill", filters.skill.trim());
+    if (filters.sort === "Name A-Z") {
+      params.set("sort_by", "name");
+      params.set("sort_order", "asc");
+    } else if (filters.sort === "Newest") {
+      params.set("sort_by", "created_at");
+      params.set("sort_order", "desc");
+    } else {
+      params.set("sort_by", "match_score");
+      params.set("sort_order", "desc");
+    }
     params.set("page", candidatesPage.toString());
     params.set("per_page", "10");
     return "?" + params.toString();
@@ -419,14 +446,20 @@ export default function SessionWorkspacePage() {
     } catch(e) { toast.error(e.message); }
   };
 
-  const handleEndSession = async () => {
-    if (window.confirm("Are you sure you want to end this session?")) {
-      try {
-        await sessionsAPI.update(id, { status: "completed" });
-        queryClient.invalidateQueries({ queryKey: ["session", id] });
-        toast.success("Session completed.");
-      } catch(e) { toast.error(e.message); }
+  const handleSessionStatusChange = async (targetStatus, confirmMessage = null) => {
+    if (confirmMessage && !window.confirm(confirmMessage)) return;
+    try {
+      await sessionsAPI.update(id, { status: targetStatus });
+      queryClient.invalidateQueries({ queryKey: ["session", id] });
+      queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      toast.success(`Session status updated to ${targetStatus}.`);
+    } catch (e) {
+      toast.error(e.message || "Failed to update session status");
     }
+  };
+
+  const handleEndSession = async () => {
+    await handleSessionStatusChange("completed", "Are you sure you want to end this session?");
   };
 
   const candidatesList = Array.isArray(candidatesData?.candidates)
@@ -467,11 +500,13 @@ export default function SessionWorkspacePage() {
           <h1 className="text-[24px] font-bold text-charcoal">{session.name}</h1>
           <p className="text-base text-gray-500 mt-0.5">{session.job_title}</p>
           
-          <div className="flex justify-between items-center mt-4 border-b border-gray-200 pb-4">
+          <div className="flex flex-wrap justify-between items-center gap-3 mt-4 border-b border-gray-200 pb-4">
             <div className="flex items-center gap-3">
               <span className={`px-2.5 py-1 rounded-md text-xs font-black uppercase tracking-wider border ${
                 session.status === "completed" ? "bg-blue-100 text-blue-700 border-blue-200" :
-                session.status === "archived" ? "bg-gray-200 text-gray-700 border-gray-300" :
+                session.status === "closed" ? "bg-amber-100 text-amber-800 border-amber-200" :
+                session.status === "archived" ? "bg-slate-200 text-slate-700 border-slate-300" :
+                session.status === "draft" ? "bg-gray-100 text-gray-600 border-gray-200" :
                 "bg-green-100 text-green-700 border-green-200"
               }`}>
                 {session.status || "Active"}
@@ -480,7 +515,7 @@ export default function SessionWorkspacePage() {
                 Round {currentRoundIndex + 1} of {session.rounds?.length || 1}
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button onClick={handleMatchAll} className="bg-accent hover:bg-[#1D4ED8] text-white px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 shadow-sm">
                 <Zap size={16} fill="currentColor" /> Match All
               </button>
@@ -515,9 +550,39 @@ export default function SessionWorkspacePage() {
               >
                 <LinkIcon size={16} /> Copy Apply Link
               </button>
-              {session.status !== "completed" && (
-                <button onClick={handleEndSession} className="border-[1.5px] border-red-500 text-red-500 hover:bg-red-50 px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 bg-white">
-                  <X size={16} /> End Session
+              {session.status === "draft" && (
+                <button
+                  onClick={() => handleSessionStatusChange("active")}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 shadow-sm"
+                >
+                  <Check size={16} /> Publish
+                </button>
+              )}
+              {session.status === "active" && (
+                <>
+                  <button
+                    onClick={() => handleSessionStatusChange("draft", totalParsed > 0 ? `Move "${session.name}" to draft? This will unpublish the job listing.` : null)}
+                    className="border-[1.5px] border-amber-500 text-amber-700 hover:bg-amber-50 px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 bg-white"
+                  >
+                    <Archive size={16} /> Move to Draft
+                  </button>
+                  <button
+                    onClick={() => handleSessionStatusChange("closed", `Close "${session.name}" to new applications?`)}
+                    className="border-[1.5px] border-amber-600 text-amber-700 hover:bg-amber-50 px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 bg-white"
+                  >
+                    <Lock size={16} /> Close
+                  </button>
+                  <button onClick={handleEndSession} className="border-[1.5px] border-red-500 text-red-500 hover:bg-red-50 px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 bg-white">
+                    <X size={16} /> End Session
+                  </button>
+                </>
+              )}
+              {["closed", "archived", "completed"].includes((session.status || "").toLowerCase()) && (
+                <button
+                  onClick={() => handleSessionStatusChange("active")}
+                  className="border-[1.5px] border-emerald-600 text-emerald-700 hover:bg-emerald-50 px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 bg-white"
+                >
+                  <RefreshCw size={16} /> Reopen
                 </button>
               )}
               <button 
@@ -1421,7 +1486,36 @@ export default function SessionWorkspacePage() {
                 />
               </div>
 
-              {/* Min Exp & Min Match Score */}
+              {/* Employment Type & Workplace Type */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">Employment Type</label>
+                  <select
+                    value={editEmploymentType}
+                    onChange={e => setEditEmploymentType(e.target.value)}
+                    className="w-full text-sm p-2.5 border-[1.5px] border-gray-200 rounded-lg focus:border-accent focus:outline-none bg-white transition-colors"
+                  >
+                    <option value="Full-time">Full-time</option>
+                    <option value="Part-time">Part-time</option>
+                    <option value="Contract">Contract</option>
+                    <option value="Internship">Internship</option>
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">Workplace Type</label>
+                  <select
+                    value={editWorkplaceType}
+                    onChange={e => setEditWorkplaceType(e.target.value)}
+                    className="w-full text-sm p-2.5 border-[1.5px] border-gray-200 rounded-lg focus:border-accent focus:outline-none bg-white transition-colors"
+                  >
+                    <option value="On-site">On-site</option>
+                    <option value="Remote">Remote</option>
+                    <option value="Hybrid">Hybrid</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Min Exp & Advisory Score Threshold */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">Min Experience (Years)</label>
@@ -1434,7 +1528,7 @@ export default function SessionWorkspacePage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">Min Match Score (%)</label>
+                  <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">Advisory Score Threshold (%)</label>
                   <input 
                     type="number" 
                     value={editMinMatchScore}
@@ -1589,26 +1683,65 @@ export default function SessionWorkspacePage() {
                         </div>
                       )}
 
-                      <div className="flex items-center gap-2">
-                        <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap flex items-center gap-1">
-                          <Calendar className="w-3 h-3 text-gray-400" /> Result Declaration Time*:
-                        </label>
-                        <input
-                          type="datetime-local"
-                          disabled={isDeclared}
-                          value={round.result_announcement_date || ""}
-                          min={(() => {
-                            const tzoffset = (new Date()).getTimezoneOffset() * 60000;
-                            return (new Date(Date.now() - tzoffset)).toISOString().slice(0, 16);
-                          })()}
-                          onChange={e => {
-                            const updated = [...editRounds];
-                            updated[idx].result_announcement_date = e.target.value;
-                            setEditRounds(updated);
-                          }}
-                          className={`text-xs p-2 border border-gray-200 bg-white rounded-lg focus:border-accent focus:outline-none font-bold flex-1 ${isDeclared ? 'bg-gray-100 text-gray-500' : ''}`}
-                          required
-                        />
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+                          <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap flex items-center gap-1">
+                            <Calendar className="w-3 h-3 text-gray-400" /> Result Declaration Time*:
+                          </label>
+                          <input
+                            type="datetime-local"
+                            disabled={isDeclared}
+                            value={round.result_announcement_date || ""}
+                            min={(() => {
+                              const tzoffset = (new Date()).getTimezoneOffset() * 60000;
+                              return (new Date(Date.now() - tzoffset)).toISOString().slice(0, 16);
+                            })()}
+                            onChange={e => {
+                              const updated = [...editRounds];
+                              updated[idx].result_announcement_date = e.target.value;
+                              setEditRounds(updated);
+                            }}
+                            className={`text-xs p-2 border border-gray-200 bg-white rounded-lg focus:border-accent focus:outline-none font-bold flex-1 ${isDeclared ? 'bg-gray-100 text-gray-500' : ''}`}
+                            required
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
+                            Passing Score (%):
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            value={round.passing_score !== undefined && round.passing_score !== null ? round.passing_score : 50}
+                            onChange={e => {
+                              const updated = [...editRounds];
+                              updated[idx].passing_score = e.target.value === "" ? "" : Math.max(0, Math.min(100, parseInt(e.target.value, 10) || 0));
+                              setEditRounds(updated);
+                            }}
+                            className="w-16 text-xs p-2 border border-gray-200 bg-white rounded-lg focus:border-accent focus:outline-none font-bold text-center"
+                          />
+                        </div>
+                        {round.round_type === 'mcq' && (
+                          <div className="flex items-center gap-2">
+                            <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
+                              Questions:
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="500"
+                              value={round.mcq_question_count !== undefined && round.mcq_question_count !== null ? round.mcq_question_count : 20}
+                              onChange={e => {
+                                const updated = [...editRounds];
+                                const val = parseInt(e.target.value, 10);
+                                updated[idx].mcq_question_count = e.target.value === "" ? "" : (Number.isFinite(val) ? Math.max(1, Math.min(500, val)) : 20);
+                                setEditRounds(updated);
+                              }}
+                              className="w-16 text-xs p-2 border border-gray-200 bg-white rounded-lg focus:border-accent focus:outline-none font-bold text-center"
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
                   );

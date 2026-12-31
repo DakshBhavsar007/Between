@@ -1,14 +1,26 @@
-import os
 import json
-import hmac
-import hashlib
+import logging
 from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
 from api.models import DeveloperAccount, BillingSubscription
 from api.decorators import require_developer_jwt
+from api.services.billing_security import create_bound_order, release_billing_reservation, verify_and_consume_order
 from models.schemas import success_response, error_response
+from django.db import transaction
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 PLAN_DETAILS = {
     "free": {
@@ -56,9 +68,6 @@ PLAN_DETAILS = {
     }
 }
 
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
-
 @csrf_exempt
 def get_plans(request):
     if request.method != "GET":
@@ -73,6 +82,16 @@ def get_plans(request):
         })
     return JsonResponse(success_response(formatted_plans))
 
+def _resolve_developer_plan(plan_name: str):
+    if not isinstance(plan_name, str):
+        return None
+    plan_clean = plan_name.strip().lower().replace("developer_", "")
+    if plan_clean not in PLAN_DETAILS or plan_clean == "free":
+        return None
+    info = PLAN_DETAILS[plan_clean]
+    return int(info["price_monthly"]) * 100, str(info.get("currency", "INR")).upper(), None
+
+
 @csrf_exempt
 @require_developer_jwt
 def subscribe(request):
@@ -80,60 +99,35 @@ def subscribe(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
-        data = json.loads(request.body)
-        plan = data.get("plan")
-        if plan not in PLAN_DETAILS or plan == "free":
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        raw_plan = data.get("plan")
+        if not isinstance(raw_plan, str) or not raw_plan.strip():
+            return JsonResponse(error_response("Invalid plan. Choose starter or business"), status=400)
+        plan_clean = raw_plan.strip().lower().replace("developer_", "")
+        resolved = _resolve_developer_plan(plan_clean)
+        if not resolved:
             return JsonResponse(error_response("Invalid plan. Choose starter or business"), status=400)
 
-        plan_info = PLAN_DETAILS[plan]
-        amount = plan_info["price_monthly"] * 100  # paise
+        amount_paise, currency, _ = resolved
+        order_payload, _key_id, err_json = create_bound_order(
+            portal="developer",
+            account_id=dev.id,
+            plan_clean=plan_clean,
+            amount_paise=amount_paise,
+            currency=currency,
+            receipt_prefix="vish",
+            log_label="developer",
+        )
+        if err_json is not None:
+            return err_json
 
-        # Fallback to mock order if Razorpay keys are not set
-        if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
-            import uuid
-            order = {
-                "id": f"order_mock_{uuid.uuid4().hex[:12]}",
-                "amount": amount,
-                "currency": "INR"
-            }
-        else:
-            try:
-                try:
-                    import pkg_resources
-                    if not hasattr(pkg_resources, 'require'):
-                        class MockReq:
-                            version = "1.4.1"
-                        pkg_resources.require = lambda name: [MockReq()]
-                except Exception:
-                    pass
-
-                import razorpay
-                client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-                order = client.order.create({
-                    "amount": amount,
-                    "currency": "INR",
-                    "receipt": f"vish_{str(dev.id)[:8]}"
-                })
-            except Exception as e:
-                err_str = str(e).lower()
-                if "authentication failed" in err_str or "invalid" in err_str or "bad_request" in err_str or "pkg_resources" in err_str or "attributeerror" in err_str:
-                    import uuid
-                    order = {
-                        "id": f"order_mock_{uuid.uuid4().hex[:12]}",
-                        "amount": amount,
-                        "currency": "INR"
-                    }
-                else:
-                    return JsonResponse(error_response(f"Payment gateway error: {str(e)}"), status=400)
-
-        return JsonResponse(success_response({
-            "order_id": order["id"] if isinstance(order, dict) else order.get("id"),
-            "amount": amount,
-            "currency": "INR",
-            "razorpay_key_id": RAZORPAY_KEY_ID
-        }))
+        return JsonResponse(success_response(order_payload))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer subscribe failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
+
 
 @csrf_exempt
 @require_developer_jwt
@@ -142,80 +136,69 @@ def verify_payment(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         razorpay_payment_id = data.get("razorpay_payment_id")
         razorpay_order_id = data.get("razorpay_order_id")
         razorpay_signature = data.get("razorpay_signature")
-        plan = data.get("plan")
+        client_plan = data.get("plan")
 
-        if not all([razorpay_payment_id, razorpay_order_id, razorpay_signature, plan]):
-            return JsonResponse(error_response("Missing required verification parameters"), status=400)
+        auth_plan, meta, verify_err = verify_and_consume_order(
+            portal="developer",
+            account_id=dev.id,
+            razorpay_order_id=razorpay_order_id,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_signature=razorpay_signature,
+            client_plan=client_plan,
+            resolve_plan_fn=_resolve_developer_plan,
+            log_label="developer",
+        )
+        if verify_err is not None:
+            return verify_err
 
-        # Allow bypass signature verification only for mock orders in testing if key is not configured
-        if razorpay_order_id.startswith("order_mock_") or not RAZORPAY_KEY_SECRET:
-            print("[Razorpay Developer] Skipping signature check: mock order or missing key secret", flush=True)
-            pass
-        else:
-            verified = False
-            try:
-                import razorpay
-                client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-                client.utility.verify_payment_signature({
-                    'razorpay_order_id': razorpay_order_id,
-                    'razorpay_payment_id': razorpay_payment_id,
-                    'razorpay_signature': razorpay_signature
-                })
-                verified = True
-                print("[Razorpay Developer] Signature verified successfully using SDK", flush=True)
-            except Exception as sdk_err:
-                print(f"[Razorpay Developer] SDK verification failed: {sdk_err}. Retrying manually...", flush=True)
-                # Fallback to manual verification
-                try:
-                    msg = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
-                    expected = hmac.new(
-                        RAZORPAY_KEY_SECRET.encode(), msg, hashlib.sha256
-                    ).hexdigest()
-                    if expected == razorpay_signature:
-                        verified = True
-                        print("[Razorpay Developer] Signature verified successfully manually", flush=True)
-                    else:
-                        print(f"[Razorpay Developer] Manual verification mismatch. Expected: {expected}, Got: {razorpay_signature}", flush=True)
-                except Exception as manual_err:
-                    print(f"[Razorpay Developer] Manual verification failed: {manual_err}", flush=True)
+        payment_id = razorpay_payment_id.strip()
+        order_id = razorpay_order_id.strip()
+        prev_binding = meta.get("prev_binding") if isinstance(meta, dict) else None
 
-            if not verified:
-                return JsonResponse(error_response("Invalid payment signature"), status=400)
-
-        dev.tier = plan
-        dev.save(update_fields=['tier'])
-
-        # Upsert billing subscription with 30-day validity
         from django.utils import timezone
         from datetime import timedelta
         now = timezone.now()
         period_end = now + timedelta(days=30)
 
-        sub = BillingSubscription.objects.filter(developer_id=dev.id).first()
-        if sub:
-            sub.plan = plan
-            sub.status = "active"
-            sub.payment_id = razorpay_payment_id
-            sub.current_period_start = now
-            sub.current_period_end = period_end
-            sub.save()
-        else:
-            BillingSubscription.objects.create(
-                developer=dev,
-                plan=plan,
-                status="active",
-                payment_id=razorpay_payment_id,
-                current_period_start=now,
-                current_period_end=period_end
-            )
+        try:
+            with transaction.atomic():
+                locked_dev = DeveloperAccount.objects.select_for_update().get(id=dev.id)
+                if BillingSubscription.objects.filter(payment_id=payment_id).exists():
+                    return JsonResponse(error_response("This payment has already been processed."), status=409)
+                locked_dev.tier = auth_plan
+                locked_dev.save(update_fields=['tier'])
 
-        return JsonResponse(success_response({"new_tier": plan, "message": "Subscription activated"}))
+                sub = BillingSubscription.objects.select_for_update().filter(developer_id=locked_dev.id).first()
+                if sub:
+                    sub.plan = auth_plan
+                    sub.status = "active"
+                    sub.payment_id = payment_id
+                    sub.current_period_start = now
+                    sub.current_period_end = period_end
+                    sub.save()
+                else:
+                    BillingSubscription.objects.create(
+                        developer=locked_dev,
+                        plan=auth_plan,
+                        status="active",
+                        payment_id=payment_id,
+                        current_period_start=now,
+                        current_period_end=period_end
+                    )
+        except Exception:
+            release_billing_reservation(order_id, payment_id, prev_binding)
+            raise
+
+        return JsonResponse(success_response({"new_tier": auth_plan, "message": "Subscription activated"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer verify_payment failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -261,7 +244,8 @@ def current_subscription(request):
             "created_at": sub.created_at.isoformat() if sub.created_at else None
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer current_subscription failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -281,4 +265,5 @@ def cancel_subscription(request):
             
         return JsonResponse(success_response({"message": "Subscription cancelled successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer cancel_subscription failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

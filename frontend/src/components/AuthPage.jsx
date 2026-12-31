@@ -159,12 +159,16 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
   const [phone, setPhone] = useState('');
   const [phoneVerified, setPhoneVerified] = useState(false);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
+  const [emailVerificationProof, setEmailVerificationProof] = useState('');
   const [verifyTarget, setVerifyTarget] = useState(null);
 
   const handleEmailChange = (val) => {
     setEmail(val);
     if (isEmailVerified) {
       setIsEmailVerified(false);
+    }
+    if (emailVerificationProof) {
+      setEmailVerificationProof('');
     }
   };
 
@@ -236,6 +240,7 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
       if (data.email) {
         setEmail(data.email);
         setIsEmailVerified(false);
+        setEmailVerificationProof('');
       }
       if (data.phone) setPhone(data.phone);
       if (data.location) setLocationField(data.location);
@@ -561,7 +566,8 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
             company_size: companySize,
             founded_year: foundedYear ? Number(foundedYear) : null,
             website_url: websiteUrl,
-            about
+            about,
+            email_verification_proof: emailVerificationProof,
           });
           setApiKeys(res);
           setStep(2);
@@ -577,8 +583,7 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
             location: locationField,
             headline,
             phone,
-            phone_verified: phoneVerified,
-            email_verified: isEmailVerified,
+            email_verification_proof: emailVerificationProof,
             skills: skills ? skills.split(',').map(s => s.trim()) : [],
             resume_file_path: resumeFilePath,
             resume_data: resumeData,
@@ -646,7 +651,8 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
         email,
         password,
         website_url: websiteUrl,
-        tier: selectedPlan
+        tier: selectedPlan,
+        email_verification_proof: emailVerificationProof,
       });
       setApiKeysData(data);
       setStep(3);
@@ -757,21 +763,21 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
           <div className="auth-tabs" style={{ transform: "translateZ(40px)" }}>
             <button 
               className={`auth-tab-btn ${role === 'recruiter' ? 'active' : ''}`}
-              onClick={() => { setRole('recruiter'); setStep(1); }}
+              onClick={() => { setRole('recruiter'); setStep(1); setIsEmailVerified(false); setEmailVerificationProof(''); }}
             >
               <Briefcase size={15} />
               <span>Recruiter</span>
             </button>
             <button 
               className={`auth-tab-btn ${role === 'developer' ? 'active' : ''}`}
-              onClick={() => { setRole('developer'); setStep(1); }}
+              onClick={() => { setRole('developer'); setStep(1); setIsEmailVerified(false); setEmailVerificationProof(''); }}
             >
               <Code2 size={15} />
               <span>Developer</span>
             </button>
             <button 
               className={`auth-tab-btn ${role === 'seeker' ? 'active' : ''}`}
-              onClick={() => { setRole('seeker'); setStep(1); }}
+              onClick={() => { setRole('seeker'); setStep(1); setIsEmailVerified(false); setEmailVerificationProof(''); }}
             >
               <GraduationCap size={15} />
               <span>Job Seeker</span>
@@ -1453,6 +1459,8 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
               onClick={() => {
                 setIsLogin(!isLogin);
                 setEmail('');
+                setIsEmailVerified(false);
+                setEmailVerificationProof('');
                 setPassword('');
                 setConfirmPassword('');
                 setCompanyName('');
@@ -1571,9 +1579,10 @@ const AuthPage = ({ isLogin: initialIsLogin = true }) => {
           role={verifyTarget.role || role}
           isSignup={verifyTarget.isSignup || false}
           userEmail={email}
-          onSuccess={() => {
+          onSuccess={(verifyData) => {
             if (verifyTarget.type === 'email') {
               setIsEmailVerified(true);
+              setEmailVerificationProof(verifyData?.verification_proof || '');
               toast.success('Email verified successfully!');
             } else {
               setPhoneVerified(true);

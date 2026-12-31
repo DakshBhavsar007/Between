@@ -1,5 +1,6 @@
 import os
 import json
+import uuid
 import secrets
 from datetime import datetime, timedelta, timezone
 from django.http import JsonResponse
@@ -11,11 +12,33 @@ from api.models import Company, APIKey
 from api.decorators import require_recruiter_jwt, JWT_SECRET, JWT_ALGORITHM, redis_client, rate_limit_ip
 from models.schemas import success_response, error_response
 from api.services.email_service import send_welcome_email
+from api.services.private_documents import (
+    sanitize_public_branding_value,
+    validate_profile_branding_value,
+)
 
 import logging
 logger = logging.getLogger(__name__)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "recruiter_register")
@@ -23,13 +46,18 @@ def register(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
-        email = data.get("email")
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        email_raw = data.get("email")
         password = data.get("password")
+        if not isinstance(email_raw, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = email_raw.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
-        if Company.objects.filter(email=email).exists():
+        if Company.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("Email already registered"), status=400)
 
         company_name = data.get("name") or data.get("company_name") or "Unnamed Company"
@@ -49,13 +77,12 @@ def register(request):
             except (ValueError, TypeError):
                 pass
 
-        is_email_verified = data.get("email_verified", True)
-        if isinstance(is_email_verified, str):
-            is_email_verified = is_email_verified.lower() in ("true", "1", "yes")
-
-        is_phone_verified = data.get("phone_verified", False)
-        if isinstance(is_phone_verified, str):
-            is_phone_verified = is_phone_verified.lower() in ("true", "1", "yes")
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "recruiter",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         new_company = Company.objects.create(
             name=company_name,
@@ -68,8 +95,8 @@ def register(request):
             founded_year=parsed_founded,
             website_url=website_url,
             about=about,
-            email_verified=bool(is_email_verified),
-            phone_verified=bool(is_phone_verified)
+            email_verified=verified_email,
+            phone_verified=False
         )
 
         secret = "vish_live_" + secrets.token_urlsafe(24)
@@ -129,7 +156,8 @@ def register(request):
 
         return resp
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter register failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "recruiter_login")
@@ -137,15 +165,20 @@ def login(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
-        email = data.get("email")
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        email_raw = data.get("email")
         password = data.get("password")
+        if not isinstance(email_raw, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = email_raw.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
 
 
-        company = Company.objects.filter(email=email).first()
+        company = Company.objects.filter(email__iexact=email).first()
         if not company:
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
@@ -177,7 +210,7 @@ def login(request):
             "tier": company.tier,
             "email_verified": company.email_verified,
             "phone_verified": company.phone_verified,
-            "logo_path": company.logo_path,
+            "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
             "industry": company.industry,
             "about": company.about,
             "website_url": company.website_url,
@@ -187,7 +220,8 @@ def login(request):
             "api_key": masked_secret
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
@@ -195,7 +229,9 @@ def update_profile(request):
     if request.method not in ["PATCH", "POST"]:
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         company = request.company
 
         if "name" in data and data["name"]:
@@ -212,8 +248,13 @@ def update_profile(request):
             company.company_size = data["company_size"]
         if "founded_year" in data:
             company.founded_year = data["founded_year"]
-        if "logo_path" in data and data["logo_path"] is not None:
-            company.logo_path = data["logo_path"]
+        if "logo_path" in data:
+            ok, normalized_logo = validate_profile_branding_value(
+                data.get("logo_path"), "companies", company.id
+            )
+            if not ok:
+                return JsonResponse(error_response("Invalid logo_path format"), status=400)
+            company.logo_path = normalized_logo if normalized_logo else None
 
         company.save()
 
@@ -232,10 +273,11 @@ def update_profile(request):
             "hq_location": company.hq_location,
             "company_size": company.company_size,
             "founded_year": getattr(company, "founded_year", None),
-            "logo_path": company.logo_path,
+            "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter update_profile failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
@@ -245,10 +287,9 @@ def generate_api_key(request):
     try:
         data = {}
         if request.body:
-            try:
-                data = json.loads(request.body)
-            except ValueError:
-                pass
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
         
         resolved_key_name = data.get("name") or data.get("key_name") or "Unnamed Key"
         secret = "vish_live_" + secrets.token_urlsafe(24)
@@ -270,7 +311,8 @@ def generate_api_key(request):
             "message": "Save your new secret key — shown only once"
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("generate_api_key failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
@@ -303,7 +345,8 @@ def get_api_keys(request):
 
         return JsonResponse(success_response(result))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_api_keys failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
@@ -311,10 +354,9 @@ def revoke_api_key(request, key_id):
     if request.method != "DELETE":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        import uuid
         try:
             parsed_key_id = uuid.UUID(key_id)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return JsonResponse(error_response("Invalid API Key ID format"), status=400)
 
         api_key_obj = APIKey.objects.filter(id=parsed_key_id, company_id=request.company.id).first()
@@ -325,7 +367,8 @@ def revoke_api_key(request, key_id):
         api_key_obj.save(update_fields=['is_active'])
         return JsonResponse(success_response({"message": "Key revoked"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("revoke_api_key failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
@@ -341,7 +384,7 @@ def me(request):
         "tier": effective_tier,
         "email_verified": request.company.email_verified,
         "phone_verified": request.company.phone_verified,
-        "logo_path": request.company.logo_path,
+        "logo_path": sanitize_public_branding_value(request.company.logo_path, "companies") or None,
         "industry": request.company.industry,
         "hq_location": request.company.hq_location,
         "about": request.company.about,
@@ -440,8 +483,9 @@ def logout(request):
         if not auth_header:
             auth_header = request.META.get("HTTP_AUTHORIZATION", "")
         if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ", 1)[1]
-            redis_client.setex(f"blacklist:{token}", 7 * 24 * 3600, "blacklisted")
+            token = auth_header.split(" ", 1)[1].strip()
+            if token:
+                redis_client.setex(f"blacklist:{token}", 7 * 24 * 3600, "blacklisted")
     except Exception:
         pass
     return JsonResponse(success_response({"message": "Successfully logged out"}))
@@ -452,7 +496,9 @@ def change_password(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         old_password = data.get("old_password")
         new_password = data.get("new_password")
         if not old_password or not new_password:
@@ -466,7 +512,8 @@ def change_password(request):
         company.save(update_fields=["password_hash"])
         return JsonResponse(success_response({"message": "Password updated successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("change_password failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
@@ -474,7 +521,9 @@ def update_profile(request):
     if request.method not in ["POST", "PUT"]:
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         name = data.get("name") or data.get("company_name")
         email = data.get("email")
 
@@ -487,8 +536,12 @@ def update_profile(request):
             company.email = email
 
         if "logo_path" in data:
-            logo_val = data.get("logo_path")
-            company.logo_path = logo_val if logo_val else None
+            ok, normalized_logo = validate_profile_branding_value(
+                data.get("logo_path"), "companies", company.id
+            )
+            if not ok:
+                return JsonResponse(error_response("Invalid logo_path format"), status=400)
+            company.logo_path = normalized_logo if normalized_logo else None
 
         if "industry" in data:
             company.industry = data.get("industry")
@@ -517,7 +570,7 @@ def update_profile(request):
             "name": company.name,
             "email": company.email,
             "tier": company.tier,
-            "logo_path": company.logo_path,
+            "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
             "industry": company.industry,
             "hq_location": company.hq_location,
             "about": company.about,
@@ -528,35 +581,44 @@ def update_profile(request):
             "created_at": company.created_at.isoformat() if company.created_at else None
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter update_profile failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_recruiter_jwt
 def upload_logo(request):
     """
     POST /api/v1/auth/upload-logo
-    Upload a company logo image. Size limit: 5MB.
+    Upload a company logo image. Size limit: 2MB.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         import uuid
+        from api.services.private_documents import (
+            MAX_BRANDING_IMAGE_BYTES,
+            validate_branding_image_bytes,
+        )
         file = request.FILES.get("file")
         if not file:
             return JsonResponse(error_response("No file provided"), status=400)
 
-        # 5MB size limit
-        if file.size > 5 * 1024 * 1024:
-            return JsonResponse(error_response("File size must be under 5 MB"), status=400)
+        # 2MB size limit aligned with MAX_BRANDING_IMAGE_BYTES
+        if file.size > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
 
-        allowed_ext = (".png", ".jpg", ".jpeg", ".svg", ".webp")
+        allowed_ext = (".png", ".jpg", ".jpeg", ".webp")
         ext = os.path.splitext(file.name.lower())[1]
         if ext not in allowed_ext:
-            return JsonResponse(error_response("Only PNG, JPG, JPEG, SVG, or WEBP images are allowed"), status=400)
+            return JsonResponse(error_response("Only PNG, JPG, JPEG, or WEBP images are allowed"), status=400)
 
         import base64
-        file_content = file.read()
-        mime_type = "image/png" if ext == ".png" else "image/svg+xml" if ext == ".svg" else "image/webp" if ext == ".webp" else "image/jpeg"
+        file_content = file.read(MAX_BRANDING_IMAGE_BYTES + 1)
+        if len(file_content) > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
+        mime_type = validate_branding_image_bytes(file_content, ext)
+        if not mime_type:
+            return JsonResponse(error_response("Invalid image file content or size"), status=400)
         base64_encoded = base64.b64encode(file_content).decode("utf-8")
         logo_url_path = f"data:{mime_type};base64,{base64_encoded}"
 
@@ -580,7 +642,8 @@ def upload_logo(request):
             "logo_path": logo_url_path
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("upload_logo failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -605,7 +668,8 @@ def get_recruiter_notifications(request):
             })
         return JsonResponse(success_response(data))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_recruiter_notifications failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -615,6 +679,8 @@ def mark_recruiter_notification_read(request, notif_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
+        if not _is_valid_uuid(notif_id):
+            return JsonResponse(error_response("Invalid notification ID format"), status=400)
         from api.models import Notification
         n = Notification.objects.filter(id=notif_id, company=request.company).first()
         if not n:
@@ -623,7 +689,8 @@ def mark_recruiter_notification_read(request, notif_id):
         n.save(update_fields=["is_read"])
         return JsonResponse(success_response({"message": "Marked as read"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("mark_recruiter_notification_read failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -637,7 +704,8 @@ def mark_all_recruiter_notifications_read(request):
         Notification.objects.filter(company=request.company, is_read=False).update(is_read=True)
         return JsonResponse(success_response({"message": "All marked as read"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("mark_all_recruiter_notifications_read failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -645,7 +713,9 @@ def cross_portal_login(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         token = data.get("token")
         target_role = data.get("target_role")
         if not token or not target_role:
@@ -654,14 +724,36 @@ def cross_portal_login(request):
         if token and token.startswith("Bearer "):
             token = token.split(" ", 1)[1]
 
-        # Decode token to find email
+        # Reject blacklisted, reset-purpose, or scoped embed tokens on cross-portal login (fail-closed)
+        from api.decorators import check_token_blacklist
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+            if payload.get("purpose") or payload.get("scope") == "embed_widget" or payload.get("is_admin"):
+                return JsonResponse(error_response("Token cannot be used for cross-portal login"), status=403)
             email = payload.get("email")
             if not email:
                 return JsonResponse(error_response("Invalid token payload"), status=400)
-        except Exception as jwt_err:
-            return JsonResponse(error_response(f"Invalid token: {str(jwt_err)}"), status=401)
+        except Exception:
+            return JsonResponse(error_response("Invalid or expired token"), status=401)
+
+        # Require verified active unbanned source account to prevent unverified signup -> account takeover
+        source_verified = False
+        if payload.get("company_id"):
+            src = Company.objects.filter(id=payload["company_id"], is_active=True, is_banned=False).first()
+            source_verified = bool(src and getattr(src, "email_verified", False) and src.email.strip().lower() == email.strip().lower())
+        elif payload.get("seeker_id"):
+            from api.models import JobSeekerAccount
+            src = JobSeekerAccount.objects.filter(id=payload["seeker_id"], is_active=True, is_banned=False).first()
+            source_verified = bool(src and getattr(src, "email_verified", False) and src.email.strip().lower() == email.strip().lower())
+        elif payload.get("developer_id"):
+            from api.models import DeveloperAccount
+            src = DeveloperAccount.objects.filter(id=payload["developer_id"], is_banned=False).first()
+            source_verified = bool(src and getattr(src, "is_verified", False) and src.email.strip().lower() == email.strip().lower())
+        if not source_verified:
+            return JsonResponse(error_response("Please verify your email address before switching portals."), status=403)
 
         email = email.strip().lower()
         if target_role == "recruiter":
@@ -687,9 +779,9 @@ def cross_portal_login(request):
                             environment="production"
                         )
                     except Exception as key_err:
-                        logger.warning(f"API key creation notice in cross_portal_login: {key_err}")
+                        logger.warning("API key creation notice in cross_portal_login (%s)", type(key_err).__name__)
                 except Exception as comp_create_err:
-                    logger.error(f"Error creating company in cross_portal_login: {comp_create_err}")
+                    logger.error("Error creating company in cross_portal_login (%s)", type(comp_create_err).__name__)
                     company = Company.objects.filter(email__iexact=email).first() or Company.objects.filter(email=email).first()
 
             if not company:
@@ -730,7 +822,7 @@ def cross_portal_login(request):
                         email=email,
                         password_hash=pwd_context.hash(secrets.token_urlsafe(16)),
                         tier="free",
-                        is_verified=True
+                        is_verified=False
                     )
                     try:
                         test_secret = "vish_test_" + secrets.token_urlsafe(24)
@@ -753,7 +845,7 @@ def cross_portal_login(request):
                             environment="production"
                         )
                     except Exception as key_err:
-                        logger.warning(f"API key creation notice in cross_portal_login: {key_err}")
+                        logger.warning("API key creation notice in cross_portal_login (%s)", type(key_err).__name__)
 
                     try:
                         BillingSubscription.objects.create(
@@ -762,9 +854,9 @@ def cross_portal_login(request):
                             status="active"
                         )
                     except Exception as sub_err:
-                        logger.warning(f"Subscription creation notice in cross_portal_login: {sub_err}")
+                        logger.warning("Subscription creation notice in cross_portal_login (%s)", type(sub_err).__name__)
                 except Exception as dev_create_err:
-                    logger.error(f"Error creating developer in cross_portal_login: {dev_create_err}")
+                    logger.error("Error creating developer in cross_portal_login (%s)", type(dev_create_err).__name__)
                     dev = DeveloperAccount.objects.filter(email__iexact=email).first() or DeveloperAccount.objects.filter(email=email).first()
 
             if not dev:
@@ -784,7 +876,7 @@ def cross_portal_login(request):
                 "tier": getattr(dev, "tier", "free"),
                 "company_name": getattr(dev, "company_name", "") or email.split("@")[0].capitalize(),
                 "full_name": getattr(dev, "full_name", "") or getattr(dev, "company_name", ""),
-                "avatar_path": getattr(dev, "avatar_path", "") or "",
+                "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
                 "is_verified": getattr(dev, "is_verified", True),
             }))
 
@@ -804,7 +896,7 @@ def cross_portal_login(request):
                         tier="free"
                     )
                 except Exception as seeker_create_err:
-                    logger.error(f"Error creating seeker in cross_portal_login: {seeker_create_err}")
+                    logger.error("Error creating seeker in cross_portal_login (%s)", type(seeker_create_err).__name__)
                     seeker = JobSeekerAccount.objects.filter(email__iexact=email).first() or JobSeekerAccount.objects.filter(email=email).first()
 
             if not seeker:
@@ -837,8 +929,8 @@ def cross_portal_login(request):
             return JsonResponse(error_response("Invalid target_role"), status=400)
 
     except Exception as e:
-        logger.error(f"Error in cross_portal_login: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("cross_portal_login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -1084,7 +1176,8 @@ def delete_account(request):
         company.delete()
         return JsonResponse(success_response({"message": "Recruiter account deleted successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("recruiter delete_account failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 

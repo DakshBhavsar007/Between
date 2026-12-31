@@ -1,17 +1,25 @@
 import os
 import uuid
 import json
+import logging
+from django.db import transaction
+from django.db.models import Q
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.utils import timezone
 from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
-from api.models import Session, Candidate, Company
+from api.models import Session, Candidate, CandidateStageEvent, Company
 from workers.celery_worker import _parse_resume_sync, _normalize_skills_sync
 from models.schemas import success_response, error_response
 from api.views.seeker_jobs import _parse_job_description_meta, _get_salary_range
+from api.views.sessions import get_public_jobs_cache_version
 
+from api.services.candidate_pipeline_service import normalize_email, normalize_phone
 from api.services.matching_service import calculate_unified_match_score
+from api.services.private_documents import sanitize_public_branding_value
+
+logger = logging.getLogger(__name__)
 
 
 def _calculate_match_score(candidate, session):
@@ -33,10 +41,7 @@ def _calculate_match_score(candidate, session):
     candidate.recommendation = "Strong" if score >= 75 else ("Moderate" if score >= 50 else "Weak")
     candidate.match_details = details
     candidate.save(update_fields=["match_score", "recommendation", "match_details"])
-    
-    min_match_score = session.criteria.get("min_match_score", 0)
-    if min_match_score > 0 and score < min_match_score:
-        candidate.status = "rejected"
+    # Phase 3A human-control policy: match_score is advisory only — never auto-reject.
     return candidate.match_details
 
 @csrf_exempt
@@ -61,57 +66,72 @@ def list_public_jobs(request):
             page = 1
             per_page = 50
         
-        # Cap per_page to prevent abuse
-        per_page = min(per_page, 100)
-        
-        # Check cache first (cache key based on query params)
+        # Cap per_page and clamp page to prevent abuse
+        page = max(1, page)
+        per_page = max(1, min(per_page, 100))
+
+        # Check cache first (versioned cache key so session mutations invalidate cleanly)
         from django.core.cache import cache
-        cache_key = f"public_jobs:{query}:{location_filter}:{page}:{per_page}"
+        cache_version = get_public_jobs_cache_version()
+        cache_key = f"public_jobs:v{cache_version}:{query}:{location_filter}:{page}:{per_page}"
         cached = cache.get(cache_key)
         if cached:
             return JsonResponse(success_response(cached))
-        
+
         # Only active, non-archived sessions — use DB-level filtering
-        from django.db.models import Q
-        qs = Session.objects.filter(status="active").select_related("company")
-        
+        qs = Session.objects.filter(status="active").select_related("company").order_by("-created_at")
+
         if query:
             qs = qs.filter(Q(job_title__icontains=query) | Q(job_description__icontains=query))
-        
-        # Get total count at DB level before pagination
-        total_jobs = qs.count()
-        
-        # DB-level pagination using slicing (translates to LIMIT/OFFSET)
+
         start = (page - 1) * per_page
         end = start + per_page
-        paginated_qs = qs[start:end]
-        
-        jobs = []
-        for s in paginated_qs:
-            criteria = s.criteria or {}
-            preferred_locations = criteria.get("preferred_locations", [])
-            
-            # Simple check for location filter (post-query since criteria is JSON)
-            if location_filter:
-                loc_match = False
-                for loc in preferred_locations:
-                    if location_filter.lower() in loc.lower():
-                        loc_match = True
-                        break
-                if not loc_match and location_filter.lower() in s.job_description.lower():
-                    loc_match = True
+
+        if location_filter:
+            loc_lower = location_filter.lower()
+            matching_sessions = []
+            for s in qs:
+                criteria = s.criteria if isinstance(s.criteria, dict) else {}
+                preferred_locations = criteria.get("preferred_locations") or []
+                if isinstance(preferred_locations, str):
+                    preferred_locations = [preferred_locations]
+                loc_match = any(
+                    loc_lower in str(loc).lower()
+                    for loc in preferred_locations
+                    if loc
+                )
                 if not loc_match:
-                    continue
-            
+                    crit_loc = str(criteria.get("location") or criteria.get("job_location") or "").lower()
+                    work_loc = str(getattr(s, "work_location", None) or "").lower()
+                    if loc_lower in crit_loc or loc_lower in work_loc:
+                        loc_match = True
+                if not loc_match and loc_lower in (s.job_description or "").lower():
+                    loc_match = True
+                if loc_match:
+                    matching_sessions.append(s)
+            total_jobs = len(matching_sessions)
+            paginated_sessions = matching_sessions[start:end]
+        else:
+            total_jobs = qs.count()
+            paginated_sessions = list(qs[start:end])
+
+        jobs = []
+        for s in paginated_sessions:
+            criteria = s.criteria if isinstance(s.criteria, dict) else {}
+            preferred_locations = criteria.get("preferred_locations", [])
             company_name = s.company.name if s.company else "Between Partner"
             meta = _parse_job_description_meta(s.job_description)
-            
+
             jobs.append({
                 "id": str(s.id),
                 "job_title": s.job_title,
                 "job_description": s.job_description,
                 "company_name": company_name,
-                "company_logo_path": s.company.logo_path if s.company else None,
+                "company_logo_path": (
+                    sanitize_public_branding_value(s.company.logo_path, "companies") or None
+                    if s.company
+                    else None
+                ),
                 "required_skills": criteria.get("required_skills", []),
                 "nice_to_have": criteria.get("nice_to_have", []),
                 "preferred_locations": preferred_locations,
@@ -136,7 +156,8 @@ def list_public_jobs(request):
         
         return JsonResponse(success_response(response_data))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("list_public_jobs failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def get_public_job(request, session_id):
@@ -150,14 +171,14 @@ def get_public_job(request, session_id):
     try:
         try:
             uuid.UUID(session_id)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return JsonResponse(error_response("Invalid job ID format"), status=400)
             
-        s = Session.objects.filter(id=session_id, status="active").first()
+        s = Session.objects.filter(id=session_id, status="active").select_related("company").first()
         if not s:
             return JsonResponse(error_response("Job posting not found"), status=404)
             
-        criteria = s.criteria or {}
+        criteria = s.criteria if isinstance(s.criteria, dict) else {}
         company_name = s.company.name if s.company else "Between Partner"
         meta = _parse_job_description_meta(s.job_description)
         
@@ -165,7 +186,15 @@ def get_public_job(request, session_id):
             "id": str(s.id),
             "job_title": s.job_title,
             "job_description": s.job_description,
+            "full_description": s.job_description,
+            "company_id": str(s.company.id) if s.company else None,
             "company_name": company_name,
+            "company_logo_path": (
+                sanitize_public_branding_value(s.company.logo_path, "companies") or None
+                if s.company
+                else None
+            ),
+            "inferred_skills": s.inferred_skills or [],
             "required_skills": criteria.get("required_skills", []),
             "nice_to_have": criteria.get("nice_to_have", []),
             "preferred_locations": criteria.get("preferred_locations", []),
@@ -177,7 +206,8 @@ def get_public_job(request, session_id):
             "workplace_type": criteria.get("workplace_type") or None
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("get_public_job failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def apply_public_job(request, session_id):
@@ -190,6 +220,7 @@ def apply_public_job(request, session_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
         
+    abs_temp_path = None
     try:
         is_parse_only = (session_id == "parse-only")
         session = None
@@ -197,7 +228,7 @@ def apply_public_job(request, session_id):
         if not is_parse_only:
             try:
                 uuid.UUID(session_id)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 return JsonResponse(error_response("Invalid job ID format"), status=400)
                 
             session = Session.objects.filter(id=session_id, status="active").first()
@@ -210,8 +241,22 @@ def apply_public_job(request, session_id):
             
         # Optional metadata fields from frontend
         seeker_name = request.POST.get("name")
-        seeker_email = request.POST.get("email")
-        seeker_phone = request.POST.get("phone")
+        seeker_email = (request.POST.get("email") or "").strip() or None
+        seeker_phone = (request.POST.get("phone") or "").strip() or None
+
+        # Early duplicate check if explicit email supplied
+        if not is_parse_only and seeker_email:
+            early_norm_email = normalize_email(seeker_email)
+            if early_norm_email and Candidate.objects.filter(
+                session=session,
+                deleted_at__isnull=True,
+            ).filter(
+                Q(normalized_email=early_norm_email) | Q(email__iexact=early_norm_email)
+            ).exists():
+                return JsonResponse(
+                    error_response("An application with this email already exists for this job."),
+                    status=409,
+                )
         
         # Save uploaded file to local temp
         temp_dir = os.path.join("uploads", "temp_job_seeker")
@@ -231,12 +276,17 @@ def apply_public_job(request, session_id):
         # Normalize skills
         raw_skills = raw_data.get("skills", [])
         normalized_skills = _normalize_skills_sync(raw_skills)
+
+        final_email = (seeker_email or raw_data.get("email") or "").strip() or None
+        final_phone = (seeker_phone or raw_data.get("phone") or "").strip() or None
+        norm_email = normalize_email(final_email)
+        norm_phone = normalize_phone(final_phone)
         
         response_data = {
             "parsed_profile": {
                 "name": seeker_name or raw_data.get("name") or resume_file.name.split(".")[0],
-                "email": seeker_email or raw_data.get("email"),
-                "phone": seeker_phone or raw_data.get("phone"),
+                "email": final_email,
+                "phone": final_phone,
                 "location": raw_data.get("location") or "Unknown",
                 "linkedin_url": raw_data.get("linkedin_url"),
                 "github_url": raw_data.get("github_url"),
@@ -251,49 +301,86 @@ def apply_public_job(request, session_id):
             # Create Candidate in database under the Job Session
             rounds = session.rounds or []
             first_round_order = rounds[0]["order"] if rounds else 0
-            
-            # Save file permanently under the session upload folder
-            permanent_dir = os.path.join("uploads", str(session.id))
-            os.makedirs(permanent_dir, exist_ok=True)
-            permanent_file_name = f"{uuid.uuid4()}_{resume_file.name}"
-            permanent_path = os.path.join(permanent_dir, permanent_file_name)
-            
-            # Copy file
-            with open(abs_temp_path, "rb") as f_src:
-                file_content = f_src.read()
-                path_perm = default_storage.save(permanent_path, ContentFile(file_content))
-                abs_permanent_path = default_storage.path(path_perm)
-                
-            candidate = Candidate.objects.create(
-                session=session,
-                name=response_data["parsed_profile"]["name"],
-                email=response_data["parsed_profile"]["email"],
-                phone=response_data["parsed_profile"]["phone"],
-                location=response_data["parsed_profile"]["location"],
-                total_experience_years=response_data["parsed_profile"]["total_experience_years"],
-                normalized_skills=normalized_skills,
-                raw_resume_data=parsed_res,
-                resume_file_path=abs_permanent_path,
-                current_round_index=first_round_order,
-                status="new",
-                source="public_apply"
-            )
-            
-            # Calculate match details
-            match_details = _calculate_match_score(candidate, session)
+            now = timezone.now()
+            safe_resume_name = os.path.basename(str(resume_file.name or "resume").replace("\\", "/")).strip() or "resume"
+            abs_permanent_path = None
+
+            with transaction.atomic():
+                locked_session = Session.objects.select_for_update().get(id=session.id)
+                if norm_email and Candidate.objects.filter(
+                    session=locked_session,
+                    deleted_at__isnull=True,
+                ).filter(
+                    Q(normalized_email=norm_email) | Q(email__iexact=norm_email)
+                ).exists():
+                    return JsonResponse(
+                        error_response("An application with this email already exists for this job."),
+                        status=409,
+                    )
+
+                # Save file permanently under the session upload folder
+                permanent_dir = os.path.join("uploads", str(session.id))
+                os.makedirs(permanent_dir, exist_ok=True)
+                permanent_file_name = f"{uuid.uuid4()}_{safe_resume_name}"
+                permanent_path = os.path.join(permanent_dir, permanent_file_name)
+
+                # Copy file
+                with open(abs_temp_path, "rb") as f_src:
+                    file_content = f_src.read()
+                    path_perm = default_storage.save(permanent_path, ContentFile(file_content))
+                    abs_permanent_path = default_storage.path(path_perm)
+
+                try:
+                    candidate = Candidate.objects.create(
+                        session=locked_session,
+                        name=response_data["parsed_profile"]["name"],
+                        email=norm_email or final_email,
+                        normalized_email=norm_email[:255] if norm_email else None,
+                        phone=final_phone[:50] if final_phone else None,
+                        normalized_phone=norm_phone[:32] if norm_phone else None,
+                        location=response_data["parsed_profile"]["location"],
+                        total_experience_years=response_data["parsed_profile"]["total_experience_years"],
+                        normalized_skills=normalized_skills,
+                        raw_resume_data=parsed_res,
+                        resume_file_path=abs_permanent_path,
+                        current_round_index=first_round_order,
+                        status="new",
+                        pipeline_stage="applied",
+                        applied_at=now,
+                        source="public_apply"
+                    )
+
+                    CandidateStageEvent.objects.create(
+                        candidate=candidate,
+                        from_stage="",
+                        to_stage="applied",
+                        changed_by="candidate",
+                        actor_type="candidate",
+                        reason="Candidate submitted application via public job link",
+                        created_at=now,
+                    )
+
+                    # Calculate advisory match details (never auto-rejects)
+                    match_details = _calculate_match_score(candidate, locked_session)
+                except Exception:
+                    if abs_permanent_path and os.path.exists(abs_permanent_path):
+                        try:
+                            os.remove(abs_permanent_path)
+                        except Exception:
+                            pass
+                    raise
+
             response_data["match_details"] = match_details
             response_data["candidate_id"] = str(candidate.id)
             
-        # Clean up temp file
-        try:
-            if os.path.exists(abs_temp_path):
-                os.remove(abs_temp_path)
-        except Exception:
-            pass
-            
         return JsonResponse(success_response(response_data))
     except Exception as e:
-        import traceback
-        print(traceback.format_exc())
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("apply_public_job failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
+    finally:
+        if abs_temp_path and os.path.exists(abs_temp_path):
+            try:
+                os.remove(abs_temp_path)
+            except Exception:
+                pass
 

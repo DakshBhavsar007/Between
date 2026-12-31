@@ -8,7 +8,13 @@ from api.models import (
     MCQQuestion, CodingProblem, ApplicantRoundAttempt, SeekerMockAttempt,
     SubscriptionPlan, MarketRegionConfig, SalaryTimelineConfig, GrowthSkillFallback,
     LocationLookup, SupportTicket, Review, AdminBanLog, GeminiProject,
-    GeminiApiKey, AgentModelConfig, GroqApiKey, AdminAuditLog
+    GeminiApiKey, AgentModelConfig, GroqApiKey, AdminAuditLog,
+    AdminUser, CandidateStageEvent, CandidateNote, EmailTemplate, RecruitmentEmailLog,
+    ProctoringConsent, ProctoringRecording, ProctoringRecordingChunk,
+    ProctoringLocationSample, ProctoringEvent, ProctoringReview,
+    VerificationReview, CandidatePortalSession,
+    DataDeletionRequest,
+    Interview, InterviewFeedback,
 )
 
 # ─── Recruiter & Platform Core Models ──────────────────────────────────────────
@@ -288,3 +294,299 @@ class AdminAuditLogAdmin(admin.ModelAdmin):
     list_display = ('id', 'admin_email', 'admin_role', 'action', 'target_type', 'timestamp')
     list_filter = ('admin_role', 'action', 'target_type')
     search_fields = ('admin_email', 'action', 'target_id')
+
+
+# ─── Recruitment Pipeline, Mail Studio & Proctoring Metadata ──────────────────
+
+@admin.register(AdminUser)
+class AdminUserAdmin(admin.ModelAdmin):
+    list_display = ('email', 'full_name', 'role', 'is_active', 'last_login_at', 'created_at')
+    list_filter = ('role', 'is_active')
+    search_fields = ('email', 'full_name')
+
+
+@admin.register(EmailTemplate)
+class EmailTemplateAdmin(admin.ModelAdmin):
+    list_display = ('slug', 'name', 'template_type', 'is_system_default', 'is_active', 'updated_at')
+    list_filter = ('template_type', 'is_system_default', 'is_active')
+    search_fields = ('slug', 'name', 'subject_template')
+
+
+@admin.register(RecruitmentEmailLog)
+class RecruitmentEmailLogAdmin(admin.ModelAdmin):
+    list_display = ('recipient_email', 'template_type', 'status', 'provider', 'is_test_send', 'sent_by', 'created_at')
+    list_filter = ('template_type', 'status', 'provider', 'is_test_send')
+    search_fields = ('recipient_email', 'subject', 'sent_by')
+    readonly_fields = ('created_at',)
+
+
+@admin.register(CandidateStageEvent)
+class CandidateStageEventAdmin(admin.ModelAdmin):
+    list_display = ('candidate', 'from_stage', 'to_stage', 'changed_by', 'actor_type', 'created_at')
+    list_filter = ('to_stage', 'actor_type')
+    search_fields = ('changed_by', 'reason')
+    readonly_fields = [f.name for f in CandidateStageEvent._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(CandidateNote)
+class CandidateNoteAdmin(admin.ModelAdmin):
+    list_display = ('candidate', 'note_type', 'author_email', 'author_role', 'is_internal', 'created_at')
+    list_filter = ('note_type', 'is_internal')
+    search_fields = ('author_email',)
+    readonly_fields = ('created_at',)
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+
+def _log_admin_sensitive_read(request, action: str, target_type: str, target_id: str, details: dict):
+    """Record authorized admin read access to sensitive proctoring metadata (no raw coords/PII)."""
+    try:
+        ip = (
+            request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip()
+            or request.META.get('REMOTE_ADDR', '')
+        )[:45]
+        user = getattr(request, 'user', None)
+        admin_email = getattr(user, 'email', '') or getattr(user, 'username', '') or 'unknown'
+        AdminAuditLog.objects.create(
+            admin_email=admin_email,
+            admin_role='super_admin' if getattr(user, 'is_superuser', False) else 'staff',
+            action=action,
+            target_type=target_type,
+            target_id=str(target_id),
+            details=details,
+            ip_address=ip,
+        )
+    except Exception:
+        pass
+
+
+@admin.register(ProctoringConsent)
+class ProctoringConsentAdmin(admin.ModelAdmin):
+    list_display = (
+        'candidate',
+        'attempt',
+        'policy_version',
+        'location_mode',
+        'consent_camera',
+        'consent_microphone',
+        'consent_location',
+        'accepted_at',
+    )
+    list_filter = ('policy_version', 'location_mode', 'consent_location', 'alternative_requested')
+    readonly_fields = [f.name for f in ProctoringConsent._meta.fields]
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self.has_view_permission(request):
+            obj = self.get_object(request, object_id)
+            if obj is not None:
+                _log_admin_sensitive_read(
+                    request,
+                    action='view_proctoring_consent',
+                    target_type='proctoring_consent',
+                    target_id=str(obj.id),
+                    details={'attempt_id': str(obj.attempt_id), 'location_mode': obj.location_mode},
+                )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
+
+
+@admin.register(ProctoringRecording)
+class ProctoringRecordingAdmin(admin.ModelAdmin):
+    # Keep precise coordinates strictly out of ordinary admin list displays and search fields.
+    list_display = (
+        'attempt',
+        'storage_backend',
+        'recording_status',
+        'location_mode',
+        'uploaded_chunks',
+        'total_size_bytes',
+        'retention_expires_at',
+    )
+    list_filter = ('storage_backend', 'recording_status', 'location_mode')
+    search_fields = ()
+    readonly_fields = [f.name for f in ProctoringRecording._meta.fields]
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self.has_view_permission(request):
+            obj = self.get_object(request, object_id)
+            if obj is not None:
+                _log_admin_sensitive_read(
+                    request,
+                    action='view_proctoring_recording_location',
+                    target_type='proctoring_recording',
+                    target_id=str(obj.id),
+                    details={
+                        'attempt_id': str(obj.attempt_id),
+                        'location_mode': obj.location_mode,
+                        'has_coordinates': obj.initial_lat is not None and obj.initial_lng is not None,
+                    },
+                )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
+
+
+@admin.register(ProctoringRecordingChunk)
+class ProctoringRecordingChunkAdmin(admin.ModelAdmin):
+    list_display = ('recording', 'chunk_index', 'size_bytes', 'upload_status', 'verified_at')
+    list_filter = ('upload_status',)
+
+
+@admin.register(ProctoringLocationSample)
+class ProctoringLocationSampleAdmin(admin.ModelAdmin):
+    # Keep raw latitude/longitude strictly out of admin list displays and search fields.
+    list_display = ('id', 'candidate', 'attempt', 'accuracy_m', 'captured_at', 'source')
+    list_filter = ('source',)
+    search_fields = ()
+    readonly_fields = [f.name for f in ProctoringLocationSample._meta.fields]
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self.has_view_permission(request):
+            obj = self.get_object(request, object_id)
+            if obj is not None:
+                _log_admin_sensitive_read(
+                    request,
+                    action='view_proctoring_location_sample',
+                    target_type='proctoring_location_sample',
+                    target_id=str(obj.id),
+                    details={
+                        'attempt_id': str(obj.attempt_id),
+                        'source': obj.source,
+                        'accuracy_m': obj.accuracy_m,
+                    },
+                )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
+
+
+@admin.register(ProctoringEvent)
+class ProctoringEventAdmin(admin.ModelAdmin):
+    list_display = ('attempt', 'event_type', 'severity', 'occurred_at', 'acknowledged_by')
+    list_filter = ('event_type', 'severity')
+
+
+@admin.register(ProctoringReview)
+class ProctoringReviewAdmin(admin.ModelAdmin):
+    list_display = ('id', 'candidate', 'attempt', 'reviewer_email', 'reviewer_role', 'previous_status', 'review_status', 'created_at')
+    list_filter = ('review_status', 'reviewer_role')
+    search_fields = ('reviewer_email',)
+    readonly_fields = [f.name for f in ProctoringReview._meta.fields]
+
+    def has_module_permission(self, request):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if self.has_view_permission(request):
+            obj = self.get_object(request, object_id)
+            if obj is not None:
+                _log_admin_sensitive_read(
+                    request,
+                    action='view_proctoring_review',
+                    target_type='proctoring_review',
+                    target_id=str(obj.id),
+                    details={
+                        'attempt_id': str(obj.attempt_id),
+                        'review_status': obj.review_status,
+                    },
+                )
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
+
+
+@admin.register(VerificationReview)
+class VerificationReviewAdmin(admin.ModelAdmin):
+    list_display = ('attempt', 'reviewer_email', 'reviewer_role', 'verdict', 'created_at')
+    list_filter = ('verdict', 'reviewer_role')
+    search_fields = ('reviewer_email',)
+
+
+@admin.register(CandidatePortalSession)
+class CandidatePortalSessionAdmin(admin.ModelAdmin):
+    list_display = ('normalized_email', 'expires_at', 'revoked_at', 'last_used_at', 'created_at')
+    search_fields = ('normalized_email',)
+
+
+@admin.register(DataDeletionRequest)
+class DataDeletionRequestAdmin(admin.ModelAdmin):
+    list_display = ('normalized_email', 'request_type', 'status', 'requested_at', 'processed_by', 'processed_at')
+    list_filter = ('request_type', 'status')
+    search_fields = ('normalized_email',)
+
+
+@admin.register(Interview)
+class InterviewAdmin(admin.ModelAdmin):
+    list_display = ('round_label', 'candidate', 'session', 'scheduled_at', 'mode', 'status', 'interviewer_email')
+    list_filter = ('status', 'mode')
+    search_fields = ('round_label', 'interviewer_email', 'interviewer_name')
+
+
+@admin.register(InterviewFeedback)
+class InterviewFeedbackAdmin(admin.ModelAdmin):
+    list_display = ('interview', 'author_email', 'recommendation', 'score', 'is_internal', 'updated_at')
+    list_filter = ('recommendation', 'is_internal')
+    search_fields = ('author_email', 'author_name')

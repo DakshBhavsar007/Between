@@ -1,8 +1,45 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { roundsAPI } from "../lib/api";
-import { toast } from "react-hot-toast";
-import { CheckCircle, XCircle, Clock, AlertCircle, Check, X } from "lucide-react";
+import { CheckCircle, Clock, AlertCircle, ShieldCheck, Check, X } from "lucide-react";
+
+const RELEASE_STATE_LABELS = {
+  pending_evaluation: "Pending Verification",
+  evaluated: "Evaluated (Unreleased)",
+  pending_release: "Awaiting Release",
+  released: "Released",
+  release_failed: "Released (Email Failed)",
+};
+
+const RELEASE_STATE_BADGES = {
+  pending_evaluation: "bg-slate-100 text-slate-700 border-slate-200",
+  evaluated: "bg-blue-50 text-blue-700 border-blue-200",
+  pending_release: "bg-indigo-50 text-indigo-700 border-indigo-200",
+  released: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  release_failed: "bg-amber-50 text-amber-800 border-amber-200",
+};
+
+function safeImageSrc(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.href;
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+function formatDateTime(iso) {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return String(iso);
+  }
+}
 
 export default function ApplicantResultsPage() {
   const { id } = useParams();
@@ -16,6 +53,8 @@ export default function ApplicantResultsPage() {
 
   useEffect(() => {
     if (!id) return;
+    setLoading(true);
+    setError("");
     roundsAPI.getApplicantResults(id)
       .then((res) => {
         const flatAttempts = [];
@@ -23,21 +62,46 @@ export default function ApplicantResultsPage() {
           res.forEach(c => {
             if (c.attempts && Array.isArray(c.attempts)) {
               c.attempts.forEach(a => {
+                const evalScore =
+                  a.round_type === "mcq"
+                    ? a.mcq_score
+                    : a.round_type === "coding"
+                      ? a.coding_score
+                      : a.round_type === "interview"
+                        ? a.interview_score
+                        : a.round_type === "human_interview"
+                          ? a.human_interview_score
+                          : (a.mcq_score ?? a.coding_score ?? a.interview_score ?? a.human_interview_score ?? null);
+
+                const defaultComment =
+                  a.round_type === "mcq"
+                    ? "Auto-scored multiple choice assessment (advisory only)."
+                    : a.round_type === "coding"
+                      ? "Coding challenge submission (requires human verification)."
+                      : a.round_type === "human_interview"
+                        ? "Human interview evaluation."
+                        : "AI-assisted interview evaluation (advisory only).";
+
                 flatAttempts.push({
-                  id: a.access_token,
+                  id: a.attempt_id || `${c.candidate_id || c.email}-${a.round_id || a.round_name}`,
                   candidate_name: c.name,
                   candidate_email: c.email,
                   candidate_status: c.status,
                   round_type: a.round_type,
                   round_name: a.round_name,
                   status: a.status,
+                  invitation_status: a.invitation_status || "",
+                  token_expires_at: a.token_expires_at || null,
+                  result_released: Boolean(a.result_released),
+                  release_state: a.release_state || (a.result_released ? "released" : "pending_evaluation"),
+                  human_interview_score: a.human_interview_score ?? null,
                   passing_score: a.passing_score !== undefined && a.passing_score !== null ? a.passing_score : 50,
-                  evaluation_score: a.mcq_score !== undefined && a.mcq_score !== null ? a.mcq_score : (a.coding_score !== undefined && a.coding_score !== null ? a.coding_score : (a.interview_score !== undefined && a.interview_score !== null ? a.interview_score : null)),
+                  evaluation_score: evalScore !== undefined ? evalScore : null,
                   completed_at: a.submitted_at,
                   tab_switch_count: a.proctoring_flags?.filter(f => f.type === 'tab_switch' || f.event_type === 'tab_switch').length || 0,
                   face_missing_count: a.proctoring_flags?.filter(f => f.type === 'face_missing' || f.event_type === 'face_missing').length || 0,
-                  proctoring_screenshots: a.proctoring_flags?.filter(f => f.screenshot_path).map(f => f.screenshot_path) || [],
-                  evaluation_comments: a.interview_summary || (a.round_type === 'mcq' ? 'Auto-evaluated multiple choice test.' : 'Proctored coding challenge test.'),
+                  proctoring_screenshots: a.proctoring_flags?.filter(f => f.screenshot_path).map(f => safeImageSrc(f.screenshot_path)).filter(Boolean) || [],
+                  evaluation_comments: a.interview_summary || defaultComment,
                   interview_transcript: a.interview_transcript || []
                 });
               });
@@ -63,38 +127,76 @@ export default function ApplicantResultsPage() {
   });
 
   const getScoreColorClass = (score) => {
-    if (score >= 80) return "text-green-600 font-bold";
-    if (score >= 50) return "text-amber-600 font-bold";
-    return "text-red-500 font-bold";
+    if (score >= 80) return "text-emerald-700 font-bold";
+    if (score >= 50) return "text-amber-700 font-bold";
+    return "text-slate-700 font-bold";
   };
 
   const renderStatusBadge = (att) => {
     if (att.evaluation_score !== null && att.evaluation_score !== undefined) {
-      const isPassed = att.evaluation_score >= att.passing_score;
-      if (isPassed) {
+      if (att.evaluation_score >= att.passing_score) {
         return (
-          <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
-            <CheckCircle className="w-3 h-3 text-emerald-600" /> PASSED
-          </span>
-        );
-      } else {
-        return (
-          <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-rose-50 text-rose-700 border border-rose-200">
-            <XCircle className="w-3 h-3 text-rose-600" /> FAILED
+          <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-emerald-50 text-emerald-700 border border-emerald-200">
+            <CheckCircle className="w-3 h-3 text-emerald-600" /> Meets Target (Advisory)
           </span>
         );
       }
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-amber-50 text-amber-800 border border-amber-200">
+          <AlertCircle className="w-3 h-3 text-amber-600" /> Below Target (Manual Review)
+        </span>
+      );
+    }
+    if (att.release_state === "pending_release" || att.release_state === "evaluated") {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-indigo-50 text-indigo-700 border border-indigo-200">
+          <Clock className="w-3 h-3 text-indigo-600" /> Awaiting Release
+        </span>
+      );
+    }
+    if (["submitted", "completed", "evaluated"].includes(att.status)) {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-amber-50 text-amber-800 border border-amber-200">
+          <AlertCircle className="w-3 h-3 text-amber-600" /> Pending Verification
+        </span>
+      );
     }
     if (att.status === "in_progress") {
       return (
-        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-blue-50 text-blue-700 border border-blue-200">
-          <Clock className="w-3 h-3 text-blue-600" /> IN PROGRESS
+        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-blue-50 text-blue-700 border border-blue-200">
+          <Clock className="w-3 h-3 text-blue-600" /> In Progress
+        </span>
+      );
+    }
+    if (att.invitation_status === "revoked") {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-slate-100 text-slate-600 border border-slate-200">
+          <AlertCircle className="w-3 h-3 text-slate-500" /> Revoked
+        </span>
+      );
+    }
+    if (att.invitation_status === "expired") {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-slate-100 text-slate-600 border border-slate-200">
+          <Clock className="w-3 h-3 text-slate-500" /> Expired
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-gray-50 text-gray-700 border border-gray-200">
-        <Clock className="w-3 h-3 text-gray-400" /> PENDING
+      <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide bg-gray-50 text-gray-700 border border-gray-200">
+        <Clock className="w-3 h-3 text-gray-400" /> Pending
+      </span>
+    );
+  };
+
+  const renderReleaseBadge = (att) => {
+    const label = att.result_released
+      ? (att.release_state === "release_failed" ? "Released (Email Failed)" : "Released")
+      : (RELEASE_STATE_LABELS[att.release_state] || "Awaiting Release");
+    const cls = RELEASE_STATE_BADGES[att.release_state] || RELEASE_STATE_BADGES.pending_evaluation;
+    return (
+      <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold border ${cls}`}>
+        {label}
       </span>
     );
   };
@@ -134,7 +236,7 @@ export default function ApplicantResultsPage() {
         <div className="flex items-center justify-between">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-gray-900">Online Assessment Results</h1>
-            <p className="mt-1 text-sm text-gray-500">Recruiter real-time monitoring and proctored reports</p>
+            <p className="mt-1 text-sm text-gray-500">Recruiter monitoring, release status, and advisory reports</p>
           </div>
           <button
             onClick={() => navigate(-1)}
@@ -144,8 +246,16 @@ export default function ApplicantResultsPage() {
           </button>
         </div>
 
+        {/* Human-Control Disclaimer Banner */}
+        <div className="mt-5 flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50/80 px-4 py-3 text-xs text-blue-900">
+          <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+          <p className="leading-relaxed">
+            <strong>Advisory Results Only:</strong> Assessment scores, target thresholds, and AI evaluations never automatically reject, hire, or advance candidates. All candidate decisions require human review and explicit result release.
+          </p>
+        </div>
+
         {/* Dashboard Grid */}
-        <div className="mt-8 grid grid-cols-12 gap-6">
+        <div className="mt-6 grid grid-cols-12 gap-6">
           {/* Candidates List Panel */}
           <section className="col-span-12 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm lg:col-span-7">
             <div className="flex items-center justify-between gap-4">
@@ -158,20 +268,21 @@ export default function ApplicantResultsPage() {
               />
             </div>
 
-            <div className="mt-4 overflow-hidden rounded-xl border border-gray-100">
+            <div className="mt-4 overflow-x-auto rounded-xl border border-gray-100">
               <table className="min-w-full divide-y divide-gray-150 text-xs">
                 <thead className="bg-gray-50 font-semibold text-gray-500">
                   <tr>
                     <th className="px-4 py-3 text-left">Candidate</th>
                     <th className="px-4 py-3 text-left">Round</th>
-                    <th className="px-4 py-3 text-left">Status</th>
+                    <th className="px-4 py-3 text-left">Advisory Status</th>
+                    <th className="px-4 py-3 text-left">Release</th>
                     <th className="px-4 py-3 text-right">Score</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-150 bg-white font-medium text-gray-700">
                   {filteredAttempts.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-8 text-center text-gray-400">
+                      <td colSpan={5} className="py-8 text-center text-gray-400">
                         No round attempts recorded yet.
                       </td>
                     </tr>
@@ -191,6 +302,9 @@ export default function ApplicantResultsPage() {
                         <td className="px-4 py-3.5 capitalize">{att.round_name || `${att.round_type} Round`}</td>
                         <td className="px-4 py-3.5">
                           {renderStatusBadge(att)}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          {renderReleaseBadge(att)}
                         </td>
                         <td className="px-4 py-3.5 text-right font-mono font-bold">
                           {att.evaluation_score !== null ? (
@@ -224,23 +338,48 @@ export default function ApplicantResultsPage() {
                     <span className="font-bold text-gray-800">{selectedAttempt.round_name}</span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="font-semibold text-gray-400">Outcome:</span>
+                    <span className="font-semibold text-gray-400">Advisory Status:</span>
                     <div>{renderStatusBadge(selectedAttempt)}</div>
                   </div>
                   <div className="flex justify-between items-center">
+                    <span className="font-semibold text-gray-400">Release State:</span>
+                    <div className="flex items-center gap-2">
+                      {renderReleaseBadge(selectedAttempt)}
+                      <span className="text-[10px] text-gray-500">
+                        ({selectedAttempt.result_released ? "Visible to candidate" : "Hidden from candidate"})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex justify-between items-center">
                     <span className="font-semibold text-gray-400">Score:</span>
-                    <span className={`font-mono font-bold ${getScoreColorClass(selectedAttempt.evaluation_score || 0)}`}>
+                    <span className={`font-mono font-bold ${selectedAttempt.evaluation_score !== null ? getScoreColorClass(selectedAttempt.evaluation_score) : "text-gray-400"}`}>
                       {selectedAttempt.evaluation_score !== null ? `${selectedAttempt.evaluation_score}%` : "Not graded"}
                     </span>
                   </div>
+                  {(selectedAttempt.round_type === "human_interview" || selectedAttempt.human_interview_score !== null) && (
+                    <div className="flex justify-between items-center">
+                      <span className="font-semibold text-gray-400">Human Interview Score:</span>
+                      <span className="font-mono font-bold text-slate-800">
+                        {selectedAttempt.human_interview_score !== null ? `${selectedAttempt.human_interview_score}%` : "Not scored"}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between items-center">
-                    <span className="font-semibold text-gray-400">Passing Threshold:</span>
+                    <span className="font-semibold text-gray-400">Target Threshold (Advisory):</span>
                     <span className="font-mono font-bold text-slate-700">{selectedAttempt.passing_score}%</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="font-semibold text-gray-400">Invitation Status:</span>
+                    <span className="font-medium capitalize text-gray-800">{selectedAttempt.invitation_status || "—"}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="font-semibold text-gray-400">Token Expires At:</span>
+                    <span className="font-medium text-gray-800">{formatDateTime(selectedAttempt.token_expires_at)}</span>
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="font-semibold text-gray-400">Completed at:</span>
                     <span className="font-medium text-gray-800">
-                      {selectedAttempt.completed_at ? new Date(selectedAttempt.completed_at).toLocaleString() : "Pending"}
+                      {selectedAttempt.completed_at ? formatDateTime(selectedAttempt.completed_at) : "Pending"}
                     </span>
                   </div>
                 </div>

@@ -106,9 +106,10 @@ export default function VerificationModal({ isOpen, onClose, type, value, role, 
 
       const res = await axios.post(endpoint, payload);
       if (res.data.success) {
+        const verifyData = res.data.data || {};
         setSuccess('Verification successful!');
         setTimeout(() => {
-          if (onSuccess) onSuccess();
+          if (onSuccess) onSuccess(verifyData);
           onClose();
         }, 1500);
       } else {

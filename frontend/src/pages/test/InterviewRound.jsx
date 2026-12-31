@@ -10,7 +10,6 @@ export default function InterviewRound() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const token = searchParams.get("token") || "";
-  const isMockTest = searchParams.get("is_mock_test") === "true";
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -28,7 +27,8 @@ export default function InterviewRound() {
   const [deviceCheckPassed, setDeviceCheckPassed] = useState(false);
   const [localStream, setLocalStream] = useState(null);
   const [micVolume, setMicVolume] = useState(0);
-  const [cameraStatus, setCameraStatus] = useState("checking"); // "checking" | "allowed" | "denied"
+  const [cameraStatus, setCameraStatus] = useState("checking"); // "checking" | "allowed" | "denied" | "no_consent"
+  const [recorderState, setRecorderState] = useState(null);
 
   // Interview state logs
   const [spokenAnswer, setSpokenAnswer] = useState("");
@@ -40,21 +40,43 @@ export default function InterviewRound() {
   const localVideoRef = useRef(null);
   const activeVideoRef = useRef(null);
   const canvasRef = useRef(null);
-  const audioContextRef = useRef(null);
   const animationFrameRef = useRef(null);
+  const recorderRef = useRef(null);
+  const localStreamRef = useRef(null);
+  const enterTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const withdrawnRef = useRef(false);
 
-  // Initialize Voice Interview hook
+  const cameraConsented = Boolean(context?.camera_consent_recorded ?? context?.consent_camera);
+  const micConsented = Boolean(context?.microphone_consent_recorded ?? context?.consent_microphone);
+
+  const stopLocalMedia = () => {
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks?.().forEach((t) => t.stop());
+      localStreamRef.current = null;
+    }
+    if (activeVideoRef.current) {
+      activeVideoRef.current.srcObject = null;
+    }
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
+  };
+
+  // Initialize Voice Interview hook (gated strictly on microphone consent)
   const {
     phase,
     liveTranscript,
     startRecording,
     stopRecording,
+    stopAll,
     speakText,
     isAiSpeaking,
     isRecording,
     isTranscribing
   } = useVoiceInterview({
     token,
+    micConsented,
     onTranscriptReady: (text) => handleTranscript(text)
   });
 
@@ -69,63 +91,94 @@ export default function InterviewRound() {
       return;
     }
 
-    Promise.all([
-      testAPI.validateToken(token),
-      testAPI.getInterviewQuestions()
-    ])
-      .then(([ctxRes, qRes]) => {
+    testAPI.validateToken(token)
+      .then((ctxRes) => {
+        if (ctxRes?.prerequisites_satisfied === false) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return null;
+        }
         setContext(ctxRes);
+        return testAPI.getInterviewQuestions();
+      })
+      .then((qRes) => {
+        if (!qRes) return;
         setQuestions(qRes);
         setLoading(false);
       })
       .catch((err) => {
+        const errCode = String(err?.data?.code || "").toLowerCase();
+        const errMsg = String(err?.message || "").toLowerCase();
+        if (
+          errCode === "proctoring_prerequisites_missing" ||
+          errCode === "proctoring_requirements_incomplete" ||
+          errMsg.includes("proctoring")
+        ) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return;
+        }
         setError(err.message || "Failed to load voice interview.");
         setLoading(false);
       });
   }, [token]);
 
-  // Request media permissions for Waiting Room diagnostics
+  // Request media permissions for Waiting Room diagnostics (strictly gated on server-recorded consents)
   useEffect(() => {
-    if (loading || deviceCheckPassed || error) return;
+    if (loading || deviceCheckPassed || error || !context) return;
+
+    if (!cameraConsented && !micConsented) {
+      setCameraStatus("no_consent");
+      return;
+    }
 
     let stream = null;
     let audioCtx = null;
     let analyser = null;
     let source = null;
+    let rafId = null;
     let cancelled = false;
 
     (async () => {
       try {
         setCameraStatus("checking");
-        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: cameraConsented,
+          audio: micConsented,
+        });
+        if (cancelled || withdrawnRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        localStreamRef.current = stream;
         setLocalStream(stream);
         setCameraStatus("allowed");
 
-        if (localVideoRef.current) {
+        if (cameraConsented && localVideoRef.current) {
           localVideoRef.current.srcObject = stream;
         }
 
-        // Setup microphone level indicator
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new AudioCtx();
-        analyser = audioCtx.createAnalyser();
-        source = audioCtx.createMediaStreamSource(stream);
-        source.connect(analyser);
-        analyser.fftSize = 64;
+        // Setup microphone level indicator only when microphone consent is active
+        if (micConsented && stream.getAudioTracks().length > 0) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AudioCtx();
+          analyser = audioCtx.createAnalyser();
+          source = audioCtx.createMediaStreamSource(stream);
+          source.connect(analyser);
+          analyser.fftSize = 64;
 
-        const dataArray = new Uint8Array(analyser.frequencyBinCount);
-        
-        const checkVolume = () => {
-          if (cancelled) return;
-          analyser.getByteFrequencyData(dataArray);
-          const sum = dataArray.reduce((a, b) => a + b, 0);
-          const avg = sum / dataArray.length;
-          setMicVolume(Math.min(100, Math.round((avg / 128) * 100)));
-          requestAnimationFrame(checkVolume);
-        };
-        checkVolume();
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
+          const checkVolume = () => {
+            if (cancelled) return;
+            analyser.getByteFrequencyData(dataArray);
+            const sum = dataArray.reduce((a, b) => a + b, 0);
+            const avg = sum / dataArray.length;
+            setMicVolume(Math.min(100, Math.round((avg / 128) * 100)));
+            rafId = requestAnimationFrame(checkVolume);
+          };
+          checkVolume();
+        }
       } catch (err) {
+        if (cancelled) return;
         console.error("Diagnostic permission failed", err);
         setCameraStatus("denied");
       }
@@ -133,40 +186,70 @@ export default function InterviewRound() {
 
     return () => {
       cancelled = true;
-      if (audioCtx) audioCtx.close();
-      stream?.getTracks().forEach((t) => t.stop());
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (audioCtx) audioCtx.close().catch(() => {});
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        if (localStreamRef.current === stream) {
+          localStreamRef.current = null;
+        }
+      }
     };
-  }, [loading, deviceCheckPassed, error]);
+  }, [loading, deviceCheckPassed, error, context, cameraConsented, micConsented]);
 
   // Handle entry into the active interview room
   const handleEnterInterview = () => {
     // Release waiting room media streams
-    if (localStream) {
-      localStream.getTracks().forEach((t) => t.stop());
-    }
+    stopLocalMedia();
+    setLocalStream(null);
     setDeviceCheckPassed(true);
 
-    // Promptly request fresh stream for active split video feed
-    setTimeout(async () => {
-      try {
-        const activeStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-        setLocalStream(activeStream);
-        if (activeVideoRef.current) {
-          activeVideoRef.current.srcObject = activeStream;
-        }
-        
-        // Start interview welcome TTS - FoloUp automated trigger
-        speakText("Hello! I am your AI interviewer today. Let's begin the interview. Here is your first question.", () => {
-          if (questions && questions[0]) {
-            speakText(questions[0].q, () => {
-              startRecording();
-            });
+    if (enterTimerRef.current !== null) {
+      clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+
+    // Promptly request consented stream for active split video feed
+    enterTimerRef.current = setTimeout(async () => {
+      enterTimerRef.current = null;
+      if (!mountedRef.current || withdrawnRef.current) return;
+
+      if (cameraConsented || micConsented) {
+        try {
+          const activeStream = await navigator.mediaDevices.getUserMedia({
+            video: cameraConsented,
+            audio: micConsented,
+          });
+          if (!mountedRef.current || withdrawnRef.current) {
+            activeStream.getTracks().forEach((t) => t.stop());
+            return;
           }
-        });
-      } catch (err) {
-        console.error("Failed to load active webcam stream", err);
-        toast.error("Camera access required for live assessment.");
+          localStreamRef.current = activeStream;
+          setLocalStream(activeStream);
+          if (cameraConsented && activeVideoRef.current) {
+            activeVideoRef.current.srcObject = activeStream;
+          }
+        } catch (err) {
+          console.error("Failed to load active consented media stream", err);
+          if (mountedRef.current) {
+            toast.error("Consented camera/microphone access could not be started.");
+          }
+        }
       }
+
+      if (!mountedRef.current || withdrawnRef.current) return;
+
+      // Start interview welcome TTS - FoloUp automated trigger
+      speakText("Hello! I am your AI interviewer today. Let's begin the interview. Here is your first question.", () => {
+        if (!mountedRef.current || withdrawnRef.current) return;
+        if (questions && questions[0]) {
+          speakText(questions[0].q, () => {
+            if (mountedRef.current && !withdrawnRef.current && micConsented) {
+              startRecording();
+            }
+          });
+        }
+      });
     }, 100);
   };
 
@@ -326,30 +409,71 @@ export default function InterviewRound() {
     }
   };
 
-  const handleFinalSubmit = async () => {
+  const handleConsentWithdrawn = () => {
+    withdrawnRef.current = true;
+    if (enterTimerRef.current !== null) {
+      clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+    stopAll();
+    stopLocalMedia();
+    setLocalStream(null);
+    setContext((prev) =>
+      prev
+        ? {
+            ...prev,
+            camera_consent_recorded: false,
+            microphone_consent_recorded: false,
+            location_consent_recorded: false,
+          }
+        : prev
+    );
+  };
+
+  const handleFinalSubmit = async (reason = "submitted") => {
     if (submitting) return;
     setSubmitting(true);
+    const submitReason = typeof reason === "string" ? reason : "submitted";
+
+    if (enterTimerRef.current !== null) {
+      clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+    stopAll();
+    stopLocalMedia();
+    setLocalStream(null);
+
+    let recordingIncomplete = false;
+    let recordingWithdrawn = false;
 
     try {
-      // Release camera streams
-      if (localStream) {
-        localStream.getTracks().forEach((t) => t.stop());
+      const flushRes = await recorderRef.current?.flushAndStop(submitReason);
+      if (flushRes?.withdrawn) {
+        recordingWithdrawn = true;
+        toast("Consent was withdrawn; proctoring recording stopped.", { icon: "⚠️" });
+      } else if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
+        recordingIncomplete = true;
+        toast.error("Proctoring recording upload was incomplete or failed.");
       }
-      
+    } catch (flushErr) {
+      console.error("Proctoring flush failed", flushErr);
+      recordingIncomplete = true;
+      toast.error("Proctoring recording flush failed.");
+    }
+
+    try {
       await testAPI.finalizeInterview();
-      toast.success("Interview completed! Your answers are submitted.");
-      
-      const currentRoundNum = context.round_number;
-      const nextRound = context.sibling_rounds?.find((r) => r.round_number === currentRoundNum + 1 || (r.status === "pending" && r.round_type !== "interview"));
-      
-      if (nextRound && nextRound.token) {
-        navigate(`/test/${nextRound.round_type}?token=${nextRound.token}`);
+      if (recordingWithdrawn) {
+        toast("Submission received. Proctoring recording stopped after consent withdrawal.", { icon: "⚠️" });
+      } else if (recordingIncomplete) {
+        toast("Submission received, but proctoring recording upload was incomplete.", { icon: "⚠️" });
       } else {
-        if (context?.application_id) {
-          navigate(`/jobs/applications?app_id=${context.application_id}`);
-        } else {
-          navigate("/jobs/applications");
-        }
+        toast.success("Submission received and pending human review.");
+      }
+      if (context?.application_id) {
+        navigate(`/jobs/applications?app_id=${encodeURIComponent(context.application_id)}`);
+      } else {
+        navigate("/jobs/applications");
       }
     } catch (err) {
       toast.error(err.message || "Failed to finalize interview.");
@@ -357,14 +481,19 @@ export default function InterviewRound() {
     }
   };
 
-  // Handle teardown
+  // Handle teardown (cancels pending enter timer, stops TTS/mic/camera)
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (localStream) {
-        localStream.getTracks().forEach((t) => t.stop());
+      mountedRef.current = false;
+      if (enterTimerRef.current !== null) {
+        clearTimeout(enterTimerRef.current);
+        enterTimerRef.current = null;
       }
+      stopAll();
+      stopLocalMedia();
     };
-  }, [localStream]);
+  }, [stopAll]);
 
   if (loading) {
     return (
@@ -427,7 +556,7 @@ export default function InterviewRound() {
 
               <button
                 onClick={handleEnterInterview}
-                disabled={cameraStatus !== "allowed"}
+                disabled={(cameraConsented || micConsented) && cameraStatus !== "allowed"}
                 className="w-full rounded-2xl bg-blue-600 py-3 text-xs font-bold text-white shadow hover:bg-blue-700 transition disabled:opacity-40"
               >
                 Enter Assessment Room
@@ -468,8 +597,50 @@ export default function InterviewRound() {
       jobTitle={context.job_title}
       companyName={context.company_name}
       siblingRounds={context.sibling_rounds}
-      onExpiry={handleFinalSubmit}
+      onExpiry={() => handleFinalSubmit("expired")}
+      recorderRef={recorderRef}
+      proctoringContext={context}
+      onRecorderStateChange={setRecorderState}
+      onConsentWithdrawn={handleConsentWithdrawn}
     >
+      {(() => {
+        const recActive = Boolean(
+          recorderState &&
+            (recorderState.cameraState === "recording" || recorderState.micState === "recording") &&
+            !recorderState.storageUnavailable &&
+            recorderState.failedUploads === 0 &&
+            recorderState.networkOnline &&
+            !recorderState.hasInterruptions &&
+            recorderState.recorderAvailable &&
+            recorderState.sessionState !== "withdrawn"
+        );
+        const recBadgeText = !recorderState
+          ? "Recording Not Started"
+          : recorderState.sessionState === "withdrawn"
+          ? "Consent Withdrawn"
+          : recorderState.storageUnavailable
+          ? "Storage Unavailable"
+          : !recorderState.networkOnline
+          ? "Offline — Queued"
+          : recorderState.failedUploads > 0
+          ? "Upload Failed"
+          : !recorderState.recorderAvailable
+          ? "Recorder Unavailable"
+          : recorderState.hasInterruptions
+          ? "Recording Interrupted"
+          : recActive
+          ? "Recording Active"
+          : "Not Recording";
+        const recDotClass = recActive
+          ? "h-2 w-2 rounded-full bg-red-600 animate-pulse"
+          : recorderState?.sessionState === "withdrawn" ||
+            recorderState?.storageUnavailable ||
+            recorderState?.failedUploads > 0 ||
+            recorderState?.hasInterruptions ||
+            (recorderState && !recorderState.networkOnline)
+          ? "h-2 w-2 rounded-full bg-amber-500"
+          : "h-2 w-2 rounded-full bg-gray-400";
+        return (
       <div className="flex h-full items-center justify-center p-5 overflow-hidden font-sans">
         <div className="flex h-full w-full max-w-5xl flex-col rounded-2xl border border-gray-200 bg-white shadow-sm overflow-hidden">
           {/* Top Header */}
@@ -477,9 +648,9 @@ export default function InterviewRound() {
             <span className="font-semibold text-xs text-slate-700 tracking-wider">
               {!completed ? `Question ${idx + 1} of ${totalQuestions}` : "Interview Completed"}
             </span>
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-red-600 animate-ping" />
-              <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">Live Review Proctored</span>
+            <div className="flex items-center gap-2" role="status">
+              <span className={recDotClass} />
+              <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">{recBadgeText}</span>
             </div>
           </div>
 
@@ -625,12 +796,12 @@ export default function InterviewRound() {
                   <div className="space-y-1.5">
                     <h2 className="text-xl font-bold text-gray-900 leading-tight">Assessment Complete!</h2>
                     <p className="text-xs text-gray-500 leading-relaxed max-w-xs mx-auto">
-                      All your voice responses and proctoring telemetry logs have been compiled successfully. Press below to finalize.
+                      Your responses are ready to submit. Click below to finalize and upload any pending proctoring recordings.
                     </p>
                   </div>
 
                   <button
-                    onClick={handleFinalSubmit}
+                    onClick={() => handleFinalSubmit("submitted")}
                     disabled={submitting}
                     className="w-full rounded-2xl bg-green-600 py-3 text-xs font-bold text-white shadow-md hover:bg-green-700 transition"
                   >
@@ -642,6 +813,8 @@ export default function InterviewRound() {
           </div>
         </div>
       </div>
+        );
+      })()}
     </TestShell>
   );
 }

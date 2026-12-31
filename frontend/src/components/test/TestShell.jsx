@@ -14,7 +14,11 @@ export function TestShell({
   jobTitle,
   companyName,
   siblingRounds = [],
-  onExpiry
+  onExpiry,
+  recorderRef = null,
+  proctoringContext = null,
+  onRecorderStateChange = null,
+  onConsentWithdrawn = null
 }) {
   const navigate = useNavigate();
 
@@ -127,7 +131,12 @@ export function TestShell({
       </main>
 
       {/* Float Proctoring Camera */}
-      <ProctoringCamera />
+      <ProctoringCamera
+        recorderRef={recorderRef}
+        proctoringContext={proctoringContext}
+        onRecorderStateChange={onRecorderStateChange}
+        onConsentWithdrawn={onConsentWithdrawn}
+      />
     </div>
   );
 }

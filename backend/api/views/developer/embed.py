@@ -1,14 +1,27 @@
 import json
 import secrets
+import uuid
+import logging
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from jose import jwt
 
 from api.models import DeveloperAccount, EmbedToken
 from api.decorators import require_developer_jwt, JWT_SECRET, JWT_ALGORITHM
 from models.schemas import success_response, error_response
+
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 @csrf_exempt
 @require_developer_jwt
@@ -32,11 +45,17 @@ def tokens_root(request):
             ]
             return JsonResponse(success_response(result))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("embed tokens GET failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     elif request.method == "POST":
         try:
-            data = json.loads(request.body)
+            try:
+                data = json.loads(request.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(data, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
             allowed_domain = data.get("allowed_domain")
             if not allowed_domain:
                 return JsonResponse(error_response("allowed_domain is required"), status=400)
@@ -75,7 +94,8 @@ Between.init({{
                 "html_snippet": html_snippet
             }))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("embed tokens POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
     else:
         return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -86,6 +106,8 @@ def revoke_embed_token(request, token_id):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
+        if not _is_valid_uuid(token_id):
+            return JsonResponse(error_response("Invalid token ID format"), status=400)
         token = EmbedToken.objects.filter(id=token_id, developer_id=dev.id).first()
         if not token:
             return JsonResponse(error_response("Embed token not found"), status=404)
@@ -95,7 +117,8 @@ def revoke_embed_token(request, token_id):
 
         return JsonResponse(success_response({"message": "Embed token revoked"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("revoke_embed_token failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def serve_embed_js(request):
@@ -148,9 +171,13 @@ def validate_embed_token(request):
         if not embed_token:
             return JsonResponse(error_response("Missing X-Embed-Token header or token parameter"), status=400)
 
-        token = EmbedToken.objects.filter(token=embed_token, is_active=True).first()
+        token = EmbedToken.objects.select_related("developer").filter(token=embed_token, is_active=True).first()
         if not token:
             return JsonResponse(error_response("Invalid or revoked embed token"), status=401)
+        if token.expires_at and token.expires_at <= timezone.now():
+            return JsonResponse(error_response("Embed token has expired"), status=401)
+        if getattr(token.developer, "is_banned", False):
+            return JsonResponse(error_response("Account is banned"), status=403)
 
         # Extract domain from origin/referer
         if origin:
@@ -159,16 +186,19 @@ def validate_embed_token(request):
         else:
             request_domain = ""
 
-        # Validate domain if domain restriction is set (allow *, localhost, 127.0.0.1, or exact host match)
-        allowed = (token.allowed_domain or "").lower()
+        # Exact host match; fail closed when Origin/Referer is missing on domain-restricted tokens.
+        allowed = (token.allowed_domain or "").strip().lower().rstrip(".")
         if allowed and allowed != "*":
-            if request_domain and request_domain not in ["localhost", "127.0.0.1"] and allowed not in request_domain:
+            allowed_host = (urlparse(allowed).hostname or allowed).strip().lower().rstrip(".")
+            req_host = (request_domain or "").strip().lower().rstrip(".")
+            if not req_host or req_host != allowed_host:
                 return JsonResponse(error_response("Domain not authorized for this embed token"), status=403)
 
-        # Generate short-lived JWT (1 hour) for widget iframe
+        # Generate short-lived SCOPED JWT (1 hour) — cannot access developer portal management routes
         payload = {
             "developer_id": str(token.developer_id),
             "embed_token_id": str(token.id),
+            "scope": "embed_widget",
             "permissions": token.permissions,
             "exp": datetime.utcnow() + timedelta(hours=1)
         }
@@ -182,4 +212,5 @@ def validate_embed_token(request):
             "expires_in": 3600
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("validate_embed_token failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

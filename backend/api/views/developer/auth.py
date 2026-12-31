@@ -10,11 +10,25 @@ from api.models import DeveloperAccount, DeveloperAPIKey, BillingSubscription, C
 from api.decorators import require_developer_jwt, JWT_SECRET, JWT_ALGORITHM, rate_limit_ip
 from models.schemas import success_response, error_response
 from api.services.email_service import send_welcome_email
+from api.services.private_documents import (
+    sanitize_public_branding_value,
+    validate_profile_branding_value,
+)
 
 import logging
 logger = logging.getLogger(__name__)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "developer_register")
@@ -22,26 +36,37 @@ def register(request):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         company_name = data.get("company_name")
-        email = data.get("email")
+        email_raw = data.get("email")
         password = data.get("password")
         
-        if not company_name or not email or not password:
+        if not isinstance(email_raw, str) or not isinstance(password, str) or not isinstance(company_name, str):
+            return JsonResponse(error_response("company_name, email, and password are required"), status=400)
+        email = email_raw.strip().lower()
+        if not company_name.strip() or not email or not password:
             return JsonResponse(error_response("company_name, email, and password are required"), status=400)
 
-        if DeveloperAccount.objects.filter(email=email).exists():
+        if DeveloperAccount.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("Email already registered"), status=400)
 
         hashed_pwd = pwd_context.hash(password[:72])
         verification_token = secrets.token_urlsafe(32)
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "developer",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         new_dev = DeveloperAccount.objects.create(
             company_name=company_name,
             email=email,
             password_hash=hashed_pwd,
-            tier=data.get("tier", "free"),
-            is_verified=True,
+            tier="free",
+            is_verified=verified_email,
             verification_token=verification_token,
             website_url=data.get("website_url")
         )
@@ -111,7 +136,8 @@ def register(request):
 
         return resp
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer register failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @rate_limit_ip(5, 60, "developer_login")
@@ -120,21 +146,25 @@ def login(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     email = None
     try:
-        data = json.loads(request.body)
-        email = data.get("email")
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        email_raw = data.get("email")
         password = data.get("password")
+        if not isinstance(email_raw, str) or not isinstance(password, str):
+            return JsonResponse(error_response("Email and password are required"), status=400)
+        email = email_raw.strip().lower()
         if not email or not password:
             return JsonResponse(error_response("Email and password are required"), status=400)
 
-        dev = DeveloperAccount.objects.filter(email=email).first()
+        dev = DeveloperAccount.objects.filter(email__iexact=email).first()
         if not dev:
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
         if not pwd_context.verify(password[:72], dev.password_hash):
             return JsonResponse(error_response("Invalid credentials"), status=401)
 
-        comp = Company.objects.filter(email=email).first()
-        if comp and getattr(comp, "is_banned", False):
+        if getattr(dev, "is_banned", False):
             return JsonResponse(error_response("You are banned by admin. Please contact support."), status=403)
 
         payload = {
@@ -153,14 +183,15 @@ def login(request):
             "company_name": getattr(dev, "company_name", ""),
             "email": dev.email,
             "tier": dev.tier,
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
             "website_url": getattr(dev, "website_url", "") or "",
             "is_verified": getattr(dev, "is_verified", True),
             "email_verified": getattr(dev, "email_verified", True),
             "phone_verified": getattr(dev, "phone_verified", True),
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -174,7 +205,7 @@ def get_me(request):
             "full_name": getattr(dev, "full_name", "") or getattr(dev, "company_name", ""),
             "company_name": getattr(dev, "company_name", ""),
             "email": getattr(dev, "email", ""),
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
             "tier": getattr(dev, "tier", "free"),
             "is_verified": getattr(dev, "is_verified", False),
             "phone_verified": getattr(dev, "phone_verified", False),
@@ -183,8 +214,8 @@ def get_me(request):
             "created_at": dev.created_at.isoformat() if getattr(dev, "created_at", None) else None
         }))
     except Exception as e:
-        logger.error(f"Error in developer get_me: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer get_me failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -192,7 +223,9 @@ def patch_me(request):
     if request.method != "PATCH":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
-        data = json.loads(request.body)
+        data, err_resp = _parse_json_object(request)
+        if err_resp is not None:
+            return err_resp
         dev = request.developer
         
         if "full_name" in data and data["full_name"] is not None:
@@ -203,8 +236,13 @@ def patch_me(request):
             dev.website_url = data["website_url"]
         if "allowed_domains" in data and data["allowed_domains"] is not None:
             dev.allowed_domains = data["allowed_domains"]
-        if "avatar_path" in data and data["avatar_path"] is not None:
-            dev.avatar_path = data["avatar_path"]
+        if "avatar_path" in data:
+            ok, normalized_avatar = validate_profile_branding_value(
+                data.get("avatar_path"), "developers", dev.id
+            )
+            if not ok:
+                return JsonResponse(error_response("Invalid avatar_path format"), status=400)
+            dev.avatar_path = normalized_avatar if normalized_avatar else ""
 
         dev.save()
 
@@ -212,12 +250,13 @@ def patch_me(request):
             "message": "Profile updated",
             "full_name": getattr(dev, "full_name", "") or dev.company_name,
             "company_name": dev.company_name,
-            "avatar_path": getattr(dev, "avatar_path", "") or "",
+            "avatar_path": sanitize_public_branding_value(getattr(dev, "avatar_path", "") or "", "developers"),
             "website_url": dev.website_url,
             "allowed_domains": dev.allowed_domains
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer patch_me failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -230,7 +269,8 @@ def delete_account(request):
         dev.delete()
         return JsonResponse(success_response({"message": "Developer account deleted successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer delete_account failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -238,7 +278,7 @@ def delete_account(request):
 def upload_avatar(request):
     """
     POST /api/developer/auth/upload-avatar or /api/v1/developer/auth/upload-avatar
-    Upload a developer profile photo/avatar. Size limit: 5MB.
+    Upload a developer profile photo/avatar. Size limit: 2MB.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
@@ -246,21 +286,29 @@ def upload_avatar(request):
         import os
         import uuid
         import base64
+        from api.services.private_documents import (
+            MAX_BRANDING_IMAGE_BYTES,
+            validate_branding_image_bytes,
+        )
         dev = request.developer
         file = request.FILES.get("file") or request.FILES.get("avatar")
         if not file:
             return JsonResponse(error_response("No file provided"), status=400)
 
-        if file.size > 5 * 1024 * 1024:
-            return JsonResponse(error_response("File size must be under 5 MB"), status=400)
+        if file.size > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
 
         allowed_ext = (".png", ".jpg", ".jpeg", ".webp")
         ext = os.path.splitext(file.name.lower())[1]
         if ext not in allowed_ext:
             return JsonResponse(error_response("Only PNG, JPG, JPEG, or WEBP images are allowed"), status=400)
 
-        file_content = file.read()
-        mime_type = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
+        file_content = file.read(MAX_BRANDING_IMAGE_BYTES + 1)
+        if len(file_content) > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
+        mime_type = validate_branding_image_bytes(file_content, ext)
+        if not mime_type:
+            return JsonResponse(error_response("Invalid image file content or size"), status=400)
         base64_encoded = base64.b64encode(file_content).decode("utf-8")
         avatar_url_path = f"data:{mime_type};base64,{base64_encoded}"
 
@@ -283,6 +331,6 @@ def upload_avatar(request):
             "avatar_path": dev.avatar_path
         }))
     except Exception as e:
-        logger.error(f"Error uploading developer avatar: {e}", exc_info=True)
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("developer upload_avatar failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

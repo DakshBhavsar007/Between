@@ -33,7 +33,7 @@ def extract_text_from_file(file_path):
     try:
         return AdvancedAtsParsingAgent.extract_text_column_aware(file_path)
     except Exception as e:
-        logger.error("Failed to extract text from file %s: %s", file_path, e)
+        logger.error("Failed to extract text from file (%s)", type(e).__name__)
         return ""
 
 
@@ -76,7 +76,7 @@ def expand_job_description_if_short(jd_text):
                 logger.info("Short JD '%s' expanded successfully.", stripped)
                 return expanded_jd
         except Exception as e:
-            logger.error("Failed to expand short JD: %s", e)
+            logger.error("Failed to expand short JD (%s)", type(e).__name__)
     return stripped
 
 
@@ -120,7 +120,9 @@ def ats_check(request):
         if request.body:
             try:
                 body = json.loads(request.body)
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(body, dict):
                 return JsonResponse(error_response("Invalid JSON body"), status=400)
                 
         resume_draft_id = body.get("resumeDraftId")
@@ -135,6 +137,10 @@ def ats_check(request):
         
         # Determine source content
         if resume_draft_id:
+            try:
+                uuid.UUID(str(resume_draft_id))
+            except (ValueError, TypeError, AttributeError):
+                return JsonResponse(error_response("Invalid resumeDraftId format"), status=400)
             # Case B (saved draft): Load from database
             try:
                 draft = ResumeDraft.objects.get(id=resume_draft_id, seeker=request.seeker)
@@ -190,8 +196,8 @@ def ats_check(request):
         return JsonResponse(success_response(report))
         
     except Exception as e:
-        logger.error("Error in ATS check view: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("ats_check failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -205,6 +211,7 @@ def manage_drafts(request):
         try:
             drafts = ResumeDraft.objects.filter(seeker=request.seeker).order_by("-updated_at")
             data = []
+            from api.services.private_documents import build_signed_document_url
             for d in drafts:
                 data.append({
                     "id": str(d.id),
@@ -213,15 +220,15 @@ def manage_drafts(request):
                     "content": d.content,
                     "atsScore": d.ats_score,
                     "atsReport": d.ats_report,
-                    "exportedPdfPath": d.exported_pdf_path,
+                    "exportedPdfPath": build_signed_document_url("seeker_export", d.id) if d.exported_pdf_path else None,
                     "isActive": d.is_active,
                     "createdAt": d.created_at.isoformat(),
                     "updatedAt": d.updated_at.isoformat()
                 })
             return JsonResponse(success_response(data))
         except Exception as e:
-            logger.error("Error listing drafts: %s", e)
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("manage_drafts GET failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
         
     elif request.method == "POST":
         try:
@@ -231,7 +238,12 @@ def manage_drafts(request):
                 if existing_drafts_count >= 1:
                     return JsonResponse(error_response("You have reached the limit of 1 active resume draft on the Free Plan. Please upgrade to Premium for unlimited drafts."), status=403)
 
-            body = json.loads(request.body)
+            try:
+                body = json.loads(request.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(body, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
             title = body.get("title", "Untitled Resume")
             template_id = body.get("templateId", "modern")
             content = body.get("content")
@@ -354,8 +366,8 @@ def manage_drafts(request):
                 "createdAt": draft.created_at.isoformat()
             }))
         except Exception as e:
-            logger.error("Error creating draft: %s", e)
-            return JsonResponse(error_response(f"Server error: {e}"), status=500)
+            logger.error("manage_drafts POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
             
     return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -369,11 +381,16 @@ def draft_detail(request, draft_id):
     DELETE /api/v1/seeker/resume/drafts/<draft_id>
     """
     try:
+        uuid.UUID(str(draft_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid draft ID format"), status=400)
+    try:
         draft = ResumeDraft.objects.get(id=draft_id, seeker=request.seeker)
     except ResumeDraft.DoesNotExist:
         return JsonResponse(error_response("Resume draft not found"), status=404)
         
     if request.method == "GET":
+        from api.services.private_documents import build_signed_document_url
         return JsonResponse(success_response({
             "id": str(draft.id),
             "title": draft.title,
@@ -381,7 +398,7 @@ def draft_detail(request, draft_id):
             "content": draft.content,
             "atsScore": draft.ats_score,
             "atsReport": draft.ats_report,
-            "exportedPdfPath": draft.exported_pdf_path,
+            "exportedPdfPath": build_signed_document_url("seeker_export", draft.id) if draft.exported_pdf_path else None,
             "isActive": draft.is_active,
             "createdAt": draft.created_at.isoformat(),
             "updatedAt": draft.updated_at.isoformat()
@@ -389,16 +406,19 @@ def draft_detail(request, draft_id):
         
     elif request.method == "PATCH":
         try:
-            body = json.loads(request.body)
+            try:
+                body = json.loads(request.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(body, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
             if "title" in body:
                 draft.title = body["title"]
             if "templateId" in body:
                 draft.template_id = body["templateId"]
             if "content" in body:
                 draft.content = body["content"]
-            if "exportedPdfPath" in body:
-                draft.exported_pdf_path = body["exportedPdfPath"]
-            
+            # Ignore client-supplied exportedPdfPath to prevent server path spoofing.
             draft.save()
             return JsonResponse(success_response({
                 "id": str(draft.id),
@@ -408,8 +428,8 @@ def draft_detail(request, draft_id):
                 "updatedAt": draft.updated_at.isoformat()
             }))
         except Exception as e:
-            logger.error("Error updating draft: %s", e)
-            return JsonResponse(error_response(f"Server error: {e}"), status=500)
+            logger.error("draft_detail PATCH failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
             
     elif request.method == "DELETE":
         draft.delete()
@@ -430,6 +450,10 @@ def activate_draft(request, draft_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
         
+    try:
+        uuid.UUID(str(draft_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid draft ID format"), status=400)
     try:
         draft = ResumeDraft.objects.get(id=draft_id, seeker=request.seeker)
     except ResumeDraft.DoesNotExist:
@@ -462,7 +486,7 @@ def activate_draft(request, draft_id):
             parsed_response = async_to_sync(parser.parse)(file_path, "pdf")
             parsed = parsed_response.get("parsed", {}) or {}
         except Exception as parse_err:
-            logger.warning("Activation parsing fallback failed: %s", parse_err)
+            logger.warning("Activation parsing fallback failed (%s)", type(parse_err).__name__)
             
         # Extract details directly from draft.content first (since it is perfectly structured)
         content_personal = draft.content.get("personalInfo", {}) or {}
@@ -488,7 +512,7 @@ def activate_draft(request, draft_id):
             norm_agent = SkillNormalizationAgent()
             normalized_skills = async_to_sync(norm_agent.normalize)(raw_skills)
         except Exception as norm_err:
-            logger.warning("Activation skill normalization failed: %s", norm_err)
+            logger.warning("Activation skill normalization failed (%s)", type(norm_err).__name__)
             normalized_skills = raw_skills
 
         # Estimate experience years
@@ -574,8 +598,8 @@ def activate_draft(request, draft_id):
         }))
         
     except Exception as e:
-        logger.error("Failed to activate draft resume: %s", e)
-        return JsonResponse(error_response(f"Sync/Activation failed: {e}"), status=500)
+        logger.error("activate_draft failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -672,8 +696,8 @@ def import_file_draft(request):
         }))
 
     except Exception as e:
-        logger.error("Failed to import and parse resume draft: %s", e)
-        return JsonResponse(error_response(f"Import/Parsing failed: {e}"), status=500)
+        logger.error("import_file_draft failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -692,7 +716,12 @@ def optimize_resume_draft(request):
         if seeker.tier != "premium":
             return JsonResponse(error_response("AI Resume Enhancer is a Premium feature. Please upgrade to Premium to use AI tailoring and optimization."), status=403)
 
-        body = json.loads(request.body)
+        try:
+            body = json.loads(request.body)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(body, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         content = body.get("content", {})
         target_job_desc = body.get("targetJobDescription", "")
         target_job_desc = expand_job_description_if_short(target_job_desc)
@@ -737,7 +766,7 @@ def optimize_resume_draft(request):
                             target_keywords = val
                             break
             except Exception as e:
-                logger.warning("Job description keyword extraction failed: %s", e)
+                logger.warning("Job description keyword extraction failed (%s)", type(e).__name__)
                 
         # If no keywords were extracted (or no job desc provided), use high-quality fallbacks based on candidate's title
         if not target_keywords:
@@ -842,8 +871,8 @@ def optimize_resume_draft(request):
         }))
         
     except Exception as e:
-        logger.error("Failed to generate resume optimizations: %s", e)
-        return JsonResponse(error_response(f"Optimization failed: {e}"), status=500)
+        logger.error("optimize_resume_draft failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -863,7 +892,12 @@ def enhance_resume_draft(request):
         if seeker.tier != "premium":
             return JsonResponse(error_response("AI Resume Enhancer is a Premium feature. Please upgrade to Premium to use AI enhancement."), status=403)
 
-        body = json.loads(request.body)
+        try:
+            body = json.loads(request.body)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        if not isinstance(body, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         resume_draft_id = body.get("resumeDraftId")
         content = body.get("content")
         target_job_desc = body.get("targetJobDescription", "")
@@ -872,6 +906,10 @@ def enhance_resume_draft(request):
 
         draft = None
         if resume_draft_id:
+            try:
+                uuid.UUID(str(resume_draft_id))
+            except (ValueError, TypeError, AttributeError):
+                return JsonResponse(error_response("Invalid resumeDraftId format"), status=400)
             try:
                 draft = ResumeDraft.objects.get(id=resume_draft_id, seeker=request.seeker)
                 resume_data = draft.content or {}
@@ -902,7 +940,7 @@ def enhance_resume_draft(request):
         result = agent.enhance(resume_data, target_job_desc, live_ats_score=live_ats_score)
 
         if not result.get("success"):
-            logger.warning("Enhancer returned fallback data: %s", result.get("error"))
+            logger.warning("Enhancer returned fallback data")
 
         # 3. Merge ATS missing keywords to guarantee the modal and sidebar match exactly
         if result.get("success") and "data" in result:
@@ -920,8 +958,8 @@ def enhance_resume_draft(request):
         return JsonResponse(success_response(result.get("data")))
 
     except Exception as e:
-        logger.error("Error in enhance_resume_draft view: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("enhance_resume_draft failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -935,6 +973,10 @@ def export_draft_pdf(request, draft_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    try:
+        uuid.UUID(str(draft_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid draft ID format"), status=400)
     try:
         draft = ResumeDraft.objects.get(id=draft_id, seeker=request.seeker)
     except ResumeDraft.DoesNotExist:
@@ -961,15 +1003,16 @@ def export_draft_pdf(request, draft_id):
             draft.metadata["exported_pdf_path"] = output_path
             draft.save()
 
-        # Build download URL matching Django's uploads route settings
-        download_url = f"/uploads/seekers/{request.seeker.id}/exports/{draft.id}_export.pdf"
+        # Return short-lived HMAC-signed private download URL (never leak physical server path)
+        from api.services.private_documents import build_signed_document_url
+        download_url = build_signed_document_url("seeker_export", draft.id)
         return JsonResponse(success_response({
-            "exportedPdfPath": output_path,
+            "exportedPdfPath": download_url,
             "downloadUrl": download_url
         }))
     except Exception as e:
-        logger.error("PDF export failed for draft %s: %s", draft_id, e)
-        return JsonResponse(error_response(f"Export failed: {e}"), status=500)
+        logger.error("export_draft_pdf failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -979,6 +1022,10 @@ def manage_versions(request, draft_id):
     GET /api/v1/seeker/resume/drafts/<draft_id>/versions - List checkpoints
     POST /api/v1/seeker/resume/drafts/<draft_id>/versions - Create a new Named Version checkpoint
     """
+    try:
+        uuid.UUID(str(draft_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid draft ID format"), status=400)
     try:
         draft = ResumeDraft.objects.get(id=draft_id, seeker=request.seeker)
     except ResumeDraft.DoesNotExist:
@@ -1000,7 +1047,12 @@ def manage_versions(request, draft_id):
         try:
             body = {}
             if request.body:
-                body = json.loads(request.body)
+                try:
+                    body = json.loads(request.body)
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    return JsonResponse(error_response("Invalid JSON body"), status=400)
+                if not isinstance(body, dict):
+                    return JsonResponse(error_response("Invalid JSON body"), status=400)
             
             title = body.get("title")
             if not title:
@@ -1020,8 +1072,8 @@ def manage_versions(request, draft_id):
                 "createdAt": version.created_at.isoformat()
             }))
         except Exception as e:
-            logger.error("Error creating version snapshot: %s", e)
-            return JsonResponse(error_response(f"Failed to create version: {e}"), status=500)
+            logger.error("manage_versions POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -1035,6 +1087,11 @@ def restore_version(request, draft_id, version_id):
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
 
+    try:
+        uuid.UUID(str(draft_id))
+        uuid.UUID(str(version_id))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(error_response("Invalid ID format"), status=400)
     try:
         draft = ResumeDraft.objects.get(id=draft_id, seeker=request.seeker)
         version = ResumeVersion.objects.get(id=version_id, draft=draft)
@@ -1063,8 +1120,8 @@ def restore_version(request, draft_id, version_id):
     except ResumeVersion.DoesNotExist:
         return JsonResponse(error_response("Version checkpoint not found"), status=404)
     except Exception as e:
-        logger.error("Error restoring version: %s", e)
-        return JsonResponse(error_response(f"Restore failed: {e}"), status=500)
+        logger.error("restore_version failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -1072,52 +1129,62 @@ def debug_project_relevance(request):
     """
     POST /api/debug/project-relevance
     Debug endpoint for inspecting the new project relevance scoring logic.
+    Strictly gated: returns 404 when DEBUG is False and requires admin JWT when DEBUG is True.
     """
     from django.conf import settings
-    from django.http import Http404
+    from api.decorators import require_admin_jwt
     if not settings.DEBUG:
-        raise Http404("Not Found")
+        return JsonResponse(error_response("Not found"), status=404)
 
-    if request.method != "POST":
-        return JsonResponse(error_response("Method not allowed"), status=405)
-        
-    try:
-        body = json.loads(request.body)
-        resume_input = body.get("resume")
-        jd_text = body.get("job_description", "")
-        
-        parsed_data = {}
-        resume_text = ""
-        
-        if isinstance(resume_input, dict):
-            parsed_data = resume_input
-        elif isinstance(resume_input, list):
-            parsed_data = {"projects": resume_input}
-        elif isinstance(resume_input, str):
-            resume_text = resume_input
+    @require_admin_jwt
+    def _authed_debug(req):
+        if req.method != "POST":
+            return JsonResponse(error_response("Method not allowed"), status=405)
+
+        try:
             try:
-                parsed_data = json.loads(resume_input)
-                resume_text = ""
-            except Exception:
-                pass
-                
-        agent = AtsCompatibilityAgent()
-        report = agent.analyze(resume_text, parsed_data, jd_text)
-        
-        pr = report.get("detailed_breakdown", {}).get("project_relevance", {})
-        
-        output = {
-            "projects_found": pr.get("projects_found", []),
-            "keywords_extracted": pr.get("project_keywords", []),
-            "semantic_similarity": pr.get("semantic_similarity", 0.0),
-            "technology_overlap": pr.get("technology_overlap", 0.0),
-            "responsibility_overlap": pr.get("responsibility_overlap", 0.0),
-            "final_project_score": pr.get("score", 0.0),
-            "reasoning": [pr.get("reason", "")]
-        }
-        
-        return JsonResponse(success_response(output))
-    except Exception as e:
-        logger.error("Error in debug project relevance endpoint: %s", e)
-        return JsonResponse(error_response(f"Debug failed: {e}"), status=500)
+                body = json.loads(req.body)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            if not isinstance(body, dict):
+                return JsonResponse(error_response("Invalid JSON body"), status=400)
+            resume_input = body.get("resume")
+            jd_text = body.get("job_description", "")
+
+            parsed_data = {}
+            resume_text = ""
+
+            if isinstance(resume_input, dict):
+                parsed_data = resume_input
+            elif isinstance(resume_input, list):
+                parsed_data = {"projects": resume_input}
+            elif isinstance(resume_input, str):
+                resume_text = resume_input
+                try:
+                    parsed_data = json.loads(resume_input)
+                    resume_text = ""
+                except Exception:
+                    pass
+
+            agent = AtsCompatibilityAgent()
+            report = agent.analyze(resume_text, parsed_data, jd_text)
+
+            pr = report.get("detailed_breakdown", {}).get("project_relevance", {})
+
+            output = {
+                "projects_found": pr.get("projects_found", []),
+                "keywords_extracted": pr.get("project_keywords", []),
+                "semantic_similarity": pr.get("semantic_similarity", 0.0),
+                "technology_overlap": pr.get("technology_overlap", 0.0),
+                "responsibility_overlap": pr.get("responsibility_overlap", 0.0),
+                "final_project_score": pr.get("score", 0.0),
+                "reasoning": [pr.get("reason", "")]
+            }
+
+            return JsonResponse(success_response(output))
+        except Exception as e:
+            logger.error("debug_project_relevance failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
+
+    return _authed_debug(request)
 

@@ -1,5 +1,7 @@
 import json
 import secrets
+import uuid
+import logging
 from datetime import datetime, timezone, timedelta
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -7,6 +9,26 @@ from django.views.decorators.csrf import csrf_exempt
 from api.models import DeveloperAccount, DeveloperAPIKey, APIUsageLog, MonthlyUsageSummary
 from api.decorators import require_developer_jwt
 from models.schemas import success_response, error_response
+
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_uuid(val):
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _parse_json_object(request):
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse(error_response("Invalid JSON body"), status=400)
+    return data, None
 
 TIER_KEY_LIMITS = {
     "free": 2,
@@ -62,11 +84,14 @@ def keys_root(request):
                 "production_keys": production_keys
             }))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("keys_root GET failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
 
     elif request.method == "POST":
         try:
-            data = json.loads(request.body)
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
             key_name = data.get("key_name")
             env = data.get("environment", "test")
             if not key_name:
@@ -102,8 +127,7 @@ def keys_root(request):
                     masked_key=secret[:12] + "••••••••"
                 )
             except Exception as mail_err:
-                import logging
-                logging.getLogger(__name__).warning("Failed to send dev api key email: %s", mail_err)
+                logger.warning("Failed to send dev api key email (%s)", type(mail_err).__name__)
 
             return JsonResponse(success_response({
                 "id": str(new_key.id),
@@ -114,7 +138,8 @@ def keys_root(request):
                 "message": "Save your secret key — shown only once"
             }))
         except Exception as e:
-            return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+            logger.error("keys_root POST failed (%s)", type(e).__name__)
+            return JsonResponse(error_response("An internal error occurred."), status=500)
     else:
         return JsonResponse(error_response("Method not allowed"), status=405)
 
@@ -124,12 +149,16 @@ def key_operations(request, key_id):
     """Handles PATCH (rename) and DELETE (revoke) api-key"""
     dev = request.developer
     try:
+        if not _is_valid_uuid(key_id):
+            return JsonResponse(error_response("Invalid API Key ID format"), status=400)
         key = DeveloperAPIKey.objects.filter(id=key_id, developer_id=dev.id).first()
         if not key:
             return JsonResponse(error_response("API Key not found"), status=404)
 
         if request.method == "PATCH":
-            data = json.loads(request.body)
+            data, err_resp = _parse_json_object(request)
+            if err_resp is not None:
+                return err_resp
             key_name = data.get("key_name")
             if not key_name:
                 return JsonResponse(error_response("key_name is required"), status=400)
@@ -146,7 +175,8 @@ def key_operations(request, key_id):
         else:
             return JsonResponse(error_response("Method not allowed"), status=405)
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("key_operations failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -155,6 +185,8 @@ def rotate_key(request, key_id):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
+        if not _is_valid_uuid(key_id):
+            return JsonResponse(error_response("Invalid API Key ID format"), status=400)
         key = DeveloperAPIKey.objects.filter(id=key_id, developer_id=dev.id).first()
         if not key:
             return JsonResponse(error_response("API Key not found"), status=404)
@@ -173,7 +205,8 @@ def rotate_key(request, key_id):
             "message": "Key rotated. Old secret is now invalid. Save this — shown only once"
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("rotate_key failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -182,12 +215,17 @@ def key_usage(request, key_id):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
+        if not _is_valid_uuid(key_id):
+            return JsonResponse(error_response("Invalid API Key ID format"), status=400)
         key = DeveloperAPIKey.objects.filter(id=key_id, developer_id=dev.id).first()
         if not key:
             return JsonResponse(error_response("API Key not found"), status=404)
 
         period = request.GET.get("period", "7d")
-        days = int(period.replace("d", ""))
+        try:
+            days = int(period.replace("d", ""))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid period parameter"), status=400)
         cutoff = datetime.utcnow() - timedelta(days=days)
 
         logs = APIUsageLog.objects.filter(
@@ -221,4 +259,5 @@ def key_usage(request, key_id):
             "avg_latency_ms": avg_latency
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("key_usage failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

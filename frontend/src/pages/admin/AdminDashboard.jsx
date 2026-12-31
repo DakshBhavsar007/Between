@@ -26,17 +26,48 @@ import {
   Cpu
 } from 'lucide-react';
 import { useAdminAuthStore } from '../../stores/adminAuthStore';
-import { API_HOST } from '../../lib/api';
+import { API_HOST, adminProctoringAPI } from '../../lib/api';
+import AdminMailStudioTab from '../../components/admin/AdminMailStudioTab';
+import AdminPipelineTab from '../../components/admin/AdminPipelineTab';
+import AdminReviewsTab from '../../components/admin/AdminReviewsTab';
+import AdminProctoringTab from '../../components/admin/AdminProctoringTab';
+import AdminJobsTab from '../../components/admin/AdminJobsTab';
+
+const SELF_FILTERED_TABS = new Set([
+  'pipeline',
+  'reviews',
+  'proctoring',
+  'recruitment-mail',
+  'sessions',
+  'llm',
+  'groq-keys',
+  'agent-config',
+  'audit-log',
+]);
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
   const adminAuth = useAdminAuthStore();
-  
-  const [activeTab, setActiveTab] = useState('seekers');
+  const currentAdmin = adminAuth.adminUser || (() => {
+    try {
+      return JSON.parse(localStorage.getItem('admin_user') || 'null');
+    } catch {
+      return null;
+    }
+  })();
+  const adminRole = currentAdmin?.role || '';
+  const isSuperAdmin = adminRole === 'super_admin' || adminRole === 'admin';
+  const canViewPlatformDashboard = isSuperAdmin || adminRole === 'support_admin';
+  const canViewRecruitment = adminRole !== 'support_admin';
+
+  const [activeTab, setActiveTab] = useState(() => (
+    adminRole === 'hiring_manager' || adminRole === 'reviewer' ? 'pipeline' : 'seekers'
+  ));
   const [stats, setStats] = useState({
     total_seekers: 0,
     total_recruiters: 0,
     total_sessions: 0,
+    active_sessions: 0,
     open_tickets: 0
   });
   const [seekers, setSeekers] = useState([]);
@@ -78,68 +109,97 @@ export default function AdminDashboard() {
   const [newGroqKey, setNewGroqKey] = useState('');
   const [newGroqLabel, setNewGroqLabel] = useState('');
   const [addingGroqKey, setAddingGroqKey] = useState(false);
+  const [mailPrefill, setMailPrefill] = useState(null);
+  const [proctoringFocus, setProctoringFocus] = useState(null);
+  const [reviewsFocus, setReviewsFocus] = useState('');
+  const [recruitmentOverview, setRecruitmentOverview] = useState(null);
 
   const fetchDashboardData = async () => {
     setLoading(true);
+    let latestTickets = null;
     try {
       const token = getAdminToken();
-      const response = await fetch(`${API_HOST}/api/v1/admin/dashboard`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const resData = await response.json();
-      if (resData.success) {
-        setStats(resData.data.stats);
-        setSeekers(resData.data.seekers);
-        setRecruiters(resData.data.recruiters);
-        setTickets(resData.data.tickets);
-      } else {
-        toast.error(resData.error || 'Failed to load dashboard data');
-        if (response.status === 401 || response.status === 403) {
-          adminAuth.clearAdminAuth();
-          navigate('/admin/login');
+      if (canViewPlatformDashboard) {
+        const response = await fetch(`${API_HOST}/api/v1/admin/dashboard`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const resData = await response.json();
+        if (resData.success) {
+          setStats(resData.data.stats);
+          setSeekers(resData.data.seekers);
+          setRecruiters(resData.data.recruiters);
+          setTickets(resData.data.tickets);
+          latestTickets = resData.data.tickets;
+        } else {
+          if (response.status === 401) {
+            toast.error(resData.error || 'Session expired');
+            adminAuth.clearAdminAuth();
+            navigate('/admin/login');
+            return;
+          }
+          if (response.status !== 403) {
+            toast.error(resData.error || 'Failed to load dashboard data');
+          }
+        }
+
+        // Fetch LLM Status (super_admin + support_admin)
+        const llmRes = await fetch(`${API_HOST}/api/v1/admin/llm-status`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const llmData = await llmRes.json();
+        if (llmData.success) {
+          setLlmStatus(llmData.data);
         }
       }
 
-      // Fetch LLM Status
-      const llmRes = await fetch(`${API_HOST}/api/v1/admin/llm-status`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const llmData = await llmRes.json();
-      if (llmData.success) {
-        setLlmStatus(llmData.data);
-      }
-
-      // Fetch Sessions
+      // Fetch Sessions (all admin roles)
       const sessRes = await fetch(`${API_HOST}/api/v1/admin/sessions`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
+      if (sessRes.status === 401) {
+        adminAuth.clearAdminAuth();
+        navigate('/admin/login');
+        return;
+      }
       const sessData = await sessRes.json();
       if (sessData.success) {
         setAdminSessions(sessData.data);
       }
 
-      // Fetch Audit Logs
-      const auditRes = await fetch(`${API_HOST}/api/v1/admin/audit-logs`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const auditData = await auditRes.json();
-      if (auditData.success) {
-        setAuditLogs(auditData.data.logs || []);
+      if (isSuperAdmin) {
+        // Fetch Audit Logs (super_admin only)
+        const auditRes = await fetch(`${API_HOST}/api/v1/admin/audit-logs`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const auditData = await auditRes.json();
+        if (auditData.success) {
+          setAuditLogs(auditData.data.logs || []);
+        }
+
+        // Fetch Groq Keys (super_admin only)
+        const groqRes = await fetch(`${API_HOST}/api/v1/admin/groq-keys`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const groqData = await groqRes.json();
+        if (groqData.success) {
+          setGroqKeys(groqData.data || []);
+        }
       }
 
-      // Fetch Groq Keys
-      const groqRes = await fetch(`${API_HOST}/api/v1/admin/groq-keys`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const groqData = await groqRes.json();
-      if (groqData.success) {
-        setGroqKeys(groqData.data || []);
+      if (canViewRecruitment) {
+        try {
+          const ov = await adminProctoringAPI.getOverview(token);
+          if (ov) setRecruitmentOverview(ov);
+        } catch {
+          // Non-fatal: overview strip stays hidden if unavailable for role
+        }
       }
     } catch (err) {
       toast.error('Network error loading dashboard');
     } finally {
       setLoading(false);
     }
+    return latestTickets;
   };
 
   const handleAddGroqKey = async (e) => {
@@ -432,8 +492,12 @@ export default function AdminDashboard() {
               <span>Refresh DB</span>
             </button>
             <div className="text-right">
-              <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">Admin Account</p>
-              <p className="text-xs text-slate-500 dark:text-zinc-500">admin@between.com</p>
+              <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
+                {currentAdmin?.name || 'Admin Account'}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-zinc-500">
+                {currentAdmin?.email || 'Authenticated Admin'}{adminRole ? ` · ${adminRole}` : ''}
+              </p>
             </div>
             <button 
               onClick={handleLogout} 
@@ -474,7 +538,12 @@ export default function AdminDashboard() {
           <div className="bg-white dark:bg-[#121217] border border-slate-200/80 dark:border-zinc-800/80 rounded-xl p-5 flex items-center justify-between shadow-sm dark:shadow-lg transition-colors">
             <div>
               <p className="text-xs text-slate-500 dark:text-zinc-400 font-medium tracking-wider uppercase">Active Sessions</p>
-              <h3 className="text-2xl font-bold mt-1 text-slate-900 dark:text-white">{stats.total_sessions}</h3>
+              <h3 className="text-2xl font-bold mt-1 text-slate-900 dark:text-white">
+                {stats.active_sessions ?? stats.total_sessions}
+              </h3>
+              <p className="text-[11px] text-slate-400 dark:text-zinc-500">
+                {stats.total_sessions} total
+              </p>
             </div>
             <div className="w-12 h-12 rounded-xl bg-slate-100 dark:bg-zinc-900 flex items-center justify-center border border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-400">
               <Layers className="w-6 h-6" />
@@ -492,77 +561,141 @@ export default function AdminDashboard() {
           </div>
         </section>
 
+        {/* Recruitment & Proctoring Operations Overview */}
+        {canViewRecruitment && recruitmentOverview && (
+          <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            {[
+              ['Shortlisted', recruitmentOverview.shortlisted_candidates, 'pipeline', 'text-blue-600 dark:text-blue-400'],
+              ['Pending Invites', recruitmentOverview.pending_invitations, 'pipeline', 'text-indigo-600 dark:text-indigo-400'],
+              ['Started', recruitmentOverview.started_assessments, 'proctoring', 'text-amber-600 dark:text-amber-400'],
+              ['Completed', recruitmentOverview.completed_assessments, 'reviews', 'text-emerald-600 dark:text-emerald-400'],
+              ['Missing / Failed Rec', (recruitmentOverview.missing_recordings || 0) + (recruitmentOverview.failed_recordings || 0), 'proctoring', 'text-red-600 dark:text-red-400'],
+              ['Awaiting Review', recruitmentOverview.awaiting_review, 'proctoring', 'text-purple-600 dark:text-purple-400'],
+            ].map(([label, value, tab, cls]) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => setActiveTab(tab)}
+                className="text-left bg-white dark:bg-[#121217] border border-slate-200/80 dark:border-zinc-800/80 hover:border-blue-500/40 rounded-xl p-3.5 transition shadow-sm"
+              >
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">{label}</p>
+                <p className={`text-xl font-bold mt-1 ${cls}`}>{value ?? 0}</p>
+              </button>
+            ))}
+          </section>
+        )}
+
         {/* Tabs and Controls */}
         <section className="bg-white dark:bg-[#121217] border border-slate-200/80 dark:border-zinc-800/80 rounded-2xl p-6 shadow-sm dark:shadow-xl flex flex-col gap-6 transition-colors">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200/60 dark:border-zinc-800/60 pb-6">
             <div className="flex flex-wrap gap-2 p-1 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 self-start">
-              <button 
-                onClick={() => { setActiveTab('seekers'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'seekers' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Job Seekers
-              </button>
-              <button 
-                onClick={() => { setActiveTab('recruiters'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'recruiters' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Recruiters
-              </button>
-              <button 
-                onClick={() => { setActiveTab('tickets'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'tickets' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Support Tickets
-                {stats.open_tickets > 0 && (
-                  <span className="ml-1.5 px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-bold">
-                    {stats.open_tickets}
-                  </span>
-                )}
-              </button>
+              {canViewPlatformDashboard && (
+                <>
+                  <button 
+                    onClick={() => { setActiveTab('seekers'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'seekers' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Job Seekers
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('recruiters'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'recruiters' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Recruiters
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('tickets'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'tickets' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Support Tickets
+                    {stats.open_tickets > 0 && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-bold">
+                        {stats.open_tickets}
+                      </span>
+                    )}
+                  </button>
+                </>
+              )}
               <button 
                 onClick={() => { setActiveTab('sessions'); setSearchQuery(''); }}
                 className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'sessions' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
               >
-                Sessions
+                Jobs &amp; Sessions
               </button>
-              <button 
-                onClick={() => { setActiveTab('llm'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'llm' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Gemini LLM
-              </button>
-              <button 
-                onClick={() => { setActiveTab('groq-keys'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'groq-keys' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Groq Keys
-              </button>
-              <button 
-                onClick={() => { setActiveTab('agent-config'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'agent-config' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Agent Config
-              </button>
-              <button 
-                onClick={() => { setActiveTab('audit-log'); setSearchQuery(''); }}
-                className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'audit-log' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
-              >
-                Audit Log
-              </button>
+              {canViewPlatformDashboard && (
+                <button 
+                  onClick={() => { setActiveTab('llm'); setSearchQuery(''); }}
+                  className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'llm' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                >
+                  Gemini LLM
+                </button>
+              )}
+              {isSuperAdmin && (
+                <>
+                  <button 
+                    onClick={() => { setActiveTab('groq-keys'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'groq-keys' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Groq Keys
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('agent-config'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'agent-config' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Agent Config
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('audit-log'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'audit-log' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Audit Log
+                  </button>
+                </>
+              )}
+              {canViewRecruitment && (
+                <>
+                  <button 
+                    onClick={() => { setActiveTab('pipeline'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'pipeline' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Pipeline
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('reviews'); setSearchQuery(''); setReviewsFocus(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'reviews' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Assessment Reviews
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('proctoring'); setSearchQuery(''); setProctoringFocus(null); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'proctoring' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Proctoring
+                  </button>
+                  <button 
+                    onClick={() => { setActiveTab('recruitment-mail'); setSearchQuery(''); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm transition ${activeTab === 'recruitment-mail' ? 'bg-white text-slate-900 dark:bg-zinc-100 dark:text-zinc-950 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200 font-medium'}`}
+                  >
+                    Recruitment Mail
+                  </button>
+                </>
+              )}
             </div>
 
-            <div className="relative w-full sm:max-w-xs">
-              <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400 dark:text-zinc-500">
-                <Search className="w-4 h-4" />
-              </span>
-              <input 
-                type="text" 
-                placeholder={`Search ${activeTab}...`} 
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl py-2 pl-9 pr-4 text-sm text-slate-900 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-slate-400 dark:focus:border-zinc-700 transition"
-              />
-            </div>
+            {!SELF_FILTERED_TABS.has(activeTab) && (
+              <div className="relative w-full sm:max-w-xs">
+                <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400 dark:text-zinc-500">
+                  <Search className="w-4 h-4" />
+                </span>
+                <input 
+                  type="text" 
+                  placeholder={`Search ${activeTab}...`} 
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl py-2 pl-9 pr-4 text-sm text-slate-900 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-slate-400 dark:focus:border-zinc-700 transition"
+                />
+              </div>
+            )}
           </div>
 
           {/* Table / List View */}
@@ -571,6 +704,50 @@ export default function AdminDashboard() {
               <div className="w-8 h-8 rounded-full border-2 border-t-slate-600 dark:border-t-zinc-400 border-r-transparent border-b-transparent border-l-transparent animate-spin"></div>
               <p className="text-slate-500 dark:text-zinc-500 text-sm font-medium">Fetching database records...</p>
             </div>
+          ) : activeTab === 'pipeline' ? (
+            <AdminPipelineTab
+              adminToken={getAdminToken()}
+              onPrepareEmail={(candidate) => {
+                setMailPrefill(candidate);
+                setActiveTab('recruitment-mail');
+              }}
+              onOpenProctoring={(candidate, ps) => {
+                setProctoringFocus({
+                  attemptId: ps?.attempt_id || ps?.id || '',
+                  q: candidate?.normalized_email || candidate?.email || '',
+                });
+                setActiveTab('proctoring');
+              }}
+              onOpenReviews={(candidateId) => {
+                setReviewsFocus(candidateId || '');
+                setActiveTab('reviews');
+              }}
+            />
+          ) : activeTab === 'reviews' ? (
+            <AdminReviewsTab
+              adminToken={getAdminToken()}
+              initialCandidateId={reviewsFocus}
+              onOpenProctoring={(attemptId, email) => {
+                setProctoringFocus({ attemptId: attemptId || '', q: email || '' });
+                setActiveTab('proctoring');
+              }}
+            />
+          ) : activeTab === 'proctoring' ? (
+            <AdminProctoringTab
+              adminToken={getAdminToken()}
+              initialAttemptId={proctoringFocus?.attemptId || ''}
+              initialSearch={proctoringFocus?.q || ''}
+              onOpenReviews={(candidateId) => {
+                setReviewsFocus(candidateId || '');
+                setActiveTab('reviews');
+              }}
+            />
+          ) : activeTab === 'recruitment-mail' ? (
+            <AdminMailStudioTab
+              adminToken={getAdminToken()}
+              prefillCandidate={mailPrefill}
+              onPrefillConsumed={() => setMailPrefill(null)}
+            />
           ) : activeTab === 'llm' ? (
             <div className="space-y-8">
               {/* Gemini Projects Section */}
@@ -626,7 +803,16 @@ export default function AdminDashboard() {
 
                         <div className="pt-2 border-t border-slate-200/60 dark:border-zinc-800/60 flex items-center justify-between text-[11px] text-slate-500 dark:text-zinc-400 font-mono">
                           <span>Key: {proj.key_preview}</span>
-                          <span>RPM Limit: {proj.rpm_limit}</span>
+                          <span>RPM: {proj.rpm_limit}</span>
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleGeminiProject(proj.id, proj.is_active)}
+                              className="font-sans font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              {proj.is_active ? 'Disable' : 'Enable'}
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -687,36 +873,11 @@ export default function AdminDashboard() {
               </div>
             </div>
           ) : activeTab === 'sessions' ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 font-bold text-slate-700 dark:text-zinc-300">
-                    <th className="p-3">Session Title</th>
-                    <th className="p-3">Company</th>
-                    <th className="p-3">Status</th>
-                    <th className="p-3">Candidates</th>
-                    <th className="p-3">Rounds</th>
-                    <th className="p-3">Created</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-zinc-800 font-medium">
-                  {adminSessions.map((s) => (
-                    <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-zinc-900/50">
-                      <td className="p-3 font-bold text-slate-900 dark:text-white">{s.title || s.job_title}</td>
-                      <td className="p-3 text-slate-600 dark:text-zinc-400">{s.company_name}</td>
-                      <td className="p-3">
-                        <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] uppercase ${s.status === 'draft' ? 'bg-amber-500/10 text-amber-600 border border-amber-500/20' : 'bg-emerald-500/10 text-emerald-600 border border-emerald-500/20'}`}>
-                          {s.status}
-                        </span>
-                      </td>
-                      <td className="p-3 font-bold text-slate-900 dark:text-zinc-200">{s.candidate_count}</td>
-                      <td className="p-3 text-slate-600 dark:text-zinc-400">{s.rounds_count}</td>
-                      <td className="p-3 text-slate-500 dark:text-zinc-500">{s.created_at ? new Date(s.created_at).toLocaleDateString() : 'N/A'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <AdminJobsTab
+              adminToken={getAdminToken()}
+              recruiters={recruiters}
+              adminRole={adminRole}
+            />
           ) : activeTab === 'groq-keys' ? (
             <div className="space-y-6">
               <form onSubmit={handleAddGroqKey} className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-900/50 flex flex-col md:flex-row gap-3 items-end">
@@ -1007,8 +1168,9 @@ export default function AdminDashboard() {
               <div className="flex items-center gap-2">
                 <button
                   onClick={async () => {
-                    await fetchDashboardData();
-                    const updated = tickets.find(t => t.id === selectedTicket.id);
+                    const freshTickets = await fetchDashboardData();
+                    const list = Array.isArray(freshTickets) ? freshTickets : tickets;
+                    const updated = list.find(t => t.id === selectedTicket.id);
                     if (updated) setSelectedTicket(updated);
                     toast.success("Chat thread refreshed!");
                   }}

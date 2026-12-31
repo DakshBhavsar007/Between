@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { testAPI } from "../../lib/api";
 import { TestShell } from "../../components/test/TestShell";
@@ -20,6 +20,7 @@ export default function CodingRound() {
   const [consoleOutput, setConsoleOutput] = useState("Run your code to see results here.");
   const [running, setRunning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const recorderRef = useRef(null);
 
   // Custom Input Testing States
   const [useCustomInput, setUseCustomInput] = useState(false);
@@ -35,12 +36,17 @@ export default function CodingRound() {
       return;
     }
 
-    Promise.all([
-      testAPI.validateToken(token),
-      testAPI.getCodingProblems()
-    ])
-      .then(([ctxRes, pRes]) => {
+    testAPI.validateToken(token)
+      .then((ctxRes) => {
+        if (ctxRes?.prerequisites_satisfied === false) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return null;
+        }
         setContext(ctxRes);
+        return testAPI.getCodingProblems();
+      })
+      .then((pRes) => {
+        if (!pRes) return;
         setProblems(pRes);
         
         // Initialize starter code
@@ -52,6 +58,16 @@ export default function CodingRound() {
         setLoading(false);
       })
       .catch((err) => {
+        const errCode = String(err?.data?.code || "").toLowerCase();
+        const errMsg = String(err?.message || "").toLowerCase();
+        if (
+          errCode === "proctoring_prerequisites_missing" ||
+          errCode === "proctoring_requirements_incomplete" ||
+          errMsg.includes("proctoring")
+        ) {
+          navigate(`/test/entry?token=${encodeURIComponent(token)}`, { replace: true });
+          return;
+        }
         setError(err.message || "Failed to load coding round.");
         setLoading(false);
       });
@@ -162,9 +178,27 @@ export default function CodingRound() {
     }
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (reason = "submitted") => {
     if (submitting) return;
     setSubmitting(true);
+    const submitReason = typeof reason === "string" ? reason : "submitted";
+    let recordingIncomplete = false;
+    let recordingWithdrawn = false;
+
+    try {
+      const flushRes = await recorderRef.current?.flushAndStop(submitReason);
+      if (flushRes?.withdrawn) {
+        recordingWithdrawn = true;
+        toast("Consent was withdrawn; proctoring recording stopped.", { icon: "⚠️" });
+      } else if (flushRes && (flushRes.incomplete || !flushRes.ok)) {
+        recordingIncomplete = true;
+        toast.error("Proctoring recording upload was incomplete or failed.");
+      }
+    } catch (flushErr) {
+      console.error("Proctoring flush failed", flushErr);
+      recordingIncomplete = true;
+      toast.error("Proctoring recording flush failed.");
+    }
 
     try {
       const submissions = problems.map((p) => {
@@ -179,18 +213,17 @@ export default function CodingRound() {
       });
 
       await testAPI.submitCoding(submissions);
-      toast.success("Coding round submitted successfully!");
-
-      const currentRoundNum = context.round_number;
-      const nextRound = context.sibling_rounds?.find((r) => r.round_number === currentRoundNum + 1 || (r.status === "pending" && r.round_type !== "coding" && r.round_type !== "mcq"));
-      if (nextRound && nextRound.token) {
-        navigate(`/test/${nextRound.round_type}?token=${nextRound.token}`);
+      if (recordingWithdrawn) {
+        toast("Submission received. Proctoring recording stopped after consent withdrawal.", { icon: "⚠️" });
+      } else if (recordingIncomplete) {
+        toast("Submission received, but proctoring recording upload was incomplete.", { icon: "⚠️" });
       } else {
-        if (context?.application_id) {
-          navigate(`/jobs/applications?app_id=${context.application_id}`);
-        } else {
-          navigate("/jobs/applications");
-        }
+        toast.success("Submission received and pending human review.");
+      }
+      if (context?.application_id) {
+        navigate(`/jobs/applications?app_id=${encodeURIComponent(context.application_id)}`);
+      } else {
+        navigate("/jobs/applications");
       }
     } catch (err) {
       toast.error(err.message || "Failed to submit code.");
@@ -242,7 +275,9 @@ export default function CodingRound() {
       jobTitle={context.job_title}
       companyName={context.company_name}
       siblingRounds={context.sibling_rounds}
-      onExpiry={handleSubmit}
+      onExpiry={() => handleSubmit("expired")}
+      recorderRef={recorderRef}
+      proctoringContext={context}
     >
       <div className="grid h-full grid-cols-12 gap-5 p-5 overflow-hidden">
         {/* Problem Panel */}
@@ -339,7 +374,7 @@ export default function CodingRound() {
               <button
                 onClick={() => {
                   if (pIdx === problems.length - 1) {
-                    handleSubmit();
+                    handleSubmit("submitted");
                   } else {
                     setPIdx(pIdx + 1);
                   }

@@ -1,138 +1,229 @@
+import errno
 import os
 import re
+import stat
+import uuid
 import logging
 from django.contrib import admin
 from django.urls import path, include, re_path
-from django.views.static import serve
-from django.conf import settings
+from django.http import FileResponse, HttpResponse, JsonResponse
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
+# Strict allowlist for publicly served branding images ONLY.
+# Requires standard UUID directory + 32-hex filename (matching uuid4().hex upload naming)
+# and PNG/JPEG/WEBP extension verified by magic bytes before serving.
+# Private documents (offer letters, candidate resumes, seeker resumes/exports,
+# candidate photos, temp parse/import files) are NEVER served unauthenticated here;
+# they require GET /api/v1/documents/<doc_kind>/<record_id> with ownership auth or HMAC signature.
+_UUID_HEX_PAT = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+_PUBLIC_BRANDING_IMAGE_RE = re.compile(
+    rf'^(companies|developers|seekers)/({_UUID_HEX_PAT})/(logo|avatar)_([0-9a-f]{{32}})\.(png|jpg|jpeg|webp)$',
+    re.IGNORECASE,
+)
+
+
+def _svg_placeholder_response():
+    svg_placeholder = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+      <rect width="64" height="64" rx="32" fill="#2563EB" fill-opacity="0.1"/>
+      <text x="50%" y="55%" dominant-baseline="middle" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="24" fill="#2563EB">B</text>
+    </svg>"""
+    resp = HttpResponse(svg_placeholder, content_type="image/svg+xml")
+    resp["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+def _is_valid_entity_prefix(entity_type: str, file_prefix: str) -> bool:
+    etype = entity_type.lower()
+    fpref = file_prefix.lower()
+    return (etype == "companies" and fpref == "logo") or (
+        etype in ("developers", "seekers") and fpref == "avatar"
+    )
+
+
 def custom_serve_uploads(request, path, document_root=None, **kwargs):
-    from django.http import Http404, HttpResponse
+    """Serve strictly allowlisted public branding images only; block all private files & traversal."""
+    from api.services.private_documents import (
+        IMAGE_EXTENSIONS,
+        MAX_BRANDING_IMAGE_BYTES,
+        decode_and_validate_base64_image,
+        resolve_contained_path,
+        validate_branding_image_bytes,
+    )
+
     if not document_root:
         document_root = os.getenv("UPLOAD_DIR", "uploads")
-    full_path = os.path.join(document_root, path)
 
-    if not os.path.exists(full_path):
-        # Match pattern: seekers/<seeker_id>/<uuid_or_something>_active_resume.pdf
-        match = re.match(r'^seekers/([a-f0-9\-]+)/.*_active_resume\.pdf$', path)
-        if match:
-            seeker_id = match.group(1)
-            try:
-                from api.models import JobSeekerAccount
-                from agents.resume_pdf_renderer import render_resume_pdf
-                seeker = JobSeekerAccount.objects.filter(id=seeker_id).first()
-                if seeker:
-                    content_to_render = None
-                    if seeker.active_resume_draft and seeker.active_resume_draft.content:
-                        content_to_render = seeker.active_resume_draft.content
-                    elif seeker.resume_data:
-                        content_to_render = seeker.resume_data
-                    
-                    if content_to_render:
-                        os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                        render_resume_pdf(content_to_render, full_path)
-            except Exception as e:
-                logger.error("Dynamic active resume PDF regeneration failed: %s", e)
-        
-        # Match pattern: seekers/<seeker_id>/exports/<draft_id>_export.pdf
-        match_export = re.match(r'^seekers/([a-f0-9\-]+)/exports/([a-f0-9\-]+)_export\.pdf$', path)
-        if match_export:
-            seeker_id = match_export.group(1)
-            draft_id = match_export.group(2)
-            try:
-                from api.models import ResumeDraft
-                from agents.resume_pdf_renderer import render_resume_pdf
-                draft = ResumeDraft.objects.filter(id=draft_id, seeker_id=seeker_id).first()
-                if draft and draft.content:
-                    os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                    render_resume_pdf(draft.content, full_path)
-            except Exception as e:
-                logger.error("Dynamic PDF export regeneration failed: %s", e)
+    norm_rel = (path or "").replace("\\", "/").lstrip("/")
+    match = _PUBLIC_BRANDING_IMAGE_RE.fullmatch(norm_rel)
+    if not match:
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied. Use authenticated document endpoint."},
+            status=403,
+        )
 
-        # Match pattern for direct candidate upload: <session_id>/<filename>.pdf
-        match_candidate = re.match(r'^([a-f0-9\-]+)/([^/]+\.pdf)$', path)
-        if match_candidate:
-            session_id = match_candidate.group(1)
-            filename = match_candidate.group(2)
-            try:
-                from api.models import Candidate
-                from agents.resume_pdf_renderer import render_resume_pdf
-                candidate = Candidate.objects.filter(session_id=session_id, resume_file_path__icontains=filename).first()
-                if candidate and candidate.raw_resume_data:
-                    raw_data = candidate.raw_resume_data
-                    parsed_data = raw_data.get("parsed", raw_data) if isinstance(raw_data, dict) else raw_data
-                    if parsed_data:
-                        os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                        render_resume_pdf(parsed_data, full_path)
-            except Exception as e:
-                logger.error("Dynamic Candidate PDF regeneration failed: %s", e)
-
-        # Dynamic avatar reconstruction from DB base64 if file missing on disk (e.g. Render restart)
-        import base64
-        match_seeker_img = re.match(r'^seekers/([a-f0-9\-]+)/', path)
-        if match_seeker_img:
-            seeker_id = match_seeker_img.group(1)
-            try:
-                from api.models import JobSeekerAccount
-                seeker = JobSeekerAccount.objects.filter(id=seeker_id).first()
-                if seeker and seeker.avatar_path and seeker.avatar_path.startswith("data:image/"):
-                    header, b64_data = seeker.avatar_path.split(";base64,", 1)
-                    mime_type = header.replace("data:", "")
-                    img_bytes = base64.b64decode(b64_data)
-                    try:
-                        os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                        with open(full_path, "wb+") as f:
-                            f.write(img_bytes)
-                    except Exception:
-                        pass
-                    return HttpResponse(img_bytes, content_type=mime_type)
-            except Exception as e:
-                logger.error("Dynamic avatar serve failed: %s", e)
-
-        # Dynamic company logo reconstruction from DB base64 if file missing on disk
-        match_company_img = re.match(r'^companies/([a-f0-9\-]+)/', path)
-        if match_company_img:
-            company_id = match_company_img.group(1)
-            try:
-                from api.models import Company
-                company = Company.objects.filter(id=company_id).first()
-                if company and company.logo_path and company.logo_path.startswith("data:image/"):
-                    header, b64_data = company.logo_path.split(";base64,", 1)
-                    mime_type = header.replace("data:", "")
-                    img_bytes = base64.b64decode(b64_data)
-                    try:
-                        os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                        with open(full_path, "wb+") as f:
-                            f.write(img_bytes)
-                    except Exception:
-                        pass
-                    return HttpResponse(img_bytes, content_type=mime_type)
-            except Exception as e:
-                logger.error("Dynamic company logo serve failed: %s", e)
-
-        # Fallback for missing images/logos/avatars: Return clean SVG placeholder instead of 500/404 error
-        path_lower = path.lower()
-        if any(ext in path_lower for ext in [".webp", ".png", ".jpg", ".jpeg", ".svg", "avatar", "logo"]):
-            svg_placeholder = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
-              <rect width="64" height="64" rx="32" fill="#2563EB" fill-opacity="0.1"/>
-              <text x="50%" y="55%" dominant-baseline="middle" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="24" fill="#2563EB">B</text>
-            </svg>"""
-            return HttpResponse(svg_placeholder, content_type="image/svg+xml")
+    entity_type, entity_id_str, file_prefix, _file_hex, ext_name = match.groups()
+    if not _is_valid_entity_prefix(entity_type, file_prefix):
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied."},
+            status=403,
+        )
 
     try:
-        return serve(request, path, document_root=document_root, **kwargs)
-    except Exception as e:
-        logger.warning("Upload serve failed for %s: %s", path, e)
-        svg_placeholder = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
-          <rect width="64" height="64" rx="32" fill="#2563EB" fill-opacity="0.1"/>
-          <text x="50%" y="55%" dominant-baseline="middle" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="24" fill="#2563EB">B</text>
-        </svg>"""
-        return HttpResponse(svg_placeholder, content_type="image/svg+xml")
+        entity_uuid = str(uuid.UUID(entity_id_str))
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied."},
+            status=403,
+        )
 
-from django.http import JsonResponse
-from django.utils import timezone
+    safe_root = os.path.realpath(os.path.abspath(document_root))
+    parts = norm_rel.split("/")
+    if len(parts) != 3:
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied."},
+            status=403,
+        )
+
+    try:
+        current = safe_root
+        for part in parts:
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return JsonResponse(
+                    {"success": False, "data": None, "error": "Access denied."},
+                    status=403,
+                )
+        candidate_path = current
+        abs_candidate = os.path.abspath(candidate_path)
+        real_candidate = os.path.realpath(candidate_path)
+        expected_dir = os.path.join(safe_root, parts[0], parts[1])
+        if (
+            os.path.normcase(real_candidate) != os.path.normcase(abs_candidate)
+            or os.path.commonpath([os.path.normcase(safe_root), os.path.normcase(real_candidate)]) != os.path.normcase(safe_root)
+            or os.path.commonpath([os.path.normcase(expected_dir), os.path.normcase(real_candidate)]) != os.path.normcase(expected_dir)
+            or os.path.normcase(os.path.dirname(real_candidate)) != os.path.normcase(expected_dir)
+        ):
+            return JsonResponse(
+                {"success": False, "data": None, "error": "Access denied."},
+                status=403,
+            )
+    except (ValueError, OSError):
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied."},
+            status=403,
+        )
+
+    safe_path = resolve_contained_path(norm_rel, document_root, IMAGE_EXTENSIONS)
+    if not safe_path or os.path.normcase(safe_path) != os.path.normcase(real_candidate):
+        return JsonResponse(
+            {"success": False, "data": None, "error": "Access denied."},
+            status=403,
+        )
+
+    claimed_ext = f".{ext_name.lower()}"
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = None
+    try:
+        fd = os.open(safe_path, open_flags)
+    except FileNotFoundError:
+        fd = None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+            return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
+        logger.warning("Public branding image open failed (%s)", type(exc).__name__)
+        return _svg_placeholder_response()
+
+    if fd is not None:
+        fh = None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
+            if st.st_size <= 0 or st.st_size > MAX_BRANDING_IMAGE_BYTES:
+                return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
+            fh = os.fdopen(fd, "rb")
+            fd = None
+            head = fh.read(16)
+            detected_mime = validate_branding_image_bytes(head, claimed_ext, max_bytes=MAX_BRANDING_IMAGE_BYTES)
+            if not detected_mime:
+                return JsonResponse({"success": False, "data": None, "error": "Access denied."}, status=403)
+            fh.seek(0)
+            resp = FileResponse(fh, content_type=detected_mime)
+            resp["Content-Length"] = str(st.st_size)
+            resp["X-Content-Type-Options"] = "nosniff"
+            resp["Cache-Control"] = "public, max-age=300"
+            fh = None
+            return resp
+        except Exception as e:
+            logger.warning("Public branding image serve failed (%s)", type(e).__name__)
+            return _svg_placeholder_response()
+        finally:
+            if fh is not None:
+                fh.close()
+            elif fd is not None:
+                os.close(fd)
+
+    # Dynamic DB base64 reconstruction ONLY for strictly validated branding images
+    etype_lower = entity_type.lower()
+    if etype_lower == "seekers":
+        try:
+            from api.models import JobSeekerAccount
+            seeker = JobSeekerAccount.objects.filter(id=entity_uuid).first()
+            decoded = decode_and_validate_base64_image(getattr(seeker, "avatar_path", None)) if seeker else None
+            if decoded is not None:
+                img_bytes, mime_type = decoded
+                resp = HttpResponse(img_bytes, content_type=mime_type)
+                resp["X-Content-Type-Options"] = "nosniff"
+                resp["Cache-Control"] = "public, max-age=300"
+                return resp
+        except Exception as e:
+            logger.warning("Dynamic avatar serve failed (%s)", type(e).__name__)
+
+    if etype_lower == "companies":
+        try:
+            from api.models import Company
+            company = Company.objects.filter(id=entity_uuid).first()
+            decoded = decode_and_validate_base64_image(getattr(company, "logo_path", None)) if company else None
+            if decoded is not None:
+                img_bytes, mime_type = decoded
+                resp = HttpResponse(img_bytes, content_type=mime_type)
+                resp["X-Content-Type-Options"] = "nosniff"
+                resp["Cache-Control"] = "public, max-age=300"
+                return resp
+        except Exception as e:
+            logger.warning("Dynamic company logo serve failed (%s)", type(e).__name__)
+
+    if etype_lower == "developers":
+        try:
+            from api.models import DeveloperAccount
+            dev = DeveloperAccount.objects.filter(id=entity_uuid).first()
+            decoded = decode_and_validate_base64_image(getattr(dev, "avatar_path", None)) if dev else None
+            if decoded is not None:
+                img_bytes, mime_type = decoded
+                resp = HttpResponse(img_bytes, content_type=mime_type)
+                resp["X-Content-Type-Options"] = "nosniff"
+                resp["Cache-Control"] = "public, max-age=300"
+                return resp
+        except Exception as e:
+            logger.warning("Dynamic developer avatar serve failed (%s)", type(e).__name__)
+
+    return _svg_placeholder_response()
+
+
+def block_unauthenticated_photos(request, path="", **kwargs):
+    """Candidate photos require authenticated/signed GET /api/v1/documents/candidate_photo/<id>."""
+    return JsonResponse(
+        {"success": False, "data": None, "error": "Access denied. Use authenticated document endpoint."},
+        status=403,
+    )
+
 
 def health_check(request):
     return JsonResponse({
@@ -140,6 +231,7 @@ def health_check(request):
         "service": "Between AI Engine API",
         "timestamp": timezone.now().isoformat()
     }, status=200)
+
 
 urlpatterns = [
     # Built-in Django Admin Interface
@@ -149,10 +241,10 @@ urlpatterns = [
     path('health', health_check, name='root-health'),
     path('healthz', health_check, name='root-healthz'),
 
-    # Route static/media uploads and photos
-    re_path(r'^uploads/(?P<path>.*)$', custom_serve_uploads, {'document_root': os.getenv("UPLOAD_DIR", "uploads")}),
-    re_path(r'^photos/(?P<path>.*)$', serve, {'document_root': os.getenv("PHOTO_DIR", "photos")}),
-    
+    # Strict allowlist for public branding images; block all private documents & photos
+    re_path(r'^uploads/(?P<path>.*)$', custom_serve_uploads),
+    re_path(r'^photos/(?P<path>.*)$', block_unauthenticated_photos),
+
     # Route all API and authentication calls to api app
     path('', include('api.urls')),
 ]

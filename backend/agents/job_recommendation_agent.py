@@ -65,11 +65,12 @@ class JobRecommendationAgent:
                 crit = job.criteria or {}
                 salary = _get_salary_range(job)
                 
+                from api.services.private_documents import sanitize_public_branding_value
                 recommended_jobs.append({
                     "id": str(job.id),
                     "job_title": job.job_title,
                     "company_name": job.company.name if job.company else "Between Partner",
-                    "company_logo_path": job.company.logo_path if job.company else None,
+                    "company_logo_path": (sanitize_public_branding_value(job.company.logo_path, "companies") or None) if job.company else None,
                     "location": crit.get("preferred_locations", ["Remote"])[0] if crit.get("preferred_locations") else "Remote",
                     "salary_range": salary,
                     "match_probability": match_prob,
@@ -89,11 +90,12 @@ class JobRecommendationAgent:
                 results = []
                 for job in active:
                     crit = job.criteria or {}
+                    from api.services.private_documents import sanitize_public_branding_value
                     results.append({
                         "id": str(job.id),
                         "job_title": job.job_title,
                         "company_name": job.company.name if job.company else "Between Partner",
-                        "company_logo_path": job.company.logo_path if job.company else None,
+                        "company_logo_path": (sanitize_public_branding_value(job.company.logo_path, "companies") or None) if job.company else None,
                         "location": crit.get("preferred_locations", ["Remote"])[0] if crit.get("preferred_locations") else "Remote",
                         "salary_range": _get_salary_range(job),
                         "match_probability": 75.0,

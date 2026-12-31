@@ -1,4 +1,5 @@
 import math
+import logging
 from datetime import datetime, timedelta
 from django.http import JsonResponse
 from django.db.models import Avg, Count
@@ -8,6 +9,8 @@ from django.utils import timezone
 from api.models import DeveloperAccount, DeveloperAPIKey, APIUsageLog, MonthlyUsageSummary
 from api.decorators import require_developer_jwt
 from models.schemas import success_response, error_response
+
+logger = logging.getLogger(__name__)
 
 TIER_LIMITS_MAP = {
     "free": {"parse": 100, "match": 50, "chat": 20, "scan": 0},
@@ -126,7 +129,8 @@ def usage_summary(request):
             "recent_logs": recent_logs
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("usage_summary failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -135,7 +139,10 @@ def usage_timeline(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
-        days = int(request.GET.get("days", 30))
+        try:
+            days = int(request.GET.get("days", 30))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid days parameter"), status=400)
         action_type = request.GET.get("action_type")
 
         cutoff = datetime.utcnow() - timedelta(days=days)
@@ -165,7 +172,8 @@ def usage_timeline(request):
 
         return JsonResponse(success_response({"timeline": timeline}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("usage_timeline failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -175,7 +183,10 @@ def usage_endpoints(request):
     dev = request.developer
     try:
         period = request.GET.get("period", "30d")
-        days = int(period.replace("d", ""))
+        try:
+            days = int(period.replace("d", ""))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid period parameter"), status=400)
         cutoff = datetime.utcnow() - timedelta(days=days)
 
         logs = APIUsageLog.objects.filter(developer_id=dev.id, timestamp__gte=cutoff)
@@ -204,7 +215,8 @@ def usage_endpoints(request):
 
         return JsonResponse(success_response({"endpoints": endpoints}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("usage_endpoints failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_developer_jwt
@@ -213,7 +225,10 @@ def usage_history(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     dev = request.developer
     try:
-        months = int(request.GET.get("months", 6))
+        try:
+            months = int(request.GET.get("months", 6))
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid months parameter"), status=400)
         summaries = {
             s.year_month: s 
             for s in MonthlyUsageSummary.objects.filter(developer_id=dev.id).order_by("-year_month")[:months]
@@ -268,4 +283,5 @@ def usage_history(request):
 
         return JsonResponse(success_response({"months": result}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("usage_history failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

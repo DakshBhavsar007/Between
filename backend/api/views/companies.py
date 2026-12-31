@@ -1,11 +1,15 @@
 import json
 import uuid
+import logging
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from api.models import Company, Session, JobApplication, Notification, JobSeekerAccount, Review
 from api.views.seeker_auth import require_seeker_jwt
+from api.services.private_documents import sanitize_public_branding_value
 from models.schemas import success_response, error_response
 from django.db.models import Avg, Count
+
+logger = logging.getLogger(__name__)
 
 def _serialize_company(company, is_following=False, active_sessions=None, followers_count=None, reviews_stat=None):
     # Get active job sessions for this company
@@ -53,7 +57,6 @@ def _serialize_company(company, is_following=False, active_sessions=None, follow
     return {
         "id": str(company.id),
         "name": company.name,
-        "email": company.email,
         "industry": company.industry or "Technology",
         "hq_location": company.hq_location or "Remote",
         "about": company.about or "This company has not provided an overview yet.",
@@ -62,7 +65,7 @@ def _serialize_company(company, is_following=False, active_sessions=None, follow
         "company_size": company.company_size or "50-200",
         "founded_year": company.founded_year or 2020,
         "website_url": company.website_url or "https://example.com",
-        "logo_path": company.logo_path,
+        "logo_path": sanitize_public_branding_value(company.logo_path, "companies") or None,
         "openings": len(open_jobs),
         "open_jobs": open_jobs,
         "is_following": is_following,
@@ -113,8 +116,11 @@ def public_list_companies(request):
         companies = Company.objects.filter(is_active=True).order_by("name")
         
         # Pagination
-        page = int(request.GET.get("page", 1))
-        per_page = min(int(request.GET.get("per_page", 12)), 100)
+        try:
+            page = int(request.GET.get("page", 1))
+            per_page = min(int(request.GET.get("per_page", 12)), 100)
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid pagination parameters"), status=400)
         
         total_companies = companies.count()
         start = (page - 1) * per_page
@@ -151,7 +157,8 @@ def public_list_companies(request):
             "total_pages": (total_companies + per_page - 1) // per_page if per_page else 1
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("public_list_companies failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 def public_get_company(request, company_id):
@@ -161,7 +168,7 @@ def public_get_company(request, company_id):
     try:
         try:
             uuid.UUID(company_id)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return JsonResponse(error_response("Invalid company ID format"), status=400)
             
         company = Company.objects.filter(id=company_id, is_active=True).first()
@@ -170,7 +177,8 @@ def public_get_company(request, company_id):
             
         return JsonResponse(success_response(_serialize_company(company)))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("public_get_company failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 # ── Seeker Endpoints ──────────────────────────────────────────────────────────
 
@@ -186,8 +194,11 @@ def seeker_list_companies(request):
         companies = Company.objects.filter(is_active=True).order_by("name")
         
         # Pagination
-        page = int(request.GET.get("page", 1))
-        per_page = min(int(request.GET.get("per_page", 12)), 100)
+        try:
+            page = int(request.GET.get("page", 1))
+            per_page = min(int(request.GET.get("per_page", 12)), 100)
+        except (ValueError, TypeError):
+            return JsonResponse(error_response("Invalid pagination parameters"), status=400)
         
         total_companies = companies.count()
         start = (page - 1) * per_page
@@ -225,7 +236,8 @@ def seeker_list_companies(request):
             "total_pages": (total_companies + per_page - 1) // per_page if per_page else 1
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker_list_companies failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -237,7 +249,7 @@ def seeker_get_company(request, company_id):
     try:
         try:
             uuid.UUID(company_id)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return JsonResponse(error_response("Invalid company ID format"), status=400)
             
         company = Company.objects.filter(id=company_id, is_active=True).first()
@@ -248,7 +260,8 @@ def seeker_get_company(request, company_id):
         followed = seeker.resume_data.get("followed_companies", []) if seeker.resume_data else []
         return JsonResponse(success_response(_serialize_company(company, str(company.id) in followed)))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker_get_company failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 @csrf_exempt
 @require_seeker_jwt
@@ -262,7 +275,7 @@ def seeker_follow_company(request, company_id):
     try:
         try:
             uuid.UUID(company_id)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return JsonResponse(error_response("Invalid company ID format"), status=400)
             
         company = Company.objects.filter(id=company_id, is_active=True).first()
@@ -301,7 +314,7 @@ def seeker_follow_company(request, company_id):
                         link=None
                     )
                 except Exception as ne:
-                    print("Failed to create follow notifications:", ne)
+                    logger.warning("Failed to create follow notifications (%s)", type(ne).__name__)
             msg = "Followed successfully"
         else: # DELETE
             if cid_str in followed:
@@ -330,7 +343,8 @@ def seeker_follow_company(request, company_id):
             "followers_count": followers_count
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker_follow_company failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -371,7 +385,8 @@ def seeker_following_companies(request):
             "companies": serialized
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker_following_companies failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -659,4 +674,5 @@ def public_market_trends(request):
             "trends": trends
         }))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("public_market_trends failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)

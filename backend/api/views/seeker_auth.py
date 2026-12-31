@@ -44,11 +44,10 @@ def require_seeker_jwt(view_func):
         if not auth_header.startswith("Bearer "):
             return JsonResponse(error_response("Authentication required"), status=401)
         token = auth_header.split(" ", 1)[1]
-        try:
-            if redis_client.exists(f"blacklist:{token}"):
-                return JsonResponse(error_response("Token has been blacklisted (logged out)"), status=401)
-        except Exception:
-            pass
+        from api.decorators import check_token_blacklist
+        blocked, bl_resp = check_token_blacklist(token)
+        if blocked:
+            return bl_resp
 
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
@@ -56,7 +55,7 @@ def require_seeker_jwt(view_func):
             return JsonResponse(error_response("Invalid or expired token"), status=401)
 
         seeker_id = payload.get("seeker_id")
-        if not seeker_id:
+        if not seeker_id or payload.get("token_type") == "portal_assessment_launch":
             return JsonResponse(error_response("Invalid token type"), status=401)
 
         # Check Redis Cache for ban status
@@ -89,6 +88,11 @@ def require_seeker_jwt(view_func):
         return view_func(request, *args, **kwargs)
 
     return wrapper
+
+
+def _safe_seeker_resume_url(seeker: JobSeekerAccount):
+    from api.services.private_documents import build_signed_document_url
+    return build_signed_document_url("seeker_resume", seeker.id)
 
 
 def _seeker_dict(seeker: JobSeekerAccount) -> dict:
@@ -131,12 +135,15 @@ def _seeker_dict(seeker: JobSeekerAccount) -> dict:
     hired_app = seeker.applications.filter(status="hired", accepted_terms=True).first() if hasattr(seeker, "applications") else None
     hired_by = hired_app.session.company.name if hired_app and hired_app.session.company else None
 
+    from api.services.private_documents import sanitize_public_branding_value
+    safe_avatar = sanitize_public_branding_value(seeker.avatar_path, "seekers") or None
+
     return {
         "id": str(seeker.id),
         "full_name": seeker.full_name,
         "email": seeker.email,
-        "avatar_path": seeker.avatar_path,
-        "avatar_url": seeker.avatar_path,
+        "avatar_path": safe_avatar,
+        "avatar_url": safe_avatar,
         "phone": seeker.phone,
         "location": seeker.location,
         "headline": seeker.headline,
@@ -145,7 +152,9 @@ def _seeker_dict(seeker: JobSeekerAccount) -> dict:
         "phone_verified": seeker.phone_verified,
         "has_resume": bool(seeker.resume_file_path or seeker.resume_data),
         "skills": seeker.skills or [],
-        "resume_file_path": seeker.resume_file_path,
+        "resume_file_path": (
+            _safe_seeker_resume_url(seeker) if seeker.resume_file_path else None
+        ),
         "resume_file_name": resume_file_name,
         "resume_size": resume_size,
         "resume_updated_at": seeker.updated_at.isoformat() if seeker.updated_at else None,
@@ -171,9 +180,15 @@ def register(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
-        email = (data.get("email") or "").strip().lower()
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
+        email_raw = data.get("email")
         password = data.get("password", "")
-        full_name = (data.get("full_name") or data.get("name") or "").strip()
+        full_name_raw = data.get("full_name") or data.get("name") or ""
+        if not isinstance(email_raw, str) or not isinstance(password, str) or not isinstance(full_name_raw, str):
+            return JsonResponse(error_response("full_name, email, and password are required"), status=400)
+        email = email_raw.strip().lower()
+        full_name = full_name_raw.strip()
 
         if not email or not password or not full_name:
             return JsonResponse(error_response("full_name, email, and password are required"), status=400)
@@ -181,15 +196,22 @@ def register(request):
         if len(password) < 8:
             return JsonResponse(error_response("Password must be at least 8 characters"), status=400)
 
-        if JobSeekerAccount.objects.filter(email=email).exists():
+        if JobSeekerAccount.objects.filter(email__iexact=email).exists():
             return JsonResponse(error_response("An account with this email already exists"), status=400)
 
         skills = data.get("skills", [])
         if not isinstance(skills, list):
             skills = [s.strip() for s in str(skills).split(",") if s.strip()]
 
-        resume_file_path = data.get("resume_file_path", "").strip() or None
+        resume_file_path = None
         resume_data = data.get("resume_data") or {}
+
+        from api.views.verification import consume_email_verification_proof
+        verified_email = consume_email_verification_proof(
+            "seeker",
+            email,
+            data.get("email_verification_proof"),
+        )
 
         seeker = JobSeekerAccount.objects.create(
             full_name=full_name,
@@ -202,8 +224,8 @@ def register(request):
             resume_file_path=resume_file_path,
             resume_data=resume_data,
             tier="free",
-            phone_verified=data.get("phone_verified", False),
-            email_verified=data.get("email_verified", False),
+            phone_verified=False,
+            email_verified=verified_email,
         )
 
         token = _make_seeker_token(seeker)
@@ -221,11 +243,11 @@ def register(request):
 
         return resp
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, TypeError):
         return JsonResponse(error_response("Invalid JSON body"), status=400)
     except Exception as e:
-        logger.error("Seeker register error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker register failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -235,6 +257,8 @@ def login(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         email = (data.get("email") or "").strip().lower()
         password = data.get("password", "")
 
@@ -243,7 +267,7 @@ def login(request):
 
 
 
-        seeker = JobSeekerAccount.objects.filter(email=email, is_active=True).first()
+        seeker = JobSeekerAccount.objects.filter(email__iexact=email, is_active=True).first()
         if not seeker or not pwd_context.verify(password[:72], seeker.password_hash):
             return JsonResponse(error_response("Invalid email or password"), status=401)
 
@@ -256,11 +280,11 @@ def login(request):
             "seeker": _seeker_dict(seeker),
         }))
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, TypeError):
         return JsonResponse(error_response("Invalid JSON body"), status=400)
     except Exception as e:
-        logger.error("Seeker login error: %s", e)
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker login failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -278,6 +302,8 @@ def update_profile(request):
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse(error_response("Invalid JSON body"), status=400)
         seeker = request.seeker
         fields_changed = []
 
@@ -303,9 +329,6 @@ def update_profile(request):
         if "open_to" in data:
             seeker.open_to = data["open_to"]
             fields_changed.append("open_to")
-        if "resume_file_path" in data and data["resume_file_path"]:
-            seeker.resume_file_path = data["resume_file_path"]
-            fields_changed.append("resume_file_path")
         
         # Handle experience and education inside resume_data
         if "experience" in data or "education" in data or "resume_data" in data:
@@ -323,8 +346,11 @@ def update_profile(request):
             seeker.save(update_fields=fields_changed)
 
         return JsonResponse(success_response(_seeker_dict(seeker)))
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return JsonResponse(error_response("Invalid JSON body"), status=400)
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {e}"), status=500)
+        logger.error("seeker update_profile failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -332,21 +358,25 @@ def update_profile(request):
 def upload_avatar(request):
     """
     POST /api/v1/seeker/auth/upload-avatar
-    Upload a seeker profile photo/avatar. Size limit: 5MB.
+    Upload a seeker profile photo/avatar. Size limit: 2MB.
     """
     if request.method != "POST":
         return JsonResponse(error_response("Method not allowed"), status=405)
     try:
         import os
         import uuid
+        from api.services.private_documents import (
+            MAX_BRANDING_IMAGE_BYTES,
+            validate_branding_image_bytes,
+        )
         seeker = request.seeker
         file = request.FILES.get("file") or request.FILES.get("avatar")
         if not file:
             return JsonResponse(error_response("No file provided"), status=400)
 
-        # 5MB size limit
-        if file.size > 5 * 1024 * 1024:
-            return JsonResponse(error_response("File size must be under 5 MB"), status=400)
+        # 2MB size limit aligned with MAX_BRANDING_IMAGE_BYTES
+        if file.size > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
 
         allowed_ext = (".png", ".jpg", ".jpeg", ".webp")
         ext = os.path.splitext(file.name.lower())[1]
@@ -354,8 +384,12 @@ def upload_avatar(request):
             return JsonResponse(error_response("Only PNG, JPG, JPEG, or WEBP images are allowed"), status=400)
 
         import base64
-        file_content = file.read()
-        mime_type = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
+        file_content = file.read(MAX_BRANDING_IMAGE_BYTES + 1)
+        if len(file_content) > MAX_BRANDING_IMAGE_BYTES:
+            return JsonResponse(error_response("File size must be under 2 MB"), status=400)
+        mime_type = validate_branding_image_bytes(file_content, ext)
+        if not mime_type:
+            return JsonResponse(error_response("Invalid image file content or size"), status=400)
         base64_encoded = base64.b64encode(file_content).decode("utf-8")
         avatar_url_path = f"data:{mime_type};base64,{base64_encoded}"
 
@@ -376,7 +410,8 @@ def upload_avatar(request):
 
         return JsonResponse(success_response(_seeker_dict(seeker)))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker upload_avatar failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 
 
 @csrf_exempt
@@ -389,5 +424,6 @@ def delete_account(request):
         seeker.delete()
         return JsonResponse(success_response({"message": "Seeker account deleted successfully"}))
     except Exception as e:
-        return JsonResponse(error_response(f"Server error: {str(e)}"), status=500)
+        logger.error("seeker delete_account failed (%s)", type(e).__name__)
+        return JsonResponse(error_response("An internal error occurred."), status=500)
 

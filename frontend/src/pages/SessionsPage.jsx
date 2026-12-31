@@ -3,7 +3,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
-import { Building, Search, Plus, MoreVertical, Archive, Trash2, FolderOpen, ArrowUpDown } from 'lucide-react';
+import { Building, Search, Plus, MoreVertical, Archive, Trash2, FolderOpen, ArrowUpDown, Ban, RotateCcw } from 'lucide-react';
 import { sessionsAPI } from '../lib/api';
 import LoadingSkeleton from '../components/LoadingSkeleton';
 
@@ -94,10 +94,16 @@ export default function SessionsPage() {
     switch (status?.toLowerCase()) {
       case 'completed':
         return { dot: 'bg-blue-500', text: 'text-blue-600 bg-blue-50/50 border-blue-100', label: 'Completed' };
+      case 'closed':
+        return { dot: 'bg-amber-500', text: 'text-amber-700 bg-amber-50 border-amber-200', label: 'Closed' };
+      case 'archived':
+        return { dot: 'bg-slate-400', text: 'text-slate-600 bg-slate-100 border-slate-200', label: 'Archived' };
       case 'draft':
-        return { dot: 'bg-gray-400', text: 'text-gray-500 bg-gray-50 border-gray-100', label: 'Draft' };
-      default:
+        return { dot: 'bg-gray-400', text: 'text-gray-500 bg-gray-50 border-gray-200', label: 'Draft' };
+      case 'active':
         return { dot: 'bg-[#22C55E]', text: 'text-[#22C55E] bg-[#22C55E]/5 border-[#22C55E]/10', label: 'Active' };
+      default:
+        return { dot: 'bg-gray-400', text: 'text-gray-600 bg-gray-50 border-gray-200', label: status || 'Unknown' };
     }
   };
 
@@ -161,7 +167,7 @@ export default function SessionsPage() {
         {/* Tab Segments & Sort */}
         <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-end">
           <div className="flex p-1 bg-white/80 dark:bg-zinc-900/80 backdrop-blur-md border border-gray-200/80 dark:border-zinc-800/80 rounded-xl shadow-sm">
-            {['All', 'Active', 'Completed', 'Draft'].map((tab) => (
+            {['All', 'Active', 'Completed', 'Closed', 'Draft', 'Archived'].map((tab) => (
               <button
                 key={tab}
                 onClick={() => setStatusFilter(tab)}
@@ -260,15 +266,30 @@ export default function SessionsPage() {
                           <FolderOpen size={13} className="text-gray-400" />
                           Open Session
                         </button>
-                        {session.status === "active" ? (
-                          <button 
-                            onClick={() => handleToggleStatus(session, "draft")}
-                            className="w-full px-4 py-2 text-left text-xs font-semibold text-amber-600 hover:bg-amber-50 flex items-center gap-2"
-                          >
-                            <Archive size={13} className="text-amber-500" />
-                            Move to Draft
-                          </button>
-                        ) : (
+                        {session.status === "active" && (
+                          <>
+                            <button 
+                              onClick={() => handleToggleStatus(session, "draft")}
+                              className="w-full px-4 py-2 text-left text-xs font-semibold text-amber-600 hover:bg-amber-50 flex items-center gap-2"
+                            >
+                              <Archive size={13} className="text-amber-500" />
+                              Move to Draft
+                            </button>
+                            <button 
+                              onClick={() => {
+                                setActiveMenuId(null);
+                                if (window.confirm(`Close job "${session.job_title || session.name}"? Candidates will no longer be able to apply.`)) {
+                                  executeStatusChange(session.id, "closed");
+                                }
+                              }}
+                              className="w-full px-4 py-2 text-left text-xs font-semibold text-amber-700 hover:bg-amber-50 flex items-center gap-2"
+                            >
+                              <Ban size={13} className="text-amber-600" />
+                              Close Job
+                            </button>
+                          </>
+                        )}
+                        {session.status === "draft" && (
                           <button 
                             onClick={() => handleToggleStatus(session, "active")}
                             className="w-full px-4 py-2 text-left text-xs font-semibold text-emerald-600 hover:bg-emerald-50 flex items-center gap-2"
@@ -277,22 +298,33 @@ export default function SessionsPage() {
                             Publish Active
                           </button>
                         )}
-                        <button 
-                          onClick={async () => {
-                            setActiveMenuId(null);
-                            if (window.confirm(`Archive session "${session.job_title || session.name}"?`)) {
-                              try {
-                                await sessionsAPI.delete(session.id, { delete_candidates: false });
-                                queryClient.invalidateQueries({ queryKey: ['sessions'] });
-                                toast.success('Session archived');
-                              } catch(e) { toast.error(e.message); }
-                            }
-                          }}
-                          className="w-full px-4 py-2 text-left text-xs font-semibold text-charcoal hover:bg-gray-50 flex items-center gap-2"
-                        >
-                          <Archive size={13} className="text-gray-400" />
-                          Archive
-                        </button>
+                        {["closed", "completed", "archived"].includes((session.status || "").toLowerCase()) && (
+                          <button 
+                            onClick={() => handleToggleStatus(session, "active")}
+                            className="w-full px-4 py-2 text-left text-xs font-semibold text-emerald-600 hover:bg-emerald-50 flex items-center gap-2"
+                          >
+                            <RotateCcw size={13} className="text-emerald-500" />
+                            Reopen Job
+                          </button>
+                        )}
+                        {session.status !== "archived" && (
+                          <button 
+                            onClick={async () => {
+                              setActiveMenuId(null);
+                              if (window.confirm(`Archive session "${session.job_title || session.name}"?`)) {
+                                try {
+                                  await sessionsAPI.delete(session.id, { delete_candidates: false });
+                                  queryClient.invalidateQueries({ queryKey: ['sessions'] });
+                                  toast.success('Session archived');
+                                } catch(e) { toast.error(e.message); }
+                              }
+                            }}
+                            className="w-full px-4 py-2 text-left text-xs font-semibold text-charcoal hover:bg-gray-50 flex items-center gap-2"
+                          >
+                            <Archive size={13} className="text-gray-400" />
+                            Archive
+                          </button>
+                        )}
                         <button 
                           onClick={async () => {
                             setActiveMenuId(null);
