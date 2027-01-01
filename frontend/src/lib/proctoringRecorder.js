@@ -169,7 +169,7 @@ export class ProctoringRecorderController {
     maxLocationAgeMs = 120000,
     maxFutureSkewMs = 30000,
     stopTimeoutMs = 2000,
-    flushTimeoutMs = 8000,
+    flushTimeoutMs = 45000,
   } = {}) {
     this.api = api || {};
     this.chunkSeconds = Math.max(1, Number(chunkSeconds) || 30);
